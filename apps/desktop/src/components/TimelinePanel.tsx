@@ -61,6 +61,8 @@ interface TimelinePanelProps {
   onSplitAtPlayhead: (allTracks?: boolean) => void;
   /** 一键修复口播切点（吸附到真实静音，解决衔接处吞字 / 卡顿） */
   onRefineCuts?: () => void;
+  /** 口播轨跳剪处交替推近 */
+  onZoomJumpCuts?: () => void;
   onTrimToPlayheadLeft: () => void;
   onTrimToPlayheadRight: () => void;
   onToggleDisabledSelected: () => void;
@@ -192,6 +194,7 @@ export const TimelinePanel = memo(function TimelinePanel({
   onSplitClipAtFrame,
   onSplitAtPlayhead,
   onRefineCuts,
+  onZoomJumpCuts,
   onTrimToPlayheadLeft,
   onTrimToPlayheadRight,
   onToggleDisabledSelected,
@@ -924,6 +927,15 @@ export const TimelinePanel = memo(function TimelinePanel({
           >
             分割 (⌘B)
           </button>
+          {onZoomJumpCuts && (
+            <button
+              className="btn-xs"
+              onClick={onZoomJumpCuts}
+              title="口播轨每遇到一个跳剪，在「推近 12% / 原尺寸」之间交替，用景别变化掩盖跳剪（可 ⌘Z 撤回）"
+            >
+              🔍 跳剪推近
+            </button>
+          )}
           {onRefineCuts && (
             <button
               className="btn-xs"

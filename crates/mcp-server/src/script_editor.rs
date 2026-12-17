@@ -971,6 +971,8 @@ fn write_spans_to_timeline(
 
         let mut clip = sp.template.clone();
         clip.id = format!("clip_{}", uuid::Uuid::new_v4().simple());
+        // 重剪后片段时长 / 位置都变了，原关键帧动画不再适用（静态变换保留）
+        clip.transform.keyframes.clear();
         clip.track_id = track_id.to_string();
         clip.start_frame = cursor_frame;
         clip.duration_in_frames = duration_in_frames;
@@ -2548,5 +2550,61 @@ mod tests {
         call("update_clip", serde_json::json!({ "itemId": "clip_main", "lutPath": null }));
         assert!(store.load_project(&saved.id).unwrap().unwrap().timelines[0].items[0].filters.lut_path.is_none());
         let _ = std::fs::remove_file(&lut);
+    }
+
+    #[test]
+    fn apply_zoom_alternates_on_jump_cuts_and_split_keeps_animation() {
+        use crate::tools::handle_tool_call;
+        use crate::McpServerState;
+        use std::sync::{Arc, Mutex};
+
+        let (mut doc, store) = seed_demo_project_and_store();
+        let base = doc.timelines[0].items[0].clone();
+        doc.timelines[0].items.clear();
+        // c1→c2 源连续（原地切分），c2→c3、c3→c4 为跳剪
+        for (id, start, src) in [("c1", 0, 0), ("c2", 100, 100), ("c3", 200, 260), ("c4", 300, 400)] {
+            let mut c = base.clone();
+            c.id = id.into();
+            c.start_frame = start;
+            c.duration_in_frames = 100;
+            c.src_in_frame = src;
+            doc.timelines[0].items.push(c);
+        }
+        let store = Arc::new(store);
+        let saved = store.save_project(doc, None).unwrap();
+        let (tx, _rx) = tokio::sync::broadcast::channel(4);
+        let state = McpServerState {
+            store: Arc::clone(&store),
+            compositor: Arc::new(Mutex::new(None)),
+            token: "t".into(),
+            skills_dir: std::env::temp_dir(),
+            bound_port: Arc::new(Mutex::new(0)),
+            active_project_id: Arc::new(Mutex::new(Some(saved.id.clone()))),
+            change_tx: tx,
+        };
+        let call = |name: &str, args: Value| handle_tool_call(&state, name, &args);
+        let scale_of = |id: &str| {
+            let d = store.load_project(&saved.id).unwrap().unwrap();
+            d.timelines[0].items.iter().find(|i| i.id == id).unwrap().transform.scale_x
+        };
+
+        let res = call("apply_zoom", serde_json::json!({ "preset": "punch-in", "jumpCuts": true }));
+        assert!(res.get("isError").is_none(), "{res}");
+        assert_eq!(scale_of("c1"), 1.0);
+        assert_eq!(scale_of("c2"), 1.0, "源连续的原地切分沿用前一段状态");
+        assert!((scale_of("c3") - 1.12).abs() < 1e-5, "第一个跳剪后推近");
+        assert_eq!(scale_of("c4"), 1.0, "下一个跳剪恢复原尺寸");
+
+        // 缓推后在中间拆分：两侧在拆分点画面连续
+        call("apply_zoom", serde_json::json!({ "preset": "slow-zoom-in", "itemIds": ["c1"] }));
+        let before = store.load_project(&saved.id).unwrap().unwrap().timelines[0].items[0].transform.at(40.0);
+        let res = call("split_clip", serde_json::json!({ "itemId": "c1", "splitFrame": 40 }));
+        assert!(res.get("isError").is_none(), "{res}");
+        let d = store.load_project(&saved.id).unwrap().unwrap();
+        let left = d.timelines[0].items.iter().find(|i| i.id == "c1").unwrap();
+        let right = d.timelines[0].items.iter().find(|i| i.start_frame == 40).unwrap();
+        assert!((left.transform.at(40.0).scale_x - before.scale_x).abs() < 1e-5);
+        assert!((right.transform.at(0.0).scale_x - before.scale_x).abs() < 1e-5);
+        assert!(call("apply_zoom", serde_json::json!({ "preset": "spin", "itemIds": ["c1"] })).get("isError").is_some());
     }
 }

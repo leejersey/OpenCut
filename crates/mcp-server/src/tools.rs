@@ -3,7 +3,7 @@
 use crate::cut_snap::{frames_covering, snap_span, EnergyEnvelope, WordBounds};
 use crate::ripple::{clear_captions_in_span, is_caption_item, ripple_linked_items, RippleMap, RippleSeg};
 use crate::script_editor::{
-    load_transcript_words, rebuild_synced_captions,
+    load_transcript_words, rebuild_synced_captions, resolve_speech_track,
     apply_timeline_script, build_timeline_script, clean_timeline_script, edit_captions_on_timeline,
     refine_timeline_cuts,
     find_in_transcript, read_captions_summary, validate_active_timeline,
@@ -271,6 +271,23 @@ pub fn tool_definitions() -> Value {
                     "rippleLinkedTracks": { "type": "boolean", "description": "是否让其他轨道（B-Roll、贴纸、音乐、音效、标记）跟随口播剪辑联动移动，默认 true" },
                     "snapToSilence": { "type": "boolean", "description": "是否按源音频能量把切点吸附到真实静音（修正 ASR 时间戳偏早导致的吞字/切音卡顿），默认 true" }
                 }
+            }
+        },
+        {
+            "name": "apply_zoom",
+            "description": "镜头推拉缩放预设（围绕锚点缩放，默认锚点在画面上中部人脸处）。preset: punch-in(静态推近，掩盖跳剪) | slow-zoom-in(整段缓推) | slow-zoom-out(整段缓拉) | push-in-fast(开头快速推近后保持，强调关键句) | reset(复位)。jumpCuts=true 时自动处理口播轨：每遇到一个跳剪就在「推近 / 原尺寸」之间交替（经典口播剪法），源连续的原地切分沿用前一段状态。请在剪辑定稿后再调用（重剪会清除动画）。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "preset": { "type": "string", "description": "punch-in | slow-zoom-in | slow-zoom-out | push-in-fast | reset" },
+                    "itemIds": { "type": "array", "items": { "type": "string" }, "description": "要套用的片段 ID 列表（与 jumpCuts 二选一）" },
+                    "jumpCuts": { "type": "boolean", "description": "true = 口播轨跳剪处自动交替推近" },
+                    "track": { "type": "string", "description": "jumpCuts 模式下的口播轨道 ID，默认自动选择" },
+                    "amount": { "type": "number", "description": "放大比例，punch-in 默认 0.12，缓推默认 0.08，强调推近默认 0.15" },
+                    "anchorX": { "type": "number", "description": "锚点 X（0~1），默认 0.5" },
+                    "anchorY": { "type": "number", "description": "锚点 Y（0~1），默认 0.42（人脸常在画面上中部）" }
+                },
+                "required": ["preset"]
             }
         },
         {
@@ -782,11 +799,15 @@ fn dispatch_tool(state: &McpServerState, name: &str, args: &Value) -> Result<Val
             } else {
                 item.src_in_frame
             };
+            // 关键帧随内容拆分，拆分点两侧补当前值保证画面连续
+            let (left_keys, right_keys) = item.transform.split_keyframes(offset);
             let mut left = item.clone();
             left.duration_in_frames = offset;
             left.fade_out_frames = 0;
+            left.transform.keyframes = left_keys;
 
             let mut right = item;
+            right.transform.keyframes = right_keys;
             right.id = format!("clip_{}", uuid::Uuid::new_v4().simple());
             right.start_frame = split_frame;
             right.duration_in_frames -= offset;
@@ -796,6 +817,10 @@ fn dispatch_tool(state: &McpServerState, name: &str, args: &Value) -> Result<Val
             let right_id = right.id.clone();
             tl.items[idx] = left;
             tl.items.insert(idx + 1, right);
+            // 原片段作为前一段的转场，现在由右半段与下一片段相接
+            for t in tl.transitions.iter_mut().filter(|t| t.outgoing_item_id == item_id) {
+                t.outgoing_item_id = right_id.clone();
+            }
             let saved = save_and_notify(state, doc, expected)?;
             Ok(text_result(json!({
                 "leftId": item_id,
@@ -1334,6 +1359,8 @@ fn dispatch_tool(state: &McpServerState, name: &str, args: &Value) -> Result<Val
                 let dur_frames = ((src_frames as f64) / rate).round().max(1.0) as i64;
                 let mut piece = target_item.clone();
                 piece.id = format!("clip_{}", uuid::Uuid::new_v4().simple());
+                // 重剪后片段时长 / 位置都变了，原关键帧动画不再适用（静态变换保留）
+                piece.transform.keyframes.clear();
                 piece.start_frame = cursor_frame;
                 piece.duration_in_frames = dur_frames;
                 piece.src_in_frame = src_in;
@@ -1513,6 +1540,92 @@ fn dispatch_tool(state: &McpServerState, name: &str, args: &Value) -> Result<Val
                 obj.insert("projectRevision".into(), json!(saved.revision));
             }
             Ok(text_result(res))
+        }
+
+        "apply_zoom" => {
+            let preset = args["preset"].as_str().unwrap_or("punch-in").trim().to_string();
+            if !opencut_core::ZOOM_PRESETS.contains(&preset.as_str()) {
+                return Err(format!("不支持的缩放预设 {preset}，可选: {}", opencut_core::ZOOM_PRESETS.join(" / ")));
+            }
+            let amount = args["amount"].as_f64().map(|v| v as f32).unwrap_or(match preset.as_str() {
+                "slow-zoom-in" | "slow-zoom-out" => 0.08,
+                "push-in-fast" => 0.15,
+                _ => 0.12,
+            });
+            let anchor = (
+                args["anchorX"].as_f64().unwrap_or(0.5).clamp(0.0, 1.0) as f32,
+                args["anchorY"].as_f64().unwrap_or(0.42).clamp(0.0, 1.0) as f32,
+            );
+            let mut doc = load_target_doc(state)?;
+            let expected = doc.revision;
+            let active_id = doc.active_timeline_id.clone();
+
+            // 目标片段及其要套的预设
+            let mut plan: Vec<(String, String)> = Vec::new();
+            if args["jumpCuts"].as_bool().unwrap_or(false) {
+                let track_id = {
+                    let tl_ref = doc
+                        .timelines
+                        .iter()
+                        .find(|t| t.id == active_id)
+                        .ok_or_else(|| "未找到活跃时间轴".to_string())?;
+                    resolve_speech_track(&doc, tl_ref, &state.store, args["track"].as_str())?
+                };
+                let tl_ref = doc.timelines.iter().find(|t| t.id == active_id).expect("active timeline");
+                let mut clips: Vec<&TimelineItem> = tl_ref
+                    .items
+                    .iter()
+                    .filter(|i| i.track_id == track_id && !i.disabled && matches!(i.kind, ClipKind::Video | ClipKind::Image))
+                    .collect();
+                clips.sort_by_key(|c| c.start_frame);
+                let mut zoomed = false;
+                let mut prev: Option<&TimelineItem> = None;
+                for c in clips {
+                    if let Some(p) = prev {
+                        let p_out = p.src_in_frame as f64 + p.duration_in_frames as f64 * p.playback_rate;
+                        let continuous = p.source_asset_id == c.source_asset_id
+                            && p.start_frame + p.duration_in_frames == c.start_frame
+                            && (p_out - c.src_in_frame as f64).abs() < 1.0;
+                        if !continuous {
+                            zoomed = !zoomed;
+                        }
+                    }
+                    plan.push((c.id.clone(), if zoomed { preset.clone() } else { "reset".to_string() }));
+                    prev = Some(c);
+                }
+            } else if let Some(ids) = args["itemIds"].as_array() {
+                plan = ids.iter().filter_map(|v| v.as_str()).map(|id| (id.to_string(), preset.clone())).collect();
+            }
+            if plan.is_empty() {
+                return Err("请提供 itemIds，或设置 jumpCuts=true".into());
+            }
+
+            let tl = doc
+                .timelines
+                .iter_mut()
+                .find(|t| t.id == active_id)
+                .ok_or_else(|| "未找到活跃时间轴".to_string())?;
+            let mut applied = 0_usize;
+            let mut missing: Vec<String> = Vec::new();
+            for (id, p) in &plan {
+                let Some(item) = tl.items.iter_mut().find(|i| &i.id == id) else {
+                    missing.push(id.clone());
+                    continue;
+                };
+                item.transform = opencut_core::apply_zoom_preset(&item.transform, p, item.duration_in_frames, amount, anchor)?;
+                if p != "reset" {
+                    applied += 1;
+                }
+            }
+            let saved = save_and_notify(state, doc, expected)?;
+            Ok(text_result(json!({
+                "changed": true,
+                "preset": preset,
+                "zoomedClipCount": applied,
+                "resetClipCount": plan.len() - applied - missing.len(),
+                "missingItemIds": missing,
+                "projectRevision": saved.revision,
+            })))
         }
 
         "set_transition" => {

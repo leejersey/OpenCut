@@ -813,6 +813,24 @@ export function App() {
     timeline,
   ]);
 
+  // 跳剪推近作用于选中片段所在轨；未选中时取视频片段最多的轨道（通常是口播主轨）
+  const handleZoomJumpCuts = useCallback(() => {
+    const counts = new Map<string, number>();
+    for (const i of timeline.items) {
+      if (i.kind === "video" && !i.disabled) counts.set(i.trackId, (counts.get(i.trackId) ?? 0) + 1);
+    }
+    const trackId =
+      selectedItem && selectedItem.kind === "video"
+        ? selectedItem.trackId
+        : [...counts.entries()].sort((a, b) => b[1] - a[1])[0]?.[0];
+    if (!trackId) {
+      setStatusMessage("时间轴上没有视频片段");
+      return;
+    }
+    dispatch({ type: "zoom.jumpCuts", trackId, preset: "punch-in" });
+    setStatusMessage(`已在 ${trackId} 轨的跳剪处交替推近（⌘Z 可撤回）`);
+  }, [dispatch, selectedItem, timeline]);
+
   const handleRefineCuts = useCallback(async () => {
     try {
       await flushSaveNow();
@@ -1246,6 +1264,7 @@ export function App() {
                     dispatch({ type: "transition.set", outgoingItemId: itemId, kind, durationInFrames })
                   }
                   onPickLut={() => desktopBridge.pickLutFile()}
+                  onApplyZoom={(itemId, preset) => dispatch({ type: "zoom.apply", itemIds: [itemId], preset })}
                   playheadFrame={frame}
                   onBeginGesture={() => dispatch({ type: "history.beginGesture" })}
                   onEndGesture={() => dispatch({ type: "history.endGesture" })}
@@ -1308,6 +1327,7 @@ export function App() {
                 dispatch({ type: "item.split", itemId, splitFrame })
               }
               onRefineCuts={handleRefineCuts}
+              onZoomJumpCuts={handleZoomJumpCuts}
               onSplitAtPlayhead={(allTracks = false) =>
                 dispatch({ type: "item.splitAtPlayhead", frame: playheadFrameRef.current, allTracks })
               }

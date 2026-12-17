@@ -2468,3 +2468,11 @@ body,
   z-index: 50;
   pointer-events: none;
 }
+
+/* 属性面板镜头缩放预设 */
+.zoom-preset-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-bottom: 4px;
+}

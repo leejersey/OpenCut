@@ -8,6 +8,7 @@ import {
   useState,
   type MutableRefObject,
 } from "react";
+import { evalTransform } from "../editor/keyframes";
 import { resolveTransitions } from "../editor/transitions";
 import { PreviewAudioEngine } from "../audio/previewAudioEngine";
 import {
@@ -518,12 +519,11 @@ export const PreviewStage = memo(function PreviewStage({
           item.sourceAssetId ?? "",
           srcFrame,
           item.text ?? "",
-          item.transform.x,
-          item.transform.y,
-          item.transform.scaleX,
-          item.transform.scaleY,
-          item.transform.rotation,
-          item.transform.opacity,
+          ...(() => {
+            // 关键帧动画（推拉缩放）按当前帧求值，动画进行中每帧都要重绘
+            const t = evalTransform(item.transform, localFrames);
+            return [t.x.toFixed(2), t.y.toFixed(2), t.scaleX.toFixed(4), t.scaleY.toFixed(4), t.rotation, t.opacity];
+          })(),
           Math.round(fadeFactor * 100),
           item.filters.brightness,
           item.filters.contrast,
@@ -1022,13 +1022,15 @@ export const PreviewStage = memo(function PreviewStage({
     if (item.fadeOutFrames > 0 && remFrames < item.fadeOutFrames) {
       fadeEnv *= Math.max(0, Math.min(1, remFrames / item.fadeOutFrames));
     }
-    const finalOpacity = Math.max(0, Math.min(1, item.transform.opacity * fadeEnv));
+    // 关键帧（推拉缩放）按当前帧求值
+    const tr = evalTransform(item.transform, Math.max(0, localFrames));
+    const finalOpacity = Math.max(0, Math.min(1, tr.opacity * fadeEnv));
     const hasTransform =
-      item.transform.x !== 0 ||
-      item.transform.y !== 0 ||
-      item.transform.scaleX !== 1 ||
-      item.transform.scaleY !== 1 ||
-      item.transform.rotation !== 0;
+      tr.x !== 0 ||
+      tr.y !== 0 ||
+      tr.scaleX !== 1 ||
+      tr.scaleY !== 1 ||
+      tr.rotation !== 0;
     const hasFilter =
       item.filters.brightness !== 1 ||
       item.filters.contrast !== 1 ||
@@ -1039,7 +1041,7 @@ export const PreviewStage = memo(function PreviewStage({
     return {
       ...(hasTransform
         ? {
-            transform: `translate(${item.transform.x}%, ${item.transform.y}%) scale(${item.transform.scaleX}, ${item.transform.scaleY}) rotate(${item.transform.rotation}deg)`,
+            transform: `translate(${tr.x}%, ${tr.y}%) scale(${tr.scaleX}, ${tr.scaleY}) rotate(${tr.rotation}deg)`,
           }
         : {}),
       ...(finalOpacity < 0.999 ? { opacity: finalOpacity } : {}),

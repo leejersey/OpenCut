@@ -41,6 +41,16 @@ export interface MediaAsset {
   sourceContentHash?: string | null;
 }
 
+export interface TransformKeyframe {
+  /** 相对片段开头的帧号 */
+  frame: number;
+  /** x | y | scale | rotation | opacity */
+  prop: string;
+  value: number;
+  /** linear | ease | ease-out | hold */
+  easing?: string;
+}
+
 export interface ClipTransform {
   x: number;
   y: number;
@@ -48,6 +58,8 @@ export interface ClipTransform {
   scaleY: number;
   rotation: number;
   opacity: number;
+  /** 变换关键帧（推拉缩放等动画），为空表示静态 */
+  keyframes?: TransformKeyframe[];
 }
 
 export interface ClipFilters {

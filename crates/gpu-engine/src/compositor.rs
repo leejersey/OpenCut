@@ -119,7 +119,8 @@ fn layer_input(
     if item.fade_out_frames > 0 && remaining < item.fade_out_frames as f32 {
         fade *= (remaining / item.fade_out_frames as f32).clamp(0.0, 1.0);
     }
-    let mut transform = item.transform.clone();
+    // 关键帧按片段内帧号求值（推拉缩放等动画）
+    let mut transform = item.transform.at(local.max(0.0));
     transform.opacity = (transform.opacity * fade).clamp(0.0, 1.0);
     let lut_path = item
         .filters

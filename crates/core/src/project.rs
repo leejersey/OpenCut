@@ -240,6 +240,9 @@ pub struct ClipTransform {
     pub scale_y: f32,
     pub rotation: f32,
     pub opacity: f32,
+    /// 变换关键帧（为空表示静态）；求值见 `ClipTransform::at`
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub keyframes: Vec<crate::keyframes::TransformKeyframe>,
 }
 
 impl Default for ClipTransform {
@@ -251,6 +254,7 @@ impl Default for ClipTransform {
             scale_y: 1.0,
             rotation: 0.0,
             opacity: 1.0,
+            keyframes: Vec::new(),
         }
     }
 }

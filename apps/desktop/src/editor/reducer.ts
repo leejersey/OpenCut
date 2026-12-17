@@ -8,6 +8,7 @@ import {
   type TrackKind,
   type TransitionItem,
 } from "./types.ts";
+import { applyZoomPreset, planJumpCutZoom, shiftTransform, splitTransform, ZOOM_PRESETS } from "./keyframes.ts";
 import { findNextAdjacent, pruneTransitions } from "./transitions.ts";
 
 export type AtomicAction =
@@ -33,6 +34,10 @@ export type AtomicAction =
   | { type: "item.trimToPlayheadRight"; frame: number; ripple?: boolean }
   | { type: "item.toggleDisabled"; itemIds: string[] }
   | { type: "item.update"; itemId: string; patch: Partial<TimelineItem> }
+  /** 对指定片段套镜头缩放预设 */
+  | { type: "zoom.apply"; itemIds: string[]; preset: string; amount?: number }
+  /** 口播轨跳剪处交替推近 */
+  | { type: "zoom.jumpCuts"; trackId: string; preset: string; amount?: number }
   /** 设置 / 移除某片段与其同轨下一片段之间的转场；kind 为 null 表示移除 */
   | { type: "transition.set"; outgoingItemId: string; kind: string | null; durationInFrames?: number }
   | { type: "item.remove"; itemIds: string[] }
@@ -78,6 +83,8 @@ export const MUTATING_ACTION_TYPES = new Set<AtomicAction["type"]>([
   "item.toggleDisabled",
   "item.update",
   "transition.set",
+  "zoom.apply",
+  "zoom.jumpCuts",
   "item.remove",
   "item.rippleDelete",
   "item.duplicate",
@@ -361,6 +368,8 @@ export function projectReduce(doc: ProjectDoc, action: AtomicAction): ProjectDoc
         const items = tl.items.slice();
         items[idx] = {
           ...item,
+          // 关键帧跟随内容平移
+          transform: shiftTransform(item.transform, delta),
           startFrame: clampedStart,
           durationInFrames: nextDuration,
           srcInFrame: nextSrcIn,
@@ -410,14 +419,17 @@ export function projectReduce(doc: ProjectDoc, action: AtomicAction): ProjectDoc
             ? item.srcInFrame + Math.round(offset * item.playbackRate)
             : item.srcInFrame;
 
+        const [leftTransform, rightTransform] = splitTransform(item.transform, offset);
         const leftItem: TimelineItem = {
           ...item,
+          transform: leftTransform,
           durationInFrames: leftDuration,
           fadeInFrames: Math.min(item.fadeInFrames, leftDuration),
           fadeOutFrames: 0,
         };
         const rightItem: TimelineItem = {
           ...item,
+          transform: rightTransform,
           id: rightId,
           startFrame: cutFrame,
           durationInFrames: rightDuration,
@@ -431,6 +443,10 @@ export function projectReduce(doc: ProjectDoc, action: AtomicAction): ProjectDoc
         return {
           ...tl,
           items,
+          // 原片段作为前一段的转场，现在由右半段与下一片段相接
+          transitions: (tl.transitions ?? []).map((t) =>
+            t.outgoingItemId === item.id ? { ...t, outgoingItemId: rightId } : t
+          ),
           selectedId: rightId,
           selectedIds: [rightId],
         };
@@ -475,6 +491,7 @@ export function projectReduce(doc: ProjectDoc, action: AtomicAction): ProjectDoc
         const targetIds = new Set(targets.map((t) => t.id));
         const nextItems: TimelineItem[] = [];
         const newSelected: string[] = [];
+        const rightIdOf = new Map<string, string>();
 
         for (const item of tl.items) {
           if (!targetIds.has(item.id)) {
@@ -489,15 +506,19 @@ export function projectReduce(doc: ProjectDoc, action: AtomicAction): ProjectDoc
               ? item.srcInFrame + Math.round(offset * item.playbackRate)
               : item.srcInFrame;
 
+          const [leftTransform, rightTransform] = splitTransform(item.transform, offset);
+          rightIdOf.set(item.id, rightId);
           nextItems.push(
             {
               ...item,
+              transform: leftTransform,
               durationInFrames: offset,
               fadeInFrames: Math.min(item.fadeInFrames, offset),
               fadeOutFrames: 0,
             },
             {
               ...item,
+              transform: rightTransform,
               id: rightId,
               startFrame: cutFrame,
               durationInFrames: rightDuration,
@@ -511,6 +532,9 @@ export function projectReduce(doc: ProjectDoc, action: AtomicAction): ProjectDoc
         return {
           ...tl,
           items: nextItems,
+          transitions: (tl.transitions ?? []).map((t) =>
+            rightIdOf.has(t.outgoingItemId) ? { ...t, outgoingItemId: rightIdOf.get(t.outgoingItemId)! } : t
+          ),
           selectedIds: newSelected,
           selectedId: newSelected[0] ?? null,
         };
@@ -547,6 +571,7 @@ export function projectReduce(doc: ProjectDoc, action: AtomicAction): ProjectDoc
           if (item.id === target.id) {
             return {
               ...item,
+              transform: shiftTransform(item.transform, delta),
               startFrame: ripple ? target.startFrame : cutFrame,
               durationInFrames: nextDuration,
               srcInFrame: nextSrcIn,
@@ -629,6 +654,27 @@ export function projectReduce(doc: ProjectDoc, action: AtomicAction): ProjectDoc
         if (tl.tracks[item.trackId]?.locked) return tl;
         const items = tl.items.slice();
         items[idx] = { ...item, ...action.patch, id: item.id };
+        return { ...tl, items };
+      });
+
+    case "zoom.apply":
+    case "zoom.jumpCuts":
+      return updateActiveTimeline(doc, (tl) => {
+        const plan =
+          action.type === "zoom.apply"
+            ? action.itemIds.map((id) => ({ id, preset: action.preset }))
+            : planJumpCutZoom(tl, action.trackId, action.preset);
+        if (plan.length === 0) return tl;
+        const presetOf = new Map(plan.map((p) => [p.id, p.preset]));
+        const defaultAmount = ZOOM_PRESETS.find((p) => p.value === action.preset)?.amount ?? 0.12;
+        const items = tl.items.map((i) => {
+          const preset = presetOf.get(i.id);
+          if (!preset || tl.tracks[i.trackId]?.locked) return i;
+          return {
+            ...i,
+            transform: applyZoomPreset(i.transform, preset, i.durationInFrames, action.amount ?? defaultAmount),
+          };
+        });
         return { ...tl, items };
       });
 

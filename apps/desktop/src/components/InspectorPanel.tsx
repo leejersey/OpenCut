@@ -1,3 +1,4 @@
+import { ZOOM_PRESETS } from "../editor/keyframes";
 import { TRANSITION_OPTIONS } from "../editor/transitions";
 import type { TimelineItem } from "../editor/types";
 
@@ -18,6 +19,7 @@ interface InspectorPanelProps {
   canAddTransition?: boolean;
   onSetTransition?: (itemId: string, kind: string | null, durationInFrames: number) => void;
   onPickLut?: () => Promise<string | null>;
+  onApplyZoom?: (itemId: string, preset: string) => void;
 }
 
 export function InspectorPanel({
@@ -35,6 +37,7 @@ export function InspectorPanel({
   canAddTransition = false,
   onSetTransition,
   onPickLut,
+  onApplyZoom,
 }: InspectorPanelProps) {
   if (!item) {
     return (
@@ -275,6 +278,24 @@ export function InspectorPanel({
                 />
               </label>
             </div>
+
+            {onApplyZoom && (item.kind === "video" || item.kind === "image") && (
+              <div className="field-section">
+                <h3>镜头缩放</h3>
+                <div className="zoom-preset-row">
+                  {ZOOM_PRESETS.map((p) => (
+                    <button key={p.value} className="btn-xs" onClick={() => onApplyZoom(item.id, p.value)}>
+                      {p.label}
+                    </button>
+                  ))}
+                </div>
+                <p className="muted small-hint">
+                  {item.transform.keyframes?.length
+                    ? `含 ${item.transform.keyframes.length} 个关键帧动画（围绕画面上中部缩放）`
+                    : "推近 / 缓推 / 缓拉围绕画面上中部（人脸处）缩放；跳剪交替推近可用时间轴工具栏一键完成"}
+                </p>
+              </div>
+            )}
 
             {onPickLut && (
               <div className="field-section">

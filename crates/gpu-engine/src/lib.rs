@@ -286,6 +286,32 @@ mod tests {
     }
 
     #[test]
+    fn timeline_render_evaluates_transform_keyframes() {
+        use opencut_core::TransformKeyframe;
+        let mut comp = GpuCompositor::new().expect("init GPU compositor");
+        let (mut doc, paths) = two_color_doc("crossfade", 0);
+        // 左 30% 红、其余绿的图片替换第一段素材
+        let mut data = Vec::with_capacity(64 * 64 * 4);
+        for _y in 0..64 {
+            for x in 0..64 {
+                data.extend_from_slice(if x < 19 { &[255u8, 0, 0, 255] } else { &[0, 255, 0, 255] });
+            }
+        }
+        let png = opencut_media_io::encode_rgba_to_png(&RgbaFrame { width: 64, height: 64, data }).unwrap();
+        std::fs::write(&paths[0], png).unwrap();
+        doc.timelines[0].items[0].transform.keyframes = vec![
+            TransformKeyframe { frame: 0, prop: "scale".into(), value: 1.0, easing: "linear".into() },
+            TransformKeyframe { frame: 29, prop: "scale".into(), value: 3.0, easing: "linear".into() },
+        ];
+        let start = comp.render_timeline_frame(&doc, 0, 64, 64).unwrap().frame;
+        let end = comp.render_timeline_frame(&doc, 29, 64, 64).unwrap().frame;
+        assert!(px(&start, 3, 32).0 > 240, "未放大时左边缘为红");
+        // 放大 3 倍后左边缘采样源 x≈(0.05-0.5)/3+0.5≈0.35 → 绿
+        assert!(px(&end, 3, 32).1 > 240, "放大后左边缘应变为绿");
+        paths.iter().for_each(|p| { let _ = std::fs::remove_file(p); });
+    }
+
+    #[test]
     fn inspects_openchatcut_glsl_es300_contract() {
         let vignette = r#"
 #version 300 es

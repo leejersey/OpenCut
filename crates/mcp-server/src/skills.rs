@@ -55,9 +55,12 @@ const BUILTIN_SKILLS: &[BuiltinSkill] = &[
    - **调换语序只移动完整句子**，并确认调换后上下文衔接成立。
    - **严禁改写或编造**源口播里不存在的词。
 4. **原子提交**：`apply_script({ timelineMd, syncCaptions: true })`。默认已开启 `snapToSilence`（切点吸附到真实静音，修正 ASR 时间戳偏早造成的吞字）和 `rippleLinkedTracks`（B-Roll / 音乐 / 标记跟随联动），**不要关闭**。
-5. **转场与调色（按需，放在最后一次 `apply_script` / `clean_script` / `refine_cuts` 之后）**：
+5. **镜头缩放、转场与调色（按需，放在最后一次 `apply_script` / `clean_script` / `refine_cuts` 之后）**：
+   - 单机位口播跳剪多时，用 `apply_zoom({ preset: "punch-in", jumpCuts: true })` 在跳剪处交替推近约 12%，用景别变化掩盖跳剪；多机位或画面已有构图变化时不要用。
+   - 开场 Hook、金句可对单个片段用 `push-in-fast`（快速推近后保持）；长段落可用 `slow-zoom-in` 增加画面呼吸感，幅度保持在 0.06~0.1，避免晃眼。
+   - 人脸不在画面上中部时传 `anchorX` / `anchorY`，以 `view_timeline_frames` 抽帧确认没有切掉头顶 / 下巴。
    - 口播跳剪**不加转场**（硬切 + 切点吸附最自然）；只在换话题 / 段落切换处用 `set_transition`，优先 `dip-black` 或 `crossfade`，0.3~0.6s。
-   - 重剪会重建口播片段并清除旧转场，所以转场要在剪辑定稿后再加。
+   - 重剪会重建口播片段并清除旧转场与缩放动画，所以这些包装要在剪辑定稿后再加。
    - 需要统一色调时用 `update_clip({ itemId, lutPath, lutStrength })` 套 `.cube` LUT，强度一般 0.6~0.9。
 6. **改完必须自查（最多 3 轮修复）**：
    - `validate_timeline`，重点看 `audioCutStats` 与 `issues`：

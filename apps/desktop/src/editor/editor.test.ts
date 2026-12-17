@@ -272,3 +272,40 @@ test("transition.set adds a centered transition between adjacent clips and is pr
   draft.dispatch({ type: "item.remove", itemIds: [b.id] });
   assert.equal(getActiveTimeline(draft.doc).transitions.length, 0);
 });
+
+test("zoom presets keep the anchor fixed and keyframes survive split", async () => {
+  const { applyZoomPreset, evalTransform } = await import("./keyframes.ts");
+  const base = { x: 0, y: 0, scaleX: 1, scaleY: 1, rotation: 0, opacity: 1 };
+  const punched = applyZoomPreset(base, "punch-in", 60, 0.15, [0.5, 0.4]);
+  // 画面坐标 uv = (p - 0.5)·s + 0.5 + t，锚点 0.4 放大后仍在 0.4（与 Rust 测试一致）
+  const uv = (0.4 - 0.5) * punched.scaleY + 0.5 + punched.y / 100;
+  assert.ok(Math.abs(uv - 0.4) < 1e-6);
+
+  const draft = makeDraft(createLocalProjectDoc("测试缩放"));
+  const clip = draft.addAssetToTimeline(sampleVideo, { trackId: "V1", startFrame: 0 });
+  draft.dispatch({ type: "item.update", itemId: clip.id, patch: { durationInFrames: 101 } });
+  draft.dispatch({ type: "zoom.apply", itemIds: [clip.id], preset: "slow-zoom-in", amount: 0.1 });
+  const zoomed = getActiveTimeline(draft.doc).items[0];
+  const at40 = evalTransform(zoomed.transform, 40).scaleX;
+  assert.ok(at40 > 1 && at40 < 1.1);
+
+  draft.dispatch({ type: "item.split", itemId: clip.id, splitFrame: 40 });
+  const [left, right] = getActiveTimeline(draft.doc).items;
+  assert.ok(Math.abs(evalTransform(left.transform, 40).scaleX - at40) < 1e-6);
+  assert.ok(Math.abs(evalTransform(right.transform, 0).scaleX - at40) < 1e-6);
+  assert.ok(Math.abs(evalTransform(right.transform, 60).scaleX - 1.1) < 1e-6);
+});
+
+test("zoom.jumpCuts alternates punch-in only across real jump cuts", () => {
+  const draft = makeDraft(createLocalProjectDoc("测试跳剪推近"));
+  const ids: string[] = [];
+  // c1→c2 源连续；c2→c3、c3→c4 为跳剪
+  for (const [start, src] of [[0, 0], [30, 30], [60, 120], [90, 200]] as const) {
+    const c = draft.addAssetToTimeline(sampleVideo, { trackId: "V1", startFrame: start });
+    draft.dispatch({ type: "item.update", itemId: c.id, patch: { durationInFrames: 30, srcInFrame: src } });
+    ids.push(c.id);
+  }
+  draft.dispatch({ type: "zoom.jumpCuts", trackId: "V1", preset: "punch-in" });
+  const scale = (id: string) => getActiveTimeline(draft.doc).items.find((i) => i.id === id)!.transform.scaleX;
+  assert.deepEqual(ids.map((id) => Number(scale(id).toFixed(2))), [1, 1, 1.12, 1]);
+});
