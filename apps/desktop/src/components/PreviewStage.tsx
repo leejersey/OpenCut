@@ -1,5 +1,14 @@
-import { memo, useCallback, useEffect, useMemo, useRef, useState, type MutableRefObject } from "react";
-import { TimelineAudioEngine } from "../audio/timelineAudioEngine";
+import {
+  memo,
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  type MutableRefObject,
+} from "react";
+import { PreviewAudioEngine } from "../audio/previewAudioEngine";
 import {
   desktopBridge,
   isTauriRuntime,
@@ -82,6 +91,13 @@ function requiresPlayableVideoProxy(path?: string | null): boolean {
   );
 }
 
+/** 播放中 seek 视频时预留的解码延迟（实测 WebKit 播放中 seek 到出帧约 40–130ms） */
+const VIDEO_SEEK_LEAD_SEC = 0.08;
+/** 画面与声音时钟偏差超过该值才 seek，否则用倍速微调追赶 */
+const VIDEO_RESEEK_DRIFT_SEC = 0.25;
+/** 偏差在该范围内视为同步，不调整倍速 */
+const VIDEO_DRIFT_DEADBAND_SEC = 0.02;
+
 export const PreviewStage = memo(function PreviewStage({
   doc,
   timeline,
@@ -139,13 +155,12 @@ export const PreviewStage = memo(function PreviewStage({
   const [videoDiag, setVideoDiag] = useState<string | null>(null);
   const [masterVolume, setMasterVolume] = useState(1);
   const [masterMuted, setMasterMuted] = useState(false);
-  const [videoAudioBlocked, setVideoAudioBlocked] = useState(false);
-  const [audioTick, setAudioTick] = useState(0);
-  const audioEngineRef = useRef<TimelineAudioEngine | null>(null);
+  const [, setAudioTick] = useState(0);
+  const audioEngineRef = useRef<PreviewAudioEngine | null>(null);
 
   const getAudioEngine = useCallback(() => {
     if (!audioEngineRef.current) {
-      audioEngineRef.current = new TimelineAudioEngine(() => {
+      audioEngineRef.current = new PreviewAudioEngine(() => {
         if (mountedRef.current) {
           setAudioTick((t) => t + 1);
         }
@@ -408,36 +423,37 @@ export const PreviewStage = memo(function PreviewStage({
     return result;
   }, [assetMap, playheadFrame, resolveStreamUrl, timeline.fps, timeline.items, timeline.trackOrder, timeline.tracks, videoProxyMap]);
 
-  // 实时同步流式音频引擎：硬件直出模式下仅播独立音频轨（视频原声由 <video> 直接发声），wgpu 精绘模式下接管全部音视频轨
-  useEffect(() => {
+  // 时间轴声音统一由 Rust 混音 + Web Audio 排队播放（与导出一致，跳剪点采样级连续），并作为预览主时钟。
+  // 只在播放状态 / 倍速 / 工程内容 / 音量变化时同步；起播帧取当下的播放头。
+  const playheadFrameRef = useRef(playheadFrame);
+  playheadFrameRef.current = playheadFrame;
+  useLayoutEffect(() => {
     getAudioEngine().sync({
       isPlaying,
       playbackSpeed,
-      playheadFrame,
-      timeline,
-      assetMap,
-      masterVolume,
-      masterMuted,
-      includeVideoClips: effectiveUseGpu,
+      frame: playheadFrameRef.current,
+      fps: timeline.fps,
+      doc,
+      volume: masterVolume,
+      muted: masterMuted,
     });
-  }, [
-    assetMap,
-    audioTick,
-    effectiveUseGpu,
-    getAudioEngine,
-    isPlaying,
-    masterMuted,
-    masterVolume,
-    playbackSpeed,
-    playheadFrame,
-    timeline,
-  ]);
+  }, [doc, getAudioEngine, isPlaying, masterMuted, masterVolume, playbackSpeed, timeline.fps]);
+
+  // 首次用户交互即创建并恢复 AudioContext（WebView 自动播放策略要求在用户手势内启动音频）
+  useEffect(() => {
+    const unlock = () => getAudioEngine().unlock();
+    window.addEventListener("pointerdown", unlock, { once: true, capture: true });
+    window.addEventListener("keydown", unlock, { once: true, capture: true });
+    return () => {
+      window.removeEventListener("pointerdown", unlock, { capture: true });
+      window.removeEventListener("keydown", unlock, { capture: true });
+    };
+  }, [getAudioEngine]);
 
   const audioStatus = audioEngineRef.current?.getStatus() ?? {
-    loadingCount: 0,
-    readyCount: 0,
-    autoplayBlocked: false,
+    blocked: false,
     lastError: null,
+    playing: false,
   };
 
   // 计算预览渲染分辨率：静止/暂停时输出满血 1080p，高速连续播放时自动平衡至 720p 防掉帧，暂停瞬间立刻升清回 1080p
@@ -579,7 +595,6 @@ export const PreviewStage = memo(function PreviewStage({
 
     const fps = Math.max(1, timeline.fps);
     for (const trackPlan of trackVideoSlots) {
-      const track = timeline.tracks[trackPlan.trackId];
       trackPlan.slots.forEach((binding, slotIdx) => {
         const slotKey = `${trackPlan.trackId}:${slotIdx}`;
         const el = videoElMapRef.current.get(slotKey);
@@ -671,59 +686,37 @@ export const PreviewStage = memo(function PreviewStage({
             : targetSec;
         const clampedTarget = Math.min(targetSec, maxT);
 
-        let fadeEnv = 1;
-        if (item.fadeInFrames > 0 && localFrames < item.fadeInFrames) {
-          fadeEnv *= Math.max(0, Math.min(1, localFrames / item.fadeInFrames));
-        }
-        const remFrames = item.durationInFrames - localFrames;
-        if (item.fadeOutFrames > 0 && remFrames < item.fadeOutFrames) {
-          fadeEnv *= Math.max(0, Math.min(1, remFrames / item.fadeOutFrames));
-        }
-
-        const shouldBeAudible =
-          isPlaying &&
-          playbackSpeed > 0 &&
-          !masterMuted &&
-          masterVolume > 0 &&
-          !item.disabled &&
-          !track?.muted &&
-          item.volume > 0;
-        const targetVol = shouldBeAudible
-          ? Math.max(0, Math.min(1, item.volume * fadeEnv * masterVolume))
-          : 0;
+        // 声音统一由预览混音输出：视频元素永远静音，只负责画面，因此可以自由微调倍速追时钟而不产生音频重采样
+        if (!el.muted) el.muted = true;
 
         if (isPlaying && playbackSpeed > 0) {
           const baseRate = Math.max(0.25, Math.min(4, item.playbackRate * playbackSpeed));
-          const drift = clampedTarget - el.currentTime;
+          // 以声音主时钟（每次调用实时读取）为准计算画面应处位置，而不是 25fps 节流后的播放头
+          const liveFrame = audioEngineRef.current?.clockFrame() ?? playheadFrame;
+          const liveTarget = Math.min(
+            Math.max(0, (item.srcInFrame + (liveFrame - item.startFrame) * item.playbackRate) / fps),
+            maxT
+          );
+          const drift = liveTarget - el.currentTime;
           const nowMs = performance.now();
-
-          const desiredMuted = !shouldBeAudible;
-          if (el.muted !== desiredMuted) {
-            el.muted = desiredMuted;
-          }
-          if (Math.abs(el.volume - targetVol) > 0.01) {
-            el.volume = targetVol;
-          }
-
-          // 跨入跳剪后的新片段：若命中已预热/热滑入的 A/B 备用槽且偏差在 0.30s 内，绝不二次 seek 破坏预热；否则立即精准 seek 到新片段入点
-          const seekThreshold = wasPreroll ? 0.3 : 0.08;
-          if (clipSwitched && el.readyState >= 1 && Math.abs(drift) > seekThreshold) {
+          const seekTo = (t: number) => {
             try {
-              el.currentTime = clampedTarget;
+              el.currentTime = Math.min(maxT, t);
               lastVideoSeekMsRef.current.set(slotKey, nowMs);
             } catch {
               // ignore
             }
+          };
+
+          // 跨入跳剪后的新片段：命中已预热的 A/B 备用槽且偏差在 0.30s 内则不再 seek；否则立即 seek（预留解码延迟）
+          const seekThreshold = wasPreroll ? 0.3 : 0.08;
+          if (clipSwitched && el.readyState >= 1 && Math.abs(drift) > seekThreshold) {
+            seekTo(liveTarget + VIDEO_SEEK_LEAD_SEC * baseRate);
           }
 
           if (el.paused) {
             if (!clipSwitched && el.readyState >= 1 && Math.abs(drift) > 0.08) {
-              try {
-                el.currentTime = clampedTarget;
-                lastVideoSeekMsRef.current.set(slotKey, nowMs);
-              } catch {
-                // ignore
-              }
+              seekTo(liveTarget + VIDEO_SEEK_LEAD_SEC * baseRate);
             }
             if (Math.abs(el.playbackRate - baseRate) > 0.01) {
               try {
@@ -732,37 +725,24 @@ export const PreviewStage = memo(function PreviewStage({
                 // ignore
               }
             }
-            const p = el.play();
-            if (p) {
-              p.then(() => {
-                if (videoAudioBlocked) setVideoAudioBlocked(false);
-              }).catch(() => {
-                // 若非静音自动播放被 WKWebView 策略拦截，降级静音保证画面继续播并弹出解锁提示
-                if (!el.muted) {
-                  setVideoAudioBlocked(true);
-                  el.muted = true;
-                  el.play().catch(() => {});
-                }
-              });
-            }
+            el.play().catch(() => {});
           } else if (el.readyState >= 1 && !clipSwitched && !el.seeking) {
-            // 播放期间严格锁死在用户指定倍速（严禁反复微调 1.06/0.94 触发 CoreAudio 重采样卡音！）
-            if (Math.abs(el.playbackRate - baseRate) > 0.01) {
-              try {
-                el.playbackRate = baseRate;
-              } catch {
-                // ignore
-              }
-            }
-            // 主视频槽位本身即硬件音频主时钟，不再强行 seek 打断音频缓冲；仅非主轨极端漂移 (>1.5s) 时兜底校准
-            const isMaster = activeMasterSlotRef.current?.slotKey === slotKey;
             const lastSeek = lastVideoSeekMsRef.current.get(slotKey) ?? 0;
-            if (!isMaster && Math.abs(drift) > 1.5 && nowMs - lastSeek > 3000) {
-              try {
-                el.currentTime = clampedTarget;
-                lastVideoSeekMsRef.current.set(slotKey, nowMs);
-              } catch {
-                // ignore
+            if (Math.abs(drift) > VIDEO_RESEEK_DRIFT_SEC && nowMs - lastSeek > 1000) {
+              seekTo(liveTarget + VIDEO_SEEK_LEAD_SEC * baseRate);
+            } else {
+              // 小幅漂移用倍速微调平滑追赶（静音视频，无副作用），避免 seek 造成画面停顿
+              const nudge =
+                Math.abs(drift) > VIDEO_DRIFT_DEADBAND_SEC
+                  ? Math.max(-0.08, Math.min(0.08, drift * 0.8))
+                  : 0;
+              const desiredRate = baseRate * (1 + nudge);
+              if (Math.abs(el.playbackRate - desiredRate) > 0.004) {
+                try {
+                  el.playbackRate = desiredRate;
+                } catch {
+                  // ignore
+                }
               }
             }
           }
@@ -781,40 +761,11 @@ export const PreviewStage = memo(function PreviewStage({
         }
       });
     }
-  }, [
-    effectiveUseGpu,
-    isPlaying,
-    masterMuted,
-    masterVolume,
-    playbackSpeed,
-    playheadFrame,
-    timeline.fps,
-    timeline.tracks,
-    trackVideoSlots,
-    videoAudioBlocked,
-  ]);
+  }, [effectiveUseGpu, isPlaying, playbackSpeed, playheadFrame, timeline.fps, trackVideoSlots]);
 
   const unlockVideoAndAudio = useCallback(() => {
     getAudioEngine().unlock();
-    setVideoAudioBlocked(false);
-    for (const trackPlan of trackVideoSlots) {
-      const track = timeline.tracks[trackPlan.trackId];
-      trackPlan.slots.forEach((binding, slotIdx) => {
-        if (!binding || binding.mode !== "active") return;
-        const el = videoElMapRef.current.get(`${trackPlan.trackId}:${slotIdx}`);
-        if (!el) return;
-        const shouldBeAudible =
-          !masterMuted && masterVolume > 0 && !binding.clip.disabled && !track?.muted && binding.clip.volume > 0;
-        if (shouldBeAudible) {
-          el.muted = false;
-          el.volume = Math.max(0, Math.min(1, binding.clip.volume * masterVolume));
-          if (isPlaying && playbackSpeed > 0) {
-            el.play().catch(() => {});
-          }
-        }
-      });
-    }
-  }, [getAudioEngine, isPlaying, masterMuted, masterVolume, playbackSpeed, timeline.tracks, trackVideoSlots]);
+  }, [getAudioEngine]);
 
   // 锁定当前活跃主视频槽位，向 App 暴露硬件音频主时钟（消除墙钟抢跑 → 强 seek → 声音卡顿）
   const activeSlotInfo = useMemo(() => {
@@ -842,6 +793,9 @@ export const PreviewStage = memo(function PreviewStage({
     if (!masterClockRef) return;
     const fps = Math.max(1, timeline.fps);
     masterClockRef.current = () => {
+      // 声音主时钟优先；音频被拦截 / 未就绪时才退回视频元素时钟
+      const audioFrame = audioEngineRef.current?.clockFrame() ?? null;
+      if (audioFrame !== null) return audioFrame;
       if (effectiveUseGpu) return null;
       const master = activeMasterSlotRef.current;
       if (!master) return null;
@@ -864,7 +818,8 @@ export const PreviewStage = memo(function PreviewStage({
     };
   }, [effectiveUseGpu, masterClockRef, timeline.fps]);
 
-  useEffect(() => {
+  // 在绘制前同步视频槽位：跨切点时与播放头提交同一帧完成换槽，不再晚一帧
+  useLayoutEffect(() => {
     syncVideoElements();
   }, [syncVideoElements]);
 
@@ -1349,7 +1304,7 @@ export const PreviewStage = memo(function PreviewStage({
               }}
               title={`预览主音量 ${Math.round((masterMuted ? 0 : masterVolume) * 100)}%`}
             />
-            {(videoAudioBlocked || audioStatus.autoplayBlocked) && (
+            {audioStatus.blocked && (
               <button
                 type="button"
                 className="btn-xs primary"
@@ -1359,12 +1314,7 @@ export const PreviewStage = memo(function PreviewStage({
                 🔊 解锁声音
               </button>
             )}
-            {audioStatus.loadingCount > 0 && (
-              <span className="save-pill saving" title="正在后台准备音频流">
-                音频加载中…
-              </span>
-            )}
-            {audioStatus.lastError && audioStatus.loadingCount === 0 && (
+            {audioStatus.lastError && (
               <span className="save-pill error" title={audioStatus.lastError}>
                 音频异常
               </span>

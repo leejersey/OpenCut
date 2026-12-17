@@ -31,53 +31,67 @@ struct BuiltinSkill {
 const BUILTIN_SKILLS: &[BuiltinSkill] = &[
     BuiltinSkill {
         slug: "talking-head-guide",
-        title: "口播精剪与文档式剪辑（对齐 OpenChatCut）",
-        description: "先机械去固定口癖与长气口，再用文档式脚本删口误/去重拍/提 Hook，改完必自查再汇报。",
-        content: r#"# 口播精剪与文档式剪辑指南（talking-head-guide）
+        title: "口播精剪与文档式剪辑（听感自然优先）",
+        description: "分档压缩停顿、只在停顿处下刀、切点吸附真实静音，改完用切点声音质检（吞字/粘连/节奏）自查再汇报。",
+        content: r#"# 口播精剪指南（talking-head-guide）
 
-## 标准执行顺序（严禁手算秒数乱切）
-1. **确认逐字稿就绪**：先调 `read_script`；若提示未转写，先调用 `transcribe_asset_local`（自动使用用户设置的本地 GGML 或云端 ASR）生成词级时间戳逐字稿。
-2. **第一遍机械清理（如存在明显长停顿或固定语气词）**：
-   - 调用 `clean_script`（例如 `only: "fillers,silence", silence: "compress:300"`）批量清除确定无意义语气词（`呃 / 额 / um / uh / er / ah`）并把 >0.8s 的长停顿压到约 0.3s 自然呼吸感。
-   - **绝对不碰上下文连接词**（`然后 / 就是 / 所以 / 但是 / 对 / 那个`）。
-3. **重读刷新后的脚本再语义精剪**：
-   - `clean_script` 会重排时间轴，**必须再次调用 `read_script`** 拿到带最新 `<!-- script-stamp:... -->` 的 `timeline.md`。
-   - 用编辑文档的方式做语义精剪：
-     - 删口误/重复废话/重拍前失败句：整行删除或加 `~~[sN] ...~~`；
-     - 删句中口误/卡壳词：行内加删除线，例如 `[s2] 大家好，~~这一句念错了~~欢迎来到分享`；
-     - 重组结构/提炼开场 Hook：直接调整 `[sN]` 行顺序；
-     - 精调单处气口：用 `read_script({ showSilence: true })` 后写 `[silence=1.2s→0.3s]` 或 `~~[silence=1.2s]~~`。
-   - **严禁改写或编造源口播不存在的词**；保守原则：拿不准是否伤语义时宁留勿删。
-4. **原子提交并自动同步字幕**：调用 `apply_script({ timelineMd, syncCaptions: true })`。
-5. **改完必须自查再汇报**：
-   - 调用 `read_script` 重读观众实际会听到的成片台词，检查有无断句、丢主语或逻辑跳跃；
-   - 调用 `validate_timeline` 确认 `blockerCount == 0`（零黑缝、零重叠、字幕不越界）；
-   - 调用 `view_timeline_frames({ cuts: true })` 抽检切点两侧画面与字幕位置。
-6. **白话汇报**：用实际删改的口播内容和前后时长变化汇报结果，**禁止向用户吐出 `[s3]`、`clip_xxx` 等内部 ID**。
+## 总原则：听感自然优先于删得多
+观众听到的是声音。宁可多留一个气口，也不要吞字、抢话、节奏像机器。拿不准是否伤语义或伤听感时，**宁留勿删**。
+
+## 执行顺序
+1. **确认逐字稿**：`read_script`；提示未转写时先 `transcribe_asset_local`。
+2. **机械清理（有明显长停顿 / 固定口癖时）**：
+   - `clean_script({ only: "fillers,silence", silence: "compress:300" })`。
+   - `compress:N` 是**分档压缩**：句内停顿约 0.5N~0.8N、短语间 0.8N~1.3N、句间 1.3N~2.3N，原停顿越长压缩后仍相对越长，节奏有层次。
+   - 选档：短视频快节奏 `compress:250`；常规口播 `compress:300`；访谈 / 课程 / 情绪表达 `compress:350` 或 `range:300-800`。
+   - **不要用** `max:N` / `maxPauseSeconds`（统一封顶，所有停顿一样长，节奏机械），除非用户明确要求极致紧凑。
+   - 只删确定无意义的口癖（呃 / 额 / um / uh），**绝不碰**「然后 / 就是 / 所以 / 但是 / 对 / 那个」等连接词。
+3. **重读后语义精剪**：`clean_script` 会重排时间轴，必须重新 `read_script({ showSilence: true })` 拿最新 `timeline.md`，再按下列下刀规则编辑：
+   - **只在停顿处下刀**：优先整句、整短语删除（以逗号 / 句号为界）。句中只删前后都有停顿的独立口癖或卡壳重复。
+   - **不删与前后字连读的词**：句子中间删一个连读的词会吞字、语调断裂，这种词宁可保留。
+   - **重拍只留一遍**：保留最后一遍完整说对的，整段删掉失败尝试；**不要把两遍各取半句拼起来**（语气、音量、距离不一致）。
+   - **停顿要有层次**：句内 150~250ms、短语间 250~400ms、句间 400~700ms、换话题 / 段落 800ms 以上；用 `[silence=1.2s→0.5s]` 精调时遵守这个层次，不要一律压到同一个值。
+   - **保留换气**：新句子开头前的换气声是自然的一部分，不要把每个气口都删光。
+   - **调换语序只移动完整句子**，并确认调换后上下文衔接成立。
+   - **严禁改写或编造**源口播里不存在的词。
+4. **原子提交**：`apply_script({ timelineMd, syncCaptions: true })`。默认已开启 `snapToSilence`（切点吸附到真实静音，修正 ASR 时间戳偏早造成的吞字）和 `rippleLinkedTracks`（B-Roll / 音乐 / 标记跟随联动），**不要关闭**。
+5. **改完必须自查（最多 3 轮修复）**：
+   - `validate_timeline`，重点看 `audioCutStats` 与 `issues`：
+     - `CUT_IN_SPEECH`：切点吞字，但附近有真实静音 → 调用 `refine_cuts`。
+     - `CUT_IN_CONNECTED_SPEECH`：切点落在连读中，吸附修不好 → 回到 `timeline.md` 把该处删除扩展到完整短语 / 句子边界，再 `apply_script`。
+     - `CUT_PAUSE_TOO_SHORT`：前后两句粘连像抢话 → 放宽该处停顿或保留换气。
+     - `PAUSES_TOO_UNIFORM`：节奏机械 → 改用分档 `compress` 重做停顿。
+     - 达标线：`cutsInSpeech` 为 0（或只剩向用户说明过的个别处）、`pausesTooShort` 尽量为 0、`pauseVariation` ≥ 0.2；且 `blockerCount == 0`。
+   - `read_script` 重读观众实际会听到的台词，检查断句、丢主语、逻辑跳跃。
+   - `view_timeline_frames({ cuts: true })` 抽检切点画面，按 `cutOffset` 翻页直到覆盖全部切点。
+6. **白话汇报**：说明删改了哪些口播内容、时长变化，以及切点质检结果（例如「全部 120 个切点都落在自然停顿上，无吞字」）；**禁止**向用户输出 `[s3]`、`clip_xxx` 等内部 ID。
 "#,
     },
     BuiltinSkill {
         slug: "talking-head-rough-cut",
         title: "口播粗剪与节奏收紧（兼容别名）",
-        description: "去除口播气口、口误与重拍，自动同步精准字幕并自查切点。",
+        description: "去除气口、口误与重拍，分档压缩停顿，切点吸附真实静音并用声音质检自查。",
         content: r#"# 口播粗剪与节奏收紧（talking-head-rough-cut）
 
-1. 先调用 `read_script`（若未转写先调 `transcribe_asset_local`）。
-2. 如存在长气口或 `呃/额/um/uh`，先调用 `clean_script({ only: "fillers,silence", silence: "compress:300" })`，再重新 `read_script`。
-3. 在最新 `timeline.md` 中用 `~~...~~` 删除口误与失败重拍（保留完整表达与自然衔接），调用 `apply_script({ timelineMd, syncCaptions: true })` 一步重建多段并同步 C1 字幕。
-4. 改完调用 `validate_timeline` 和 `view_timeline_frames({ cuts: true })` 自查无黑缝/无重叠后再用白话向用户汇报。
+完整规则见 `talking-head-guide`，核心要点：
+1. `read_script`（未转写先 `transcribe_asset_local`）。
+2. 有长气口或 `呃/额/um/uh` 时：`clean_script({ only: "fillers,silence", silence: "compress:300" })`（分档压缩，保留句内短、句间长的节奏；不要用 `max:` 统一封顶），然后重新 `read_script`。
+3. 在 `timeline.md` 中用 `~~...~~` 删口误与失败重拍：只在停顿处下刀、优先整句整短语、重拍只留最后完整的一遍、保留新句前的换气；`apply_script({ timelineMd, syncCaptions: true })`。
+4. `validate_timeline` 自查：`CUT_IN_SPEECH` → `refine_cuts`；`CUT_IN_CONNECTED_SPEECH` → 把删除扩到完整短语再 `apply_script`；`CUT_PAUSE_TOO_SHORT` → 放宽停顿；再 `view_timeline_frames({ cuts: true })` 翻页抽检全部切点，达标后白话汇报。
 "#,
     },
     BuiltinSkill {
         slug: "cut-review",
         title: "成片审片与改完自查（Cut Review）",
-        description: "对当前成片执行结构化技术质检、切点抽帧与字幕核对，输出带证据锚点的审片结论。",
+        description: "对当前成片执行结构化技术质检与切点声音质检（吞字/粘连/节奏）、切点抽帧与字幕核对，输出带证据锚点的审片结论。",
         content: r#"# 成片审片与自查（cut-review）
 
-1. 调用 `validate_timeline` 获取确定性技术质检报告（意外黑缝、同轨重叠、缺失素材、超长字幕、残留长停顿、跳剪切点帧列表）。
+1. 调用 `validate_timeline` 获取确定性质检报告：
+   - 画面 / 结构：意外黑缝、同轨重叠、缺失素材、超长字幕、残留长停顿、跳剪切点帧列表；
+   - **声音**（`audioCutStats` + issues）：切在发音中（`CUT_IN_SPEECH` 可吸附修复 / `CUT_IN_CONNECTED_SPEECH` 需改剪辑决策）、停顿过短粘连（`CUT_PAUSE_TOO_SHORT`）、停顿过于均匀（`PAUSES_TOO_UNIFORM`）、停顿分布 p10/p50/p90 与变异系数。
 2. 调用 `read_captions` 检查 C1 字幕是否有错字、超长行（>22 字）或与口播不同步。
-3. 调用 `view_timeline_frames({ cuts: true })` 查看首尾及每个跳剪切点前后画面，确认无黑屏、无遮脸。
-4. 若发现问题且用户要求修复：优先用 `apply_script` / `clean_script` / `edit_captions` 做最小改动，改完再次 `validate_timeline` 复核。
+3. 调用 `view_timeline_frames({ cuts: true })`，按 `cutOffset` 翻页查看全部跳剪切点前后画面，确认无黑屏、无遮脸。
+4. 若发现问题且用户要求修复：吞字优先 `refine_cuts`；连读处与停顿问题用 `apply_script` / `clean_script` 做最小改动；字幕用 `edit_captions`。改完再次 `validate_timeline` 复核。
 5. 汇报结论分「已通过 / 待修复 / 可选优化」，每条附具体时间码证据，绝不笼统敷衍。
 "#,
     },

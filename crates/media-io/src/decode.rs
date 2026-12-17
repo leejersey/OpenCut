@@ -88,6 +88,38 @@ pub fn decode_frame_rgba(
     })
 }
 
+/// 计算音频能量包络：每 `bin_ms` 毫秒一个 RMS 值（dBFS），用于把剪辑切点吸附到真实静音处
+pub fn compute_energy_envelope(path: &Path, bin_ms: u32) -> MediaIoResult<Vec<f32>> {
+    const SR: u32 = 8_000;
+    let samples = extract_pcm_f32(path, SR, 1)?;
+    let per_bin = ((SR as u64 * bin_ms.max(1) as u64) / 1000).max(1) as usize;
+    Ok(samples
+        .chunks(per_bin)
+        .map(|c| {
+            let rms = (c.iter().map(|x| x * x).sum::<f32>() / c.len().max(1) as f32).sqrt();
+            20.0 * rms.max(1e-6).log10()
+        })
+        .collect())
+}
+
+/// 从规整 PCM（48kHz 立体声 s16le）文件读取 `[start_frame, start_frame + frames)`，返回交错 f32；越界部分截断
+pub fn read_conformed_pcm(path: &Path, start_frame: u64, frames: u64) -> MediaIoResult<Vec<f32>> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut file = std::fs::File::open(path)?;
+    let total_frames = file.metadata()?.len() / 4;
+    if start_frame >= total_frames {
+        return Ok(Vec::new());
+    }
+    let frames = frames.min(total_frames - start_frame);
+    file.seek(SeekFrom::Start(start_frame * 4))?;
+    let mut bytes = vec![0u8; (frames * 4) as usize];
+    file.read_exact(&mut bytes)?;
+    Ok(bytes
+        .chunks_exact(2)
+        .map(|b| i16::from_le_bytes([b[0], b[1]]) as f32 / 32768.0)
+        .collect())
+}
+
 /// 直接以 file: 协议读取本地音视频并解码为交错 f32le PCM（禁止 stdin 管道防 moov 尾部失帧）
 pub fn extract_pcm_f32(path: &Path, sample_rate: u32, channels: u16) -> MediaIoResult<Vec<f32>> {
     extract_pcm_f32_range(path, sample_rate, channels, 0.0, None)

@@ -1,5 +1,6 @@
 //! Tauri 2 桌面宿主入口：共享 SQLite / GPU / 本地推理状态 + 后台常驻 axum MCP Server + 实时同步广播
 
+use opencut_audio_engine::preview::PreviewAudioMixer;
 use opencut_core::{format_srt, parse_srt, CaptionCue, MediaAsset, ProjectDoc, ProjectSummary};
 use opencut_export::{export_project_to_mp4, ExportRequest, ExportSummary};
 use opencut_gpu_engine::{probe_gpu_adapter, GpuAdapterSummary, GpuCompositor};
@@ -33,6 +34,8 @@ pub struct AppState {
     pub compositor: Arc<Mutex<Option<GpuCompositor>>>,
     /// 最近一次随预览请求下发的工程快照：文档未变时前端只发帧号，避免每帧 JSON 序列化整份工程
     pub preview_doc: Arc<Mutex<Option<ProjectDoc>>>,
+    /// 实时预览混音器（声音主时钟的数据源）
+    pub audio_mixer: Arc<PreviewAudioMixer>,
     pub inference: InferenceScheduler,
     pub mcp: McpServerState,
     pub export_cancel: Arc<AtomicBool>,
@@ -231,6 +234,59 @@ async fn render_preview_frame(
     })
     .await
     .map_err(|e| format!("预览渲染任务异常: {e}"))?
+}
+
+/// 实时预览音频：混出时间轴 `[start_frame, start_frame + frame_count)` 的 48kHz 立体声，
+/// 以交错 f32 小端字节直接返回（前端 Web Audio 无缝排队播放）。`doc` 为空时复用缓存的工程快照。
+#[tauri::command]
+async fn mix_preview_audio(
+    state: State<'_, AppState>,
+    doc: Option<ProjectDoc>,
+    start_frame: i64,
+    frame_count: i64,
+) -> Result<tauri::ipc::Response, String> {
+    let preview_doc = Arc::clone(&state.preview_doc);
+    let mixer = Arc::clone(&state.audio_mixer);
+    tokio::task::spawn_blocking(move || {
+        let doc = {
+            let mut cached = preview_doc
+                .lock()
+                .map_err(|_| "预览工程快照锁异常".to_string())?;
+            if let Some(d) = doc {
+                mixer.prewarm(&d);
+                *cached = Some(d);
+            }
+            cached
+                .clone()
+                .ok_or_else(|| "预览工程快照尚未下发".to_string())?
+        };
+        let pcm = mixer.mix_window(&doc, start_frame.max(0), frame_count.clamp(1, 60 * 60));
+        let mut bytes = Vec::with_capacity(pcm.len() * 4);
+        for s in pcm {
+            bytes.extend_from_slice(&s.to_le_bytes());
+        }
+        Ok(tauri::ipc::Response::new(bytes))
+    })
+    .await
+    .map_err(|e| format!("预览混音任务异常: {e}"))?
+}
+
+/// 一键修复当前工程口播轨的切点（吸附到真实静音，补回被吞掉的字尾）；完成后通过 project-updated 通知前端刷新
+#[tauri::command]
+async fn refine_timeline_cuts(state: State<'_, AppState>, project_id: String) -> Result<String, String> {
+    let mcp = state.mcp.clone();
+    tokio::task::spawn_blocking(move || {
+        *mcp.active_project_id.lock().map_err(|_| "工程锁异常".to_string())? = Some(project_id);
+        let res = opencut_mcp_server::tools::handle_tool_call(&mcp, "refine_cuts", &serde_json::json!({}));
+        let text = res["content"][0]["text"].as_str().unwrap_or_default().to_string();
+        if res.get("isError").and_then(|v| v.as_bool()).unwrap_or(false) {
+            Err(text)
+        } else {
+            Ok(text)
+        }
+    })
+    .await
+    .map_err(|e| format!("切点修复任务异常: {e}"))?
 }
 
 #[tauri::command]
@@ -481,12 +537,14 @@ pub fn run() {
     let mcp_for_bg = mcp_state.clone();
     let port_file = paths.mcp_port_file.clone();
 
+    let audio_mixer = Arc::new(PreviewAudioMixer::new(Arc::clone(&cache)));
     tauri::Builder::default()
         .manage(AppState {
             store,
             cache,
             compositor,
             preview_doc: Arc::new(Mutex::new(None)),
+            audio_mixer,
             inference,
             mcp: mcp_state,
             export_cancel: Arc::new(AtomicBool::new(false)),
@@ -535,6 +593,8 @@ pub fn run() {
             import_local_media,
             reveal_in_file_manager,
             render_preview_frame,
+            mix_preview_audio,
+            refine_timeline_cuts,
             get_asset_waveform,
             get_asset_thumbnail,
             get_asset_playable_audio,

@@ -14,10 +14,31 @@ use std::io::Write;
 use std::path::Path;
 use thiserror::Error;
 
+pub mod preview;
+
 pub const INTERNAL_SAMPLE_RATE: u32 = 48_000;
 pub const INTERNAL_CHANNELS: u16 = 2;
-/// 剪辑切点自动去爆音微淡化时长（秒）：片段首尾无显式淡入淡出、且与相邻片段源不连续时生效
+/// 片段首尾没有相邻片段时的去爆音微淡化时长（秒）
 pub const AUTO_DECLICK_SEC: f64 = 0.004;
+/// 跳剪点（与相邻片段源不连续）的等功率交叉淡化总时长（秒）：前段越过切点多播一半、后段提前一半开始，
+/// 用源素材在切点外的余量（handle）互相重叠，平滑掉环境底噪 / 呼吸的突变
+pub const CUT_CROSSFADE_SEC: f64 = 0.015;
+
+/// 片段一侧边缘的处理方式
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EdgeMode {
+    /// 与相邻片段在时间轴和源上都连续（原地切分）：不做任何处理
+    Continuous,
+    /// 跳剪：与相邻片段等功率交叉淡化（越过边缘使用源 handle）
+    Crossfade,
+    /// 没有相邻片段：边缘内侧短淡入 / 淡出
+    Fade,
+}
+
+/// 等功率淡化曲线：x 从 0 到 1，增益从 0 到 1（与对侧 cos 曲线功率和恒定）
+fn equal_power(x: f64) -> f32 {
+    (x.clamp(0.0, 1.0) * std::f64::consts::FRAC_PI_2).sin() as f32
+}
 
 #[derive(Debug, Error)]
 pub enum AudioEngineError {
@@ -61,6 +82,15 @@ pub struct DecodedAudioSource {
     pub kept_segments: Option<Vec<KeptSegment>>,
     /// `interleaved[0]` 对应的源素材采样帧序号（仅解码部分区间时非 0）
     pub src_offset_frames: usize,
+    /// 额外的不连续源区间（预览按窗口只解码用到的若干段，如跳剪 / 调换语序后同一素材相距很远的两段）
+    pub extra_spans: Vec<PcmSpan>,
+}
+
+/// 一段已解码的源区间：`interleaved[0]` 对应源采样帧 `src_offset_frames`
+#[derive(Debug, Clone)]
+pub struct PcmSpan {
+    pub src_offset_frames: usize,
+    pub interleaved: Vec<f32>,
 }
 
 impl DecodedAudioSource {
@@ -98,9 +128,21 @@ impl DecodedAudioSource {
         let Some(src_pos) = self.map_logical_sample(logical_sample) else {
             return (0.0, 0.0);
         };
-        let src_pos = src_pos - self.src_offset_frames as f64;
-        let frames = self.total_frames();
-        if frames == 0 || src_pos < 0.0 || src_pos >= frames as f64 {
+        let primary_frames = self.total_frames();
+        let primary_pos = src_pos - self.src_offset_frames as f64;
+        let (data, src_pos, frames) = if primary_pos >= 0.0 && primary_pos < primary_frames as f64 {
+            (&self.interleaved, primary_pos, primary_frames)
+        } else if let Some(span) = self.extra_spans.iter().find(|sp| {
+            let rel = src_pos - sp.src_offset_frames as f64;
+            let ch = self.channels.max(1) as usize;
+            rel >= 0.0 && rel < (sp.interleaved.len() / ch) as f64
+        }) {
+            let ch = self.channels.max(1) as usize;
+            (&span.interleaved, src_pos - span.src_offset_frames as f64, span.interleaved.len() / ch)
+        } else {
+            return (0.0, 0.0);
+        };
+        if frames == 0 {
             return (0.0, 0.0);
         }
         let idx0 = src_pos.floor() as usize;
@@ -110,11 +152,11 @@ impl DecodedAudioSource {
 
         let read_lr = |i: usize| -> (f32, f32) {
             if ch == 1 {
-                let v = self.interleaved[i];
+                let v = data[i];
                 (v, v)
             } else {
                 let base = i * ch;
-                (self.interleaved[base], self.interleaved[base + 1])
+                (data[base], data[base + 1])
             }
         };
 
@@ -141,8 +183,8 @@ pub fn mix_timeline_window(
         return out;
     }
 
-    let window_end_frame = start_frame + frame_count;
     let declick_samples = AUTO_DECLICK_SEC * spec.sample_rate as f64;
+    let half_xfade = CUT_CROSSFADE_SEC * spec.sample_rate as f64 / 2.0;
 
     for item in &timeline.items {
         if item.disabled || (item.kind != ClipKind::Audio && item.kind != ClipKind::Video) {
@@ -161,42 +203,69 @@ pub fn mix_timeline_window(
             continue;
         };
 
-        let item_end = item.start_frame + item.duration_in_frames;
-        let overlap_start = start_frame.max(item.start_frame);
-        let overlap_end = window_end_frame.min(item_end);
-        if overlap_end <= overlap_start {
+        let (edge_in, edge_out) = edge_modes(timeline, item);
+        let fade_in_samples = (item.fade_in_frames.max(0) as f64) * samples_per_frame;
+        let fade_out_samples = (item.fade_out_frames.max(0) as f64) * samples_per_frame;
+        // 显式淡入淡出优先；否则跳剪点交叉淡化，需要越过片段边缘渲染 handle
+        let crossfade_in = fade_in_samples <= 1.0 && edge_in == EdgeMode::Crossfade;
+        let crossfade_out = fade_out_samples <= 1.0 && edge_out == EdgeMode::Crossfade;
+        let ext_in = if crossfade_in { half_xfade } else { 0.0 };
+        let ext_out = if crossfade_out { half_xfade } else { 0.0 };
+
+        let item_start_sample = (item.start_frame as f64) * samples_per_frame;
+        let item_duration_samples = (item.duration_in_frames as f64) * samples_per_frame;
+        let window_start_sample = (start_frame as f64) * samples_per_frame;
+        let render_start = (item_start_sample - ext_in - window_start_sample).floor().max(0.0) as usize;
+        let render_end = ((item_start_sample + item_duration_samples + ext_out - window_start_sample).ceil().max(0.0)
+            as usize)
+            .min(total_out_samples);
+        if render_end <= render_start {
             continue;
         }
 
-        let out_start_sample = (((overlap_start - start_frame) as f64) * samples_per_frame).floor() as usize;
-        let out_end_sample = ((((overlap_end - start_frame) as f64) * samples_per_frame).ceil() as usize)
-            .min(total_out_samples);
-
-        let item_duration_samples = (item.duration_in_frames as f64) * samples_per_frame;
-        let fade_in_samples = (item.fade_in_frames.max(0) as f64) * samples_per_frame;
-        let fade_out_samples = (item.fade_out_frames.max(0) as f64) * samples_per_frame;
         let src_in_samples = (item.src_in_frame.max(0) as f64) * ((source.sample_rate as f64) / fps);
         let rate_ratio =
             item.playback_rate.max(0.05) * (source.sample_rate as f64) / (spec.sample_rate as f64);
-        let (declick_in, declick_out) = declick_edges(timeline, item);
 
-        for out_idx in out_start_sample..out_end_sample {
-            let timeline_sample = (start_frame as f64) * samples_per_frame + out_idx as f64;
-            let local_sample = timeline_sample - (item.start_frame as f64) * samples_per_frame;
-            if local_sample < 0.0 || local_sample >= item_duration_samples {
+        for out_idx in render_start..render_end {
+            let local_sample = window_start_sample + out_idx as f64 - item_start_sample;
+            if local_sample < -ext_in || local_sample >= item_duration_samples + ext_out {
                 continue;
             }
+            let dist_to_end = item_duration_samples - local_sample;
 
             let mut gain = item.volume;
-            if fade_in_samples > 1.0 && local_sample < fade_in_samples {
-                gain *= (local_sample / fade_in_samples) as f32;
-            } else if declick_in && local_sample < declick_samples {
+            if fade_in_samples > 1.0 {
+                if local_sample < 0.0 {
+                    continue;
+                }
+                if local_sample < fade_in_samples {
+                    gain *= (local_sample / fade_in_samples) as f32;
+                }
+            } else if crossfade_in {
+                if local_sample < half_xfade {
+                    gain *= equal_power((local_sample + half_xfade) / (2.0 * half_xfade));
+                }
+            } else if local_sample < 0.0 {
+                continue;
+            } else if edge_in == EdgeMode::Fade && local_sample < declick_samples {
                 gain *= (local_sample / declick_samples) as f32;
             }
-            let dist_to_end = item_duration_samples - local_sample;
-            if fade_out_samples > 1.0 && dist_to_end < fade_out_samples {
-                gain *= (dist_to_end / fade_out_samples) as f32;
-            } else if declick_out && dist_to_end < declick_samples {
+
+            if fade_out_samples > 1.0 {
+                if dist_to_end <= 0.0 {
+                    continue;
+                }
+                if dist_to_end < fade_out_samples {
+                    gain *= (dist_to_end / fade_out_samples) as f32;
+                }
+            } else if crossfade_out {
+                if dist_to_end < half_xfade {
+                    gain *= equal_power((dist_to_end + half_xfade) / (2.0 * half_xfade));
+                }
+            } else if dist_to_end <= 0.0 {
+                continue;
+            } else if edge_out == EdgeMode::Fade && dist_to_end < declick_samples {
                 gain *= (dist_to_end / declick_samples) as f32;
             }
 
@@ -216,8 +285,8 @@ pub fn mix_timeline_window(
     out
 }
 
-/// 判断片段首/尾是否需要自动去爆音：与同轨相邻片段在时间轴和源素材上都连续（原地切分）时不淡化，避免产生音量凹陷
-fn declick_edges(timeline: &Timeline, item: &opencut_core::TimelineItem) -> (bool, bool) {
+/// 判断片段首 / 尾的处理方式：同轨紧邻片段源连续 → 不处理；紧邻但源不连续（跳剪）→ 交叉淡化；无紧邻片段 → 短淡化
+fn edge_modes(timeline: &Timeline, item: &opencut_core::TimelineItem) -> (EdgeMode, EdgeMode) {
     let item_end = item.start_frame + item.duration_in_frames;
     let src_continuous = |a: &opencut_core::TimelineItem, b: &opencut_core::TimelineItem| {
         // a 紧接在 b 之前
@@ -226,21 +295,25 @@ fn declick_edges(timeline: &Timeline, item: &opencut_core::TimelineItem) -> (boo
             && (a.playback_rate - b.playback_rate).abs() < 1e-6
             && (a_src_end - b.src_in_frame as f64).abs() < 1.0
     };
-    let mut declick_in = true;
-    let mut declick_out = true;
+    let mut edge_in = EdgeMode::Fade;
+    let mut edge_out = EdgeMode::Fade;
     for other in &timeline.items {
-        if other.id == item.id || other.track_id != item.track_id || other.disabled {
+        if other.id == item.id
+            || other.track_id != item.track_id
+            || other.disabled
+            || !matches!(other.kind, ClipKind::Audio | ClipKind::Video)
+        {
             continue;
         }
         let other_end = other.start_frame + other.duration_in_frames;
-        if other_end == item.start_frame && src_continuous(other, item) {
-            declick_in = false;
+        if other_end == item.start_frame {
+            edge_in = if src_continuous(other, item) { EdgeMode::Continuous } else { EdgeMode::Crossfade };
         }
-        if other.start_frame == item_end && src_continuous(item, other) {
-            declick_out = false;
+        if other.start_frame == item_end {
+            edge_out = if src_continuous(item, other) { EdgeMode::Continuous } else { EdgeMode::Crossfade };
         }
     }
-    (declick_in, declick_out)
+    (edge_in, edge_out)
 }
 
 /// 流式写 16-bit WAV：分窗混音时逐块追加，结束时回填 RIFF / data 长度
@@ -358,6 +431,7 @@ mod tests {
                 channels: 2,
                 interleaved: pcm,
                 src_offset_frames: 0,
+                extra_spans: Vec::new(),
                 kept_segments: Some(vec![KeptSegment {
                     src_start_sample: 24_000,
                     src_end_sample: 48_000,
@@ -399,7 +473,7 @@ mod tests {
     }
 
     #[test]
-    fn cut_points_get_declick_but_in_place_splits_stay_flat() {
+    fn jump_cuts_crossfade_and_in_place_splits_stay_flat() {
         let mut map = HashMap::new();
         map.insert(
             "asset_a".to_string(),
@@ -409,19 +483,28 @@ mod tests {
                 interleaved: vec![0.5_f32; 48_000 * 2 * 4],
                 kept_segments: None,
                 src_offset_frames: 0,
+                extra_spans: Vec::new(),
             },
         );
         let spec = AudioEngineSpec::default();
 
-        // 跳剪：a 播源 0-30 帧，b 播源 60-90 帧 → 切点两侧应有微淡化
+        // 跳剪：a 播源 0-30 帧，b 播源 60-90 帧 → 切点等功率交叉淡化（无凹陷、无突变）
         let mut tl = Timeline::new_default("tl_1", "主轴");
         tl.fps = 30;
         tl.items.push(clip("a", 0, 30, 0));
         tl.items.push(clip("b", 30, 30, 60));
         let out = mix_timeline_window(&tl, &map, 0, 60, &spec);
         let at_cut = 48_000; // 第 1 秒处（立体声样本索引 = 帧 * 2）
-        assert!(out[at_cut * 2].abs() < 0.05, "切点处应被淡到接近 0");
-        assert!((out[(at_cut + 1000) * 2] - 0.5).abs() < 1e-3, "淡化只影响几毫秒");
+        assert!(out[at_cut * 2] > 0.45, "交叉淡化不应在切点处凹陷: {}", out[at_cut * 2]);
+        let max_step = (at_cut - 600..at_cut + 600)
+            .map(|i| (out[(i + 1) * 2] - out[i * 2]).abs())
+            .fold(0.0_f32, f32::max);
+        assert!(max_step < 0.01, "切点附近相邻采样不应突变: {max_step}");
+        assert!((out[(at_cut + 1000) * 2] - 0.5).abs() < 1e-3, "交叉淡化只影响 ±7.5ms");
+        assert!((out[(at_cut - 1000) * 2] - 0.5).abs() < 1e-3);
+        // 时间轴末尾（无相邻片段）仍短淡出到接近 0
+        let last = 60 * 1600 - 1;
+        assert!(out[last * 2].abs() < 0.05, "无相邻片段的结尾应淡出");
 
         // 原地切分：b 源接续 a → 切点不应凹陷
         let mut tl2 = Timeline::new_default("tl_2", "主轴");
@@ -442,6 +525,7 @@ mod tests {
                 interleaved: vec![0.25_f32; 48_000 * 2],
                 kept_segments: None,
                 src_offset_frames: 96_000,
+                extra_spans: Vec::new(),
             },
         );
         let mut tl3 = Timeline::new_default("tl_3", "主轴");

@@ -86,6 +86,43 @@ impl DerivativeCache {
         Ok(file)
     }
 
+    /// 预览混音用的「规整 PCM」缓存路径：48kHz / 立体声 / s16le 裸数据，可按采样精确随机读取
+    pub fn conformed_pcm_path(&self, path: &Path) -> PathBuf {
+        let key = self.cache_key(path, "conformed_pcm_s16le_48k_stereo");
+        self.root_dir.join(format!("{key}_audio.pcm"))
+    }
+
+    pub fn conformed_pcm_if_ready(&self, path: &Path) -> Option<PathBuf> {
+        let file = self.conformed_pcm_path(path);
+        file.exists().then_some(file)
+    }
+
+    /// 生成规整 PCM（一次性全量解码，之后任意位置读取都是零解码、采样精确）
+    pub fn build_conformed_pcm(&self, path: &Path) -> MediaIoResult<PathBuf> {
+        let file = self.conformed_pcm_path(path);
+        if file.exists() {
+            return Ok(file);
+        }
+        // 临时文件名每次唯一：同一素材被并发请求时各自写入，最后原子 rename，互不破坏
+        let tmp = file.with_extension(format!("tmp-{}.pcm", uuid::Uuid::new_v4().simple()));
+        let file_url = format!("file:{}", path.display());
+        let output = Command::new(resolve_ffmpeg_bin())
+            .args([
+                "-v", "error", "-nostdin", "-protocol_whitelist", "file", "-i", &file_url,
+                "-map", "0:a:0", "-vn", "-ac", "2", "-ar", "48000", "-c:a", "pcm_s16le", "-f", "s16le", "-y",
+            ])
+            .arg(&tmp)
+            .output()?;
+        if !output.status.success() {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(MediaIoError::Process(
+                String::from_utf8_lossy(&output.stderr).to_string(),
+            ));
+        }
+        std::fs::rename(&tmp, &file)?;
+        Ok(file)
+    }
+
     /// 获取或生成供 WebView 实时多轨回放的轻量 48kHz AAC 音频代理文件（.m4a, faststart）
     pub fn get_or_build_playable_audio(&self, path: &Path) -> MediaIoResult<PathBuf> {
         let key = self.cache_key(path, "playable_audio_aac_48k");

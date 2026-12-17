@@ -1,0 +1,310 @@
+//! 剪辑切点吸附到真实静音。
+//!
+//! ASR（尤其 Whisper 系列）的逐字时间戳普遍偏早：字的尾音常常比 `end_ms` 多出 40~220ms。
+//! 直接按时间戳切会吞掉字尾，衔接处听起来像「卡一下」。这里用源音频的能量包络修正切点：
+//! - 片段结尾：从 ASR 结束时间往后找，直到声音真正停下（持续静音），再留少量余量；
+//! - 片段开头：从 ASR 开始时间往前找，到真正起音之前；
+//! - 搜索都不越过相邻字（含被删掉的字）的边界，避免把删掉的口癖又带回来；
+//!   找不到持续静音时取窗口内能量最低点（两字之间的谷底）。
+
+use opencut_media_io::compute_energy_envelope;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock};
+
+const BIN_MS: u64 = 10;
+/// 结尾向后最多搜索的时长
+const MAX_TAIL_SEARCH_MS: u64 = 300;
+/// 开头向前最多搜索的时长
+const MAX_HEAD_SEARCH_MS: u64 = 300;
+/// 认定为「声音已停」所需的连续静音时长
+const QUIET_RUN_MS: u64 = 30;
+/// 吸附到静音后保留的呼吸余量
+pub const SNAP_PAD_MS: u64 = 20;
+/// 允许越过相邻字 ASR 边界的容差（相邻字的时间戳同样可能偏早）
+const NEIGHBOR_SLACK_MS: u64 = 60;
+
+pub struct EnergyEnvelope {
+    db: Vec<f32>,
+    floor_db: f32,
+}
+
+fn envelope_cache() -> &'static Mutex<HashMap<PathBuf, Arc<EnergyEnvelope>>> {
+    static CACHE: OnceLock<Mutex<HashMap<PathBuf, Arc<EnergyEnvelope>>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+impl EnergyEnvelope {
+    pub fn from_db(db: Vec<f32>) -> Self {
+        let mut sorted: Vec<f32> = db.iter().copied().filter(|v| v.is_finite()).collect();
+        sorted.sort_by(|a, b| a.total_cmp(b));
+        let floor_db = sorted
+            .get(sorted.len() / 10)
+            .copied()
+            .unwrap_or(-60.0);
+        Self { db, floor_db }
+    }
+
+    /// 加载（并按路径缓存）素材的能量包络；首次需解码整段音频
+    pub fn load(path: &Path) -> Option<Arc<Self>> {
+        if let Some(env) = envelope_cache().lock().ok()?.get(path) {
+            return Some(Arc::clone(env));
+        }
+        let db = compute_energy_envelope(path, BIN_MS as u32).ok()?;
+        let env = Arc::new(Self::from_db(db));
+        envelope_cache()
+            .lock()
+            .ok()?
+            .insert(path.to_path_buf(), Arc::clone(&env));
+        Some(env)
+    }
+
+    fn db_at(&self, ms: u64) -> f32 {
+        self.db
+            .get((ms / BIN_MS) as usize)
+            .copied()
+            .unwrap_or(self.floor_db)
+    }
+
+    /// 静音门限：以切点附近 ±2s 的局部底噪（房间环境声）为基准 +8dB，且至少比附近说话电平低 15dB。
+    /// 不用全局底噪：片头片尾的数字静音会把门限拉得过低，导致在有环境声的素材上永远等不到「静音」。
+    pub fn threshold_near(&self, ms: u64) -> f32 {
+        let lo = ms.saturating_sub(2000) / BIN_MS;
+        let hi = ((ms + 2000) / BIN_MS) as usize;
+        let mut window: Vec<f32> = self
+            .db
+            .get(lo as usize..hi.min(self.db.len()))
+            .unwrap_or(&[])
+            .to_vec();
+        if window.is_empty() {
+            return self.floor_db + 8.0;
+        }
+        window.sort_by(|a, b| a.total_cmp(b));
+        let local_floor = window[window.len() / 10];
+        let speech_level = window[window.len() * 9 / 10];
+        (local_floor + 8.0).min(speech_level - 15.0)
+    }
+
+    fn quiet_run_from(&self, t: u64, thr: f32) -> bool {
+        (0..QUIET_RUN_MS / BIN_MS).all(|k| self.db_at(t + k * BIN_MS) < thr)
+    }
+
+    fn argmin(&self, lo: u64, hi: u64) -> u64 {
+        let mut best = (lo, f32::MAX);
+        let mut t = lo;
+        while t <= hi {
+            let v = self.db_at(t);
+            if v < best.1 {
+                best = (t, v);
+            }
+            t += BIN_MS;
+        }
+        best.0
+    }
+
+    /// `ms` 之后 `max_ms` 内是否存在可下刀的持续静音
+    pub fn quiet_after(&self, ms: u64, max_ms: u64) -> bool {
+        let thr = self.threshold_near(ms);
+        let mut t = ms;
+        while t <= ms + max_ms {
+            if self.quiet_run_from(t, thr) {
+                return true;
+            }
+            t += BIN_MS;
+        }
+        false
+    }
+
+    /// `ms` 之前 `max_ms` 内是否存在可下刀的持续静音
+    pub fn quiet_before(&self, ms: u64, max_ms: u64) -> bool {
+        let thr = self.threshold_near(ms);
+        let lo = ms.saturating_sub(max_ms).max(QUIET_RUN_MS);
+        let mut t = ms;
+        while t >= lo {
+            if self.quiet_run_from(t - QUIET_RUN_MS, thr) {
+                return true;
+            }
+            t -= BIN_MS;
+        }
+        false
+    }
+
+    /// `[lo, hi)` 内是否有发音（任一 10ms 片段高于附近静音门限）
+    pub fn has_speech(&self, lo: u64, hi: u64) -> bool {
+        let thr = self.threshold_near(lo);
+        let mut t = lo;
+        while t < hi {
+            if self.db_at(t) >= thr {
+                return true;
+            }
+            t += BIN_MS;
+        }
+        false
+    }
+
+    /// 从 `ms` 往前，到最近一次发音结束之间的静音时长（最多看 `max_ms`）
+    pub fn silence_before(&self, ms: u64, max_ms: u64) -> u64 {
+        let thr = self.threshold_near(ms);
+        let mut t = ms;
+        while t >= BIN_MS && ms - t < max_ms {
+            if self.db_at(t - BIN_MS) >= thr {
+                break;
+            }
+            t -= BIN_MS;
+        }
+        ms - t
+    }
+
+    /// 从 `ms` 往后，到下一次发音开始之间的静音时长（最多看 `max_ms`）
+    pub fn silence_after(&self, ms: u64, max_ms: u64) -> u64 {
+        let thr = self.threshold_near(ms);
+        let mut t = ms;
+        while t - ms < max_ms {
+            if self.db_at(t) >= thr {
+                break;
+            }
+            t += BIN_MS;
+        }
+        t - ms
+    }
+
+    /// 片段结尾：`asr_end` 之后第一个持续静音处 + 余量；不超过 `hi_limit`
+    pub fn snap_end(&self, asr_end: u64, hi_limit: u64) -> u64 {
+        let hi = hi_limit.min(asr_end + MAX_TAIL_SEARCH_MS).max(asr_end);
+        let thr = self.threshold_near(asr_end);
+        let mut t = asr_end;
+        while t <= hi {
+            if self.quiet_run_from(t, thr) {
+                return (t + SNAP_PAD_MS).min(hi).max(asr_end);
+            }
+            t += BIN_MS;
+        }
+        // 尾音直接连到下一个字：切在两字之间的能量谷底
+        (self.argmin(asr_end, hi) + BIN_MS / 2).max(asr_end)
+    }
+
+    /// 片段开头：`asr_start` 之前最近的持续静音结束处 - 余量；不早于 `lo_limit`
+    pub fn snap_start(&self, asr_start: u64, lo_limit: u64) -> u64 {
+        let lo = lo_limit.max(asr_start.saturating_sub(MAX_HEAD_SEARCH_MS)).min(asr_start);
+        let thr = self.threshold_near(asr_start + 200);
+        let mut t = asr_start + 2 * BIN_MS;
+        while t >= lo + QUIET_RUN_MS {
+            if self.quiet_run_from(t - QUIET_RUN_MS, thr) {
+                return t.saturating_sub(SNAP_PAD_MS).max(lo).min(asr_start);
+            }
+            t -= BIN_MS;
+        }
+        self.argmin(lo, asr_start).min(asr_start)
+    }
+}
+
+/// 源素材上的相邻字边界查询（按开始时间排序的全部 ASR 词，含已删除的）
+pub struct WordBounds {
+    words: Vec<(u64, u64)>,
+}
+
+impl WordBounds {
+    pub fn new(mut words: Vec<(u64, u64)>) -> Self {
+        words.sort_unstable();
+        Self { words }
+    }
+
+    /// 源上紧邻 `start_ms` 之前那个字（含已删除的字）的结束时间，无容差
+    pub fn prev_word_end(&self, start_ms: u64) -> Option<u64> {
+        self.words
+            .iter()
+            .filter(|w| w.1 <= start_ms && w.0 < start_ms)
+            .map(|w| w.1)
+            .max()
+    }
+
+    /// 源上紧邻 `end_ms` 之后那个字（含已删除的字）的开始时间，无容差
+    pub fn next_word_start(&self, end_ms: u64) -> Option<u64> {
+        let idx = self.words.partition_point(|w| w.0 < end_ms);
+        self.words.get(idx).map(|w| w.0)
+    }
+
+    /// 严格在 `end_ms` 之后开始的下一个字的开始时间（+容差），作为结尾搜索上限
+    pub fn next_start_after(&self, end_ms: u64) -> Option<u64> {
+        let idx = self.words.partition_point(|w| w.0 <= end_ms);
+        self.words.get(idx).map(|w| w.0 + NEIGHBOR_SLACK_MS)
+    }
+
+    /// 严格在 `start_ms` 之前结束的上一个字的结束时间（-容差），作为开头搜索下限
+    pub fn prev_end_before(&self, start_ms: u64) -> Option<u64> {
+        self.words
+            .iter()
+            .filter(|w| w.1 <= start_ms && w.0 < start_ms)
+            .map(|w| w.1)
+            .max()
+            .map(|e| e.saturating_sub(NEIGHBOR_SLACK_MS))
+    }
+}
+
+/// 吸附一个源区间 `[start_ms, end_ms)`：开头只会提前、结尾只会延后，且不越过相邻字
+pub fn snap_span(env: &EnergyEnvelope, bounds: Option<&WordBounds>, start_ms: u64, end_ms: u64) -> (u64, u64) {
+    let hi = bounds
+        .and_then(|b| b.next_start_after(end_ms))
+        .unwrap_or(end_ms + MAX_TAIL_SEARCH_MS);
+    let lo = bounds
+        .and_then(|b| b.prev_end_before(start_ms))
+        .unwrap_or(start_ms.saturating_sub(MAX_HEAD_SEARCH_MS));
+    let new_end = env.snap_end(end_ms, hi).max(end_ms);
+    let new_start = env.snap_start(start_ms, lo).min(start_ms);
+    (new_start, new_end)
+}
+
+/// 帧对齐：开头向下取整、结尾向上取整，保证不会因帧网格切进发音
+pub fn frames_covering(start_ms: u64, end_ms: u64, fps: f64) -> (i64, i64) {
+    let start_f = ((start_ms as f64 / 1000.0) * fps).floor().max(0.0) as i64;
+    let end_f = ((end_ms as f64 / 1000.0) * fps).ceil() as i64;
+    (start_f, (end_f - start_f).max(1))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 构造包络：语音段 -15dB，静音 -60dB
+    fn env_with_speech(spans: &[(u64, u64)], total_ms: u64) -> EnergyEnvelope {
+        let db = (0..total_ms / BIN_MS)
+            .map(|b| {
+                let t = b * BIN_MS;
+                if spans.iter().any(|&(s, e)| t >= s && t < e) { -15.0 } else { -60.0 }
+            })
+            .collect();
+        EnergyEnvelope::from_db(db)
+    }
+
+    #[test]
+    fn extends_early_asr_end_to_real_silence() {
+        // 实际发音 1000~1300ms，ASR 说 1000~1180（偏早 120ms）
+        let env = env_with_speech(&[(1000, 1300), (2000, 2400)], 4000);
+        let end = env.snap_end(1180, 2000);
+        assert!((1300..=1330).contains(&end), "尾音应保留到 ~1300ms，实际 {end}");
+        let start = env.snap_start(2030, 1300);
+        assert!((1970..=2000).contains(&start), "开头应提前到起音前，实际 {start}");
+    }
+
+    #[test]
+    fn never_crosses_into_next_word_without_pause() {
+        // 两个字之间没有静音，但中间有能量低谷 1240ms
+        let mut db: Vec<f32> = (0..300).map(|_| -60.0).collect();
+        for (b, v) in db.iter_mut().enumerate().take(150).skip(100) {
+            let t = b as u64 * BIN_MS;
+            *v = if (1230..1260).contains(&t) { -32.0 } else { -14.0 };
+        }
+        let env = EnergyEnvelope::from_db(db);
+        let bounds = WordBounds::new(vec![(1000, 1180), (1250, 1500)]);
+        let (_, end) = snap_span(&env, Some(&bounds), 1000, 1180);
+        assert!(end <= 1250 + NEIGHBOR_SLACK_MS, "不得越过下一个字，实际 {end}");
+        assert!((1230..=1260).contains(&end), "应切在能量谷底，实际 {end}");
+    }
+
+    #[test]
+    fn frame_alignment_covers_span() {
+        let (s, d) = frames_covering(1010, 1290, 30.0);
+        assert!(s as f64 / 30.0 <= 1.010);
+        assert!((s + d) as f64 / 30.0 >= 1.290);
+    }
+}

@@ -396,6 +396,27 @@ export const desktopBridge = {
     return decodePreviewFrame(raw);
   },
 
+  /** 实时预览混音：返回时间轴 [startFrame, startFrame+frameCount) 的 48kHz 交错立体声 PCM；doc 为空时复用后端缓存快照 */
+  async mixPreviewAudio(
+    doc: ProjectDoc | null,
+    startFrame: number,
+    frameCount: number
+  ): Promise<Float32Array | null> {
+    if (!isTauriRuntime()) return null;
+    const raw = await invoke<ArrayBuffer>("mix_preview_audio", {
+      doc,
+      startFrame: Math.max(0, Math.round(startFrame)),
+      frameCount: Math.max(1, Math.round(frameCount)),
+    });
+    return new Float32Array(raw);
+  },
+
+  /** 一键修复口播轨切点（吸附到真实静音），返回结果 JSON 文本；工程更新通过 project-updated 事件同步 */
+  async refineTimelineCuts(projectId: string): Promise<string | null> {
+    if (!isTauriRuntime()) return null;
+    return invoke<string>("refine_timeline_cuts", { projectId });
+  },
+
   async getAssetWaveform(path: string, buckets = 96): Promise<number[]> {
     if (!isTauriRuntime()) return [];
     return invoke<number[]>("get_asset_waveform", { path, buckets });

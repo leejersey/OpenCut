@@ -58,6 +58,8 @@ interface TimelinePanelProps {
   onUpdateItem: (itemId: string, patch: Partial<TimelineItem>) => void;
   onSplitClipAtFrame: (itemId: string, splitFrame: number) => void;
   onSplitAtPlayhead: (allTracks?: boolean) => void;
+  /** 一键修复口播切点（吸附到真实静音，解决衔接处吞字 / 卡顿） */
+  onRefineCuts?: () => void;
   onTrimToPlayheadLeft: () => void;
   onTrimToPlayheadRight: () => void;
   onToggleDisabledSelected: () => void;
@@ -188,6 +190,7 @@ export const TimelinePanel = memo(function TimelinePanel({
   onUpdateItem,
   onSplitClipAtFrame,
   onSplitAtPlayhead,
+  onRefineCuts,
   onTrimToPlayheadLeft,
   onTrimToPlayheadRight,
   onToggleDisabledSelected,
@@ -918,6 +921,15 @@ export const TimelinePanel = memo(function TimelinePanel({
           >
             分割 (⌘B)
           </button>
+          {onRefineCuts && (
+            <button
+              className="btn-xs"
+              onClick={onRefineCuts}
+              title="按源音频把口播轨每个切点吸附到真实静音，补回被吞掉的字尾 / 字头（可 ⌘Z 撤回）"
+            >
+              🎧 修复切点
+            </button>
+          )}
           <button
             className="btn-xs"
             onClick={onTrimToPlayheadLeft}

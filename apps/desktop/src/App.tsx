@@ -24,6 +24,7 @@ import {
   type DraggingAssetState,
 } from "./components/TimelinePanel";
 import { buildClipFromAsset, buildTextClip } from "./editor/commands";
+import { docContentChanged } from "./editor/docIdentity";
 import { createPlayheadStore, WithPlayhead } from "./editor/playheadStore";
 import {
   createEditorHistory,
@@ -58,18 +59,6 @@ function isUserEditAction(action: AnyAction | HistoryControlAction): boolean {
     action.type === "redo" ||
     MUTATING_ACTION_TYPES.has(action.type as AtomicAction["type"])
   );
-}
-
-/** 文档为不可变结构：除 revision/updatedAt 外任一顶层字段引用变化即视为有未保存改动（取代整份 JSON.stringify 比较） */
-function hasUnsavedChanges(doc: ProjectDoc, saved: ProjectDoc | null): boolean {
-  if (!saved) return true;
-  if (doc === saved) return false;
-  const keys = new Set([...Object.keys(doc), ...Object.keys(saved)]) as Set<keyof ProjectDoc>;
-  for (const key of keys) {
-    if (key === "revision" || key === "updatedAt") continue;
-    if (doc[key] !== saved[key]) return true;
-  }
-  return false;
 }
 
 export function App() {
@@ -271,14 +260,14 @@ export function App() {
   // 发送给外部 AI Agent 前强制将未落盘的防抖改动写入 SQLite，确保 MCP 读到最新时间轴
   const flushSaveNow = useCallback(async (): Promise<ProjectDoc> => {
     if (!ready) return doc;
-    if (!hasUnsavedChanges(doc, lastSavedDocRef.current)) return doc;
+    if (!docContentChanged(doc, lastSavedDocRef.current)) return doc;
     return persistDoc(doc);
   }, [doc, persistDoc, ready]);
 
   // 500ms 防抖自动持久化到 SQLite（带 revision CAS 校验）
   useEffect(() => {
     if (!ready) return;
-    if (!hasUnsavedChanges(doc, lastSavedDocRef.current)) return;
+    if (!docContentChanged(doc, lastSavedDocRef.current)) return;
     setSaveStatus("saving");
     const timer = window.setTimeout(() => {
       persistDoc(doc).catch(() => {});
@@ -813,6 +802,21 @@ export function App() {
     timeline,
   ]);
 
+  const handleRefineCuts = useCallback(async () => {
+    try {
+      await flushSaveNow();
+      setStatusMessage("正在把切点吸附到真实静音…");
+      const raw = await desktopBridge.refineTimelineCuts(doc.id);
+      if (!raw) return;
+      const res = JSON.parse(raw) as { clipCount?: number; addedSec?: number };
+      setStatusMessage(
+        `已修复 ${res.clipCount ?? 0} 个片段的切点，补回 ${res.addedSec ?? 0}s 被吞掉的字音（⌘Z 可撤回）`
+      );
+    } catch (err) {
+      setStatusMessage(`切点修复失败: ${String(err)}`);
+    }
+  }, [doc.id, flushSaveNow]);
+
   const handleSwitchProject = async (id: string) => {
     const loaded = await desktopBridge.loadProject(id);
     if (!loaded) return;
@@ -1286,6 +1290,7 @@ export function App() {
               onSplitClipAtFrame={(itemId, splitFrame) =>
                 dispatch({ type: "item.split", itemId, splitFrame })
               }
+              onRefineCuts={handleRefineCuts}
               onSplitAtPlayhead={(allTracks = false) =>
                 dispatch({ type: "item.splitAtPlayhead", frame: playheadFrameRef.current, allTracks })
               }

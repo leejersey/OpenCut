@@ -18,6 +18,7 @@ base64.workspace = true
 chrono.workspace = true
 opencut-core.workspace = true
 opencut-export.workspace = true
+opencut-audio-engine.workspace = true
 opencut-gpu-engine.workspace = true
 opencut-inference.workspace = true
 opencut-mcp-server.workspace = true

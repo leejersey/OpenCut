@@ -863,10 +863,11 @@ async fn run_external_agent_turn_inner(
         【核心 AI 剪辑规范（对齐 OpenChatCut）】\n\
         1. 口播粗剪 / 去气口 / 删口误重拍 / 去口癖 / 挑高光 / 调语序：必须依赖 ASR 逐字稿与文档式剪辑！\n\
            - 先调 `read_script`（若提示未转写则先调 `transcribe_asset_local`）；\n\
-           - 批量去固定语气词（呃/额/um/uh）和压长气口先调 `clean_script`（如 `silence: \"compress:300\"`），清理后必须重新 `read_script` 拿到最新 `timeline.md`；\n\
+           - 批量去固定语气词（呃/额/um/uh）和压长气口先调 `clean_script`（`silence: \"compress:300\"` 为分档压缩，保留句内短、句间长的节奏；不要用 `max:` 统一封顶），清理后必须重新 `read_script` 拿到最新 `timeline.md`；\n\
+           - 下刀规则：只在停顿处下刀、优先整句整短语删除；不删与前后字连读的词；重拍只留最后完整的一遍，不拼接两遍；保留新句前的换气；\n\
            - 语义删口误、去重拍、提炼高光或调语序，直接在 `timeline.md` 中用 `~~删词/删行~~` 或调整 `[sN]` 行顺序，再调用 `apply_script` 原子重建多段并自动同步 C1 字幕（严禁手算浮点秒数乱切，严禁编造/改写原台词）。\n\
         2. 字幕校对/同步用 `read_captions` / `edit_captions`；定位口播锚点贴 B-Roll 或文字卡用 `find_transcript`。\n\
-        3. 【改完必自查再汇报】：完成剪辑后，必须调用 `validate_timeline` 确认零黑缝、零重叠、字幕对齐，并调用 `view_timeline_frames({{\"cuts\": true}})` 抽检切点画面（结果分页时按 cutOffset 继续，直到覆盖全部切点）；若有阻断问题先修再汇报。\n\
+        3. 【改完必自查再汇报】：完成剪辑后，必须调用 `validate_timeline` 确认零黑缝、零重叠、字幕对齐，并检查 `audioCutStats` 切点声音质量（`CUT_IN_SPEECH` → 调 `refine_cuts`；`CUT_IN_CONNECTED_SPEECH` → 把删除扩展到完整短语再 `apply_script`；`CUT_PAUSE_TOO_SHORT` → 放宽停顿），并调用 `view_timeline_frames({{\"cuts\": true}})` 抽检切点画面（结果分页时按 cutOffset 继续，直到覆盖全部切点）；若有阻断问题先修再汇报。\n\
         4. 【用户友好汇报】：用简洁中文说明删改了哪些具体口播内容、时长变化与自查结果，不要向用户展示 `[s3]`、`clip_xxx` 等内部 ID。\n",
         req.project_id, req.playhead_frame
     );

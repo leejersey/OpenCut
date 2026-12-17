@@ -154,6 +154,7 @@ fn prepare_mixed_audio_wav(
                     interleaved: pcm,
                     kept_segments: None,
                     src_offset_frames: (decode_start * INTERNAL_SAMPLE_RATE as f64).round() as usize,
+                    extra_spans: Vec::new(),
                 },
             );
         }

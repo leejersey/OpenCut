@@ -1,9 +1,11 @@
 //! MCP JSON-RPC 2.0 协议分发与 12 个一期核心剪辑/视觉工具实现
 
+use crate::cut_snap::{frames_covering, snap_span, EnergyEnvelope, WordBounds};
 use crate::ripple::{clear_captions_in_span, is_caption_item, ripple_linked_items, RippleMap, RippleSeg};
 use crate::script_editor::{
     load_transcript_words, rebuild_synced_captions,
     apply_timeline_script, build_timeline_script, clean_timeline_script, edit_captions_on_timeline,
+    refine_timeline_cuts,
     find_in_transcript, read_captions_summary, validate_active_timeline,
 };
 use crate::skills::{list_skills, load_skill};
@@ -216,7 +218,8 @@ pub fn tool_definitions() -> Value {
                     },
                     "padSec": { "type": "number", "description": "保留段前后缓冲余量（秒），默认 0.05" },
                     "syncCaptions": { "type": "boolean", "description": "是否按缓存 ASR 逐字稿同步重生成与新画面严丝合缝的 C1 字幕（只替换被剪片段范围内的字幕），默认 true" },
-                    "rippleLinkedTracks": { "type": "boolean", "description": "是否让其他轨道（B-Roll、贴纸、音乐、音效、标记）跟随口播剪辑联动移动，默认 true" }
+                    "rippleLinkedTracks": { "type": "boolean", "description": "是否让其他轨道（B-Roll、贴纸、音乐、音效、标记）跟随口播剪辑联动移动，默认 true" },
+                    "snapToSilence": { "type": "boolean", "description": "是否按源音频能量把切点吸附到真实静音（修正 ASR 时间戳偏早导致的吞字/切音卡顿），默认 true" }
                 }
             }
         },
@@ -243,25 +246,39 @@ pub fn tool_definitions() -> Value {
                     "preview": { "type": "boolean", "description": "true = 仅校验并预览改动 diff，不修改工程，默认 false" },
                     "syncCaptions": { "type": "boolean", "description": "是否同步重生成精准对齐的 C1 字幕，默认 true" },
                     "cutPadMs": { "type": "integer", "description": "切口呼吸余量（毫秒，0~200），默认 60" },
-                    "rippleLinkedTracks": { "type": "boolean", "description": "是否让其他轨道（B-Roll、贴纸、音乐、音效、标记）跟随口播剪辑联动移动，默认 true" }
+                    "rippleLinkedTracks": { "type": "boolean", "description": "是否让其他轨道（B-Roll、贴纸、音乐、音效、标记）跟随口播剪辑联动移动，默认 true" },
+                    "snapToSilence": { "type": "boolean", "description": "是否按源音频能量把切点吸附到真实静音（修正 ASR 时间戳偏早导致的吞字/切音卡顿），默认 true" }
                 },
                 "required": ["timelineMd"]
             }
         },
         {
             "name": "clean_script",
-            "description": "机械第一遍口播清理（对齐 OpenChatCut clean_script）：批量删除确定无意义语气词（呃/额/um/uh/er/ah，绝不误删「然后/所以/但是」等语义连接词）并按规则压缩长停顿气口（如 silence=\"compress:300\" 或 maxPauseSeconds=0.35），单步原子生效并同步 C1 字幕。复杂口误与重拍请在清理后重新 read_script 再用 apply_script 处理。",
+            "description": "机械第一遍口播清理（对齐 OpenChatCut clean_script）：批量删除确定无意义语气词（呃/额/um/uh/er/ah，绝不误删「然后/所以/但是」等语义连接词）并分档压缩长停顿气口（silence=\"compress:300\"：句内短、短语间中、句间长，保留自然节奏层次），单步原子生效并同步 C1 字幕。复杂口误与重拍请在清理后重新 read_script 再用 apply_script 处理。",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "track": { "type": "string", "description": "可选轨道 ID，默认自动选择主口播轨" },
                     "only": { "type": "string", "description": "可选 \"fillers\" | \"silence\" | \"fillers,silence\"，默认 \"fillers,silence\"" },
-                    "silence": { "type": "string", "description": "停顿压缩规则：\"compress:300\" / \"range:300-800\" / \"normalize:400\" 等" },
-                    "maxPauseSeconds": { "type": "number", "description": "最大保留停顿秒数（如 0.35），与 silence 二选一" },
+                    "silence": { "type": "string", "description": "停顿压缩规则。推荐分档：\"compress:300\"（句内约 150~240ms、短语间 240~390ms、句间 390~690ms）、\"range:300-800\"（基准 300，句间上限 800）；\"max:400\" 为统一封顶（所有停顿一样长，节奏机械，仅在用户要求极致紧凑时使用）" },
+                    "maxPauseSeconds": { "type": "number", "description": "统一封顶的最大停顿秒数（所有停顿压成一样长，节奏机械；一般优先用 silence 分档规则）" },
                     "removeFillers": { "type": "boolean", "description": "是否删除固定无意义口癖词，默认随 only 决定" },
                     "cutPadMs": { "type": "integer", "description": "切口呼吸余量（毫秒，0~200），默认 60" },
                     "syncCaptions": { "type": "boolean", "description": "是否同步重生成 C1 字幕，默认 true" },
-                    "rippleLinkedTracks": { "type": "boolean", "description": "是否让其他轨道（B-Roll、贴纸、音乐、音效、标记）跟随口播剪辑联动移动，默认 true" }
+                    "rippleLinkedTracks": { "type": "boolean", "description": "是否让其他轨道（B-Roll、贴纸、音乐、音效、标记）跟随口播剪辑联动移动，默认 true" },
+                    "snapToSilence": { "type": "boolean", "description": "是否按源音频能量把切点吸附到真实静音（修正 ASR 时间戳偏早导致的吞字/切音卡顿），默认 true" }
+                }
+            }
+        },
+        {
+            "name": "refine_cuts",
+            "description": "修复已剪好的口播轨切点：不改变剪辑内容，按源音频能量把每个切点吸附到真实静音，补回被吞掉的字尾/字头（解决切点处声音卡顿、吞字），并联动其他轨道、重建字幕。粗剪后若听到衔接处卡顿/吞字可调用。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "track": { "type": "string", "description": "可选口播轨道 ID，默认自动选择" },
+                    "syncCaptions": { "type": "boolean", "description": "是否同步重建 C1 字幕，默认 true" },
+                    "rippleLinkedTracks": { "type": "boolean", "description": "其他轨道是否联动，默认 true" }
                 }
             }
         },
@@ -1204,6 +1221,60 @@ fn dispatch_tool(state: &McpServerState, name: &str, args: &Value) -> Result<Val
                 return Err("计算后的保留区间为空，未执行剪辑".into());
             }
 
+            // 切点吸附到真实静音：修正 ASR 时间戳偏早造成的吞字（不越过相邻字，不超出原片段范围）
+            let keep_ranges: Vec<(f64, f64, Option<String>)> = if args["snapToSilence"].as_bool().unwrap_or(true) {
+                let asset_path = target_item.source_asset_id.as_deref().and_then(|aid| {
+                    doc.assets.iter().find(|a| a.id == aid).map(|a| {
+                        PathBuf::from(a.original_file_path.as_deref().unwrap_or(a.src.as_str()))
+                    })
+                });
+                let env = asset_path.filter(|p| p.is_file()).and_then(|p| EnergyEnvelope::load(&p));
+                if let Some(env) = env {
+                    let bounds = target_item
+                        .source_asset_id
+                        .as_deref()
+                        .and_then(|aid| load_transcript_words(&state.store, aid))
+                        .map(|resp| {
+                            WordBounds::new(
+                                resp.segments
+                                    .iter()
+                                    .flat_map(|seg| seg.words.iter().map(|w| (w.start_ms, w.end_ms)))
+                                    .collect(),
+                            )
+                        });
+                    let mut snapped: Vec<(f64, f64, Option<String>)> = keep_ranges
+                        .into_iter()
+                        .map(|(s, e, label)| {
+                            let (ns, ne) = snap_span(
+                                &env,
+                                bounds.as_ref(),
+                                (s * 1000.0).round().max(0.0) as u64,
+                                (e * 1000.0).round().max(0.0) as u64,
+                            );
+                            (
+                                (ns as f64 / 1000.0).max(clip_src_start),
+                                (ne as f64 / 1000.0).min(clip_src_end),
+                                label,
+                            )
+                        })
+                        .collect();
+                    // 吸附后若相邻保留段在源上相接或重叠则合并，避免同一段声音播两遍
+                    snapped.sort_by(|a, b| a.0.total_cmp(&b.0));
+                    let mut merged: Vec<(f64, f64, Option<String>)> = Vec::with_capacity(snapped.len());
+                    for r in snapped {
+                        match merged.last_mut() {
+                            Some(last) if r.0 <= last.1 => last.1 = last.1.max(r.1),
+                            _ => merged.push(r),
+                        }
+                    }
+                    merged
+                } else {
+                    keep_ranges
+                }
+            } else {
+                keep_ranges
+            };
+
             let ripple_linked = args["rippleLinkedTracks"].as_bool().unwrap_or(true);
             let mut new_clips: Vec<TimelineItem> = Vec::with_capacity(keep_ranges.len());
             let mut cursor_frame = target_item.start_frame;
@@ -1212,10 +1283,23 @@ fn dispatch_tool(state: &McpServerState, name: &str, args: &Value) -> Result<Val
             // 源时间段 → 新时间轴起点（毫秒），供词级字幕重建；旧帧 → 新帧，供其他轨道联动
             let mut caption_mapping: Vec<(u64, u64, i64, f64)> = Vec::with_capacity(keep_ranges.len());
             let mut ripple_segs: Vec<RippleSeg> = Vec::with_capacity(keep_ranges.len());
+            let mut prev_src_end_frame = i64::MIN;
 
             for (idx, (s_sec, e_sec, seg_label)) in keep_ranges.iter().enumerate() {
-                let src_in = (*s_sec * fps).round().max(0.0) as i64;
-                let dur_frames = (((*e_sec - *s_sec) / rate) * fps).round().max(1.0) as i64;
+                // 开头向下、结尾向上取整到帧，绝不因帧网格切进发音
+                let (mut src_in, mut src_frames) = frames_covering(
+                    (*s_sec * 1000.0).round().max(0.0) as u64,
+                    (*e_sec * 1000.0).round().max(0.0) as u64,
+                    fps,
+                );
+                // 与上一段源上相接时共用帧边界，避免重复播放一帧
+                if src_in < prev_src_end_frame {
+                    let end_f = src_in + src_frames;
+                    src_in = prev_src_end_frame;
+                    src_frames = (end_f - src_in).max(1);
+                }
+                prev_src_end_frame = src_in + src_frames;
+                let dur_frames = ((src_frames as f64) / rate).round().max(1.0) as i64;
                 let mut piece = target_item.clone();
                 piece.id = format!("clip_{}", uuid::Uuid::new_v4().simple());
                 piece.start_frame = cursor_frame;
@@ -1233,13 +1317,13 @@ fn dispatch_tool(state: &McpServerState, name: &str, args: &Value) -> Result<Val
                         .unwrap_or_else(|| format!("{base_label} #{}", idx + 1)),
                 );
                 caption_mapping.push((
-                    (*s_sec * 1000.0).round().max(0.0) as u64,
-                    (*e_sec * 1000.0).round().max(0.0) as u64,
+                    ((src_in as f64) / fps * 1000.0).round() as u64,
+                    (((src_in + src_frames) as f64) / fps * 1000.0).round() as u64,
                     cursor_frame,
                     rate,
                 ));
                 let old_start = target_item.start_frame
-                    + (((*s_sec - clip_src_start) / rate) * fps).round() as i64;
+                    + (((src_in as f64 / fps - clip_src_start) / rate) * fps).round() as i64;
                 ripple_segs.push(RippleSeg {
                     old_start,
                     old_end: old_start + dur_frames,
@@ -1353,6 +1437,7 @@ fn dispatch_tool(state: &McpServerState, name: &str, args: &Value) -> Result<Val
                 sync_captions,
                 cut_pad_ms,
                 args["rippleLinkedTracks"].as_bool().unwrap_or(true),
+                args["snapToSilence"].as_bool().unwrap_or(true),
             )?;
             if !preview {
                 let saved = save_and_notify(state, doc, expected)?;
@@ -1384,6 +1469,24 @@ fn dispatch_tool(state: &McpServerState, name: &str, args: &Value) -> Result<Val
                 remove_fillers,
                 cut_pad_ms,
                 sync_captions,
+                args["rippleLinkedTracks"].as_bool().unwrap_or(true),
+                args["snapToSilence"].as_bool().unwrap_or(true),
+            )?;
+            let saved = save_and_notify(state, doc, expected)?;
+            if let Some(obj) = res.as_object_mut() {
+                obj.insert("projectRevision".into(), json!(saved.revision));
+            }
+            Ok(text_result(res))
+        }
+
+        "refine_cuts" => {
+            let mut doc = load_target_doc(state)?;
+            let expected = doc.revision;
+            let mut res = refine_timeline_cuts(
+                &mut doc,
+                &state.store,
+                args["track"].as_str(),
+                args["syncCaptions"].as_bool().unwrap_or(true),
                 args["rippleLinkedTracks"].as_bool().unwrap_or(true),
             )?;
             let saved = save_and_notify(state, doc, expected)?;
