@@ -88,6 +88,34 @@ pub fn decode_frame_rgba(
     })
 }
 
+/// 用 ffmpeg 的 EBU R128 扫描器测量音频整体（integrated）响度，单位 LUFS
+pub fn measure_integrated_loudness(path: &Path) -> MediaIoResult<f64> {
+    let file_url = format!("file:{}", path.display());
+    let output = Command::new(resolve_ffmpeg_bin())
+        .args([
+            "-hide_banner", "-nostats", "-nostdin", "-protocol_whitelist", "file", "-i", &file_url,
+            "-map", "0:a:0", "-af", "ebur128=framelog=quiet", "-f", "null", "-",
+        ])
+        .output()?;
+    let text = String::from_utf8_lossy(&output.stderr);
+    parse_ebur128_integrated(&text).ok_or_else(|| {
+        MediaIoError::Parse(format!(
+            "未能从 ebur128 输出解析整体响度（{}）",
+            text.lines().last().unwrap_or("")
+        ))
+    })
+}
+
+/// 从 ebur128 summary 中取 `Integrated loudness` 段的 `I: -19.5 LUFS`
+pub fn parse_ebur128_integrated(text: &str) -> Option<f64> {
+    let idx = text.rfind("Integrated loudness")?;
+    text[idx..]
+        .lines()
+        .find_map(|l| l.trim().strip_prefix("I:"))
+        .and_then(|v| v.trim().trim_end_matches("LUFS").trim().parse::<f64>().ok())
+        .filter(|v| v.is_finite() && *v > -70.0)
+}
+
 /// 计算音频能量包络：每 `bin_ms` 毫秒一个 RMS 值（dBFS），用于把剪辑切点吸附到真实静音处
 pub fn compute_energy_envelope(path: &Path, bin_ms: u32) -> MediaIoResult<Vec<f32>> {
     const SR: u32 = 8_000;

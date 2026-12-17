@@ -174,6 +174,16 @@ pub struct TrackFlags {
     pub locked: bool,
     #[serde(default)]
     pub collapsed: bool,
+    /// 自动闪避：其他（非闪避）轨道有人声时压低本轨（通常用于背景音乐轨）
+    #[serde(default)]
+    pub ducking: bool,
+    /// 闪避深度（dB，负数），默认 -12
+    #[serde(default = "default_ducking_db")]
+    pub ducking_db: f32,
+}
+
+fn default_ducking_db() -> f32 {
+    -12.0
 }
 
 impl TrackFlags {
@@ -184,6 +194,8 @@ impl TrackFlags {
             muted: false,
             locked: false,
             collapsed: false,
+            ducking: false,
+            ducking_db: default_ducking_db(),
         }
     }
 }

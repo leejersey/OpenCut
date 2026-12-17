@@ -395,7 +395,7 @@ export function InspectorPanel({
               <input
                 type="range"
                 min={0}
-                max={2}
+                max={4}
                 step={0.02}
                 value={item.volume}
                 onPointerDown={onBeginGesture}

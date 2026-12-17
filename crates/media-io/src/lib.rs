@@ -8,7 +8,8 @@ pub use cache::DerivativeCache;
 pub use stream_decoder::VideoStreamDecoder;
 pub use decode::{
     compute_energy_envelope, compute_waveform_peaks, decode_frame_rgba, detect_audio_silences, encode_rgba_to_png,
-    extract_pcm_f32, extract_pcm_f32_range, parse_silencedetect_output, read_conformed_pcm, RgbaFrame, SilenceDetectionReport, TimeRangeSec,
+    extract_pcm_f32, extract_pcm_f32_range, measure_integrated_loudness, parse_ebur128_integrated,
+    parse_silencedetect_output, read_conformed_pcm, RgbaFrame, SilenceDetectionReport, TimeRangeSec,
 };
 
 use opencut_core::{MediaAsset, MediaKind};
@@ -221,6 +222,13 @@ pub fn register_local_media(path: &Path) -> MediaIoResult<MediaAsset> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parses_ebur128_integrated_summary() {
+        let out = "[Parsed_ebur128_0 @ 0x1] Summary:\n\n  Integrated loudness:\n    I:         -19.4 LUFS\n    Threshold: -29.6 LUFS\n";
+        assert_eq!(parse_ebur128_integrated(out), Some(-19.4));
+        assert_eq!(parse_ebur128_integrated("Integrated loudness:\n I: -70.0 LUFS"), None);
+    }
 
     #[test]
     fn register_local_media_probes_generated_mp4() {

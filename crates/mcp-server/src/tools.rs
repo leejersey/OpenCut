@@ -274,6 +274,47 @@ pub fn tool_definitions() -> Value {
             }
         },
         {
+            "name": "normalize_loudness",
+            "description": "响度标准化（EBU R128）：测量每个素材的整体响度并自动设置片段音量——人声轨到 speechLufs（默认 -16 LUFS，短视频平台常用），开启闪避的背景音乐轨到 musicLufs（默认 -28 LUFS）。每个素材只测一次并缓存。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "speechLufs": { "type": "number", "description": "人声 / 普通轨目标响度，默认 -16" },
+                    "musicLufs": { "type": "number", "description": "闪避轨（背景音乐）目标响度，默认 -28" }
+                }
+            }
+        },
+        {
+            "name": "add_background_music",
+            "description": "添加背景音乐：自动选择空闲音频轨（或新建），从 startSec 铺到 endSec（默认铺满口播内容），素材不够长时循环；首尾自动淡入淡出；开启自动闪避（人声出现时压低）并按 -28 LUFS 设置音量。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "assetId": { "type": "string", "description": "音乐素材 ID（先用 import_local_media 导入）" },
+                    "trackId": { "type": "string", "description": "可选目标音频轨" },
+                    "startSec": { "type": "number", "description": "开始时间（秒），默认 0" },
+                    "endSec": { "type": "number", "description": "结束时间（秒），默认为时间轴上音视频内容的结尾" },
+                    "fadeInSec": { "type": "number", "description": "淡入时长，默认 1" },
+                    "fadeOutSec": { "type": "number", "description": "淡出时长，默认 2" },
+                    "duckingDb": { "type": "number", "description": "闪避深度（dB），默认 -12" }
+                },
+                "required": ["assetId"]
+            }
+        },
+        {
+            "name": "set_track_ducking",
+            "description": "开启 / 关闭某音频轨的自动闪避（其他轨道有人声时压低本轨，常用于背景音乐轨）并设置深度。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "trackId": { "type": "string" },
+                    "enabled": { "type": "boolean" },
+                    "duckingDb": { "type": "number", "description": "闪避深度（dB，负数），默认 -12" }
+                },
+                "required": ["trackId", "enabled"]
+            }
+        },
+        {
             "name": "apply_zoom",
             "description": "镜头推拉缩放预设（围绕锚点缩放，默认锚点在画面上中部人脸处）。preset: punch-in(静态推近，掩盖跳剪) | slow-zoom-in(整段缓推) | slow-zoom-out(整段缓拉) | push-in-fast(开头快速推近后保持，强调关键句) | reset(复位)。jumpCuts=true 时自动处理口播轨：每遇到一个跳剪就在「推近 / 原尺寸」之间交替（经典口播剪法），源连续的原地切分沿用前一段状态。请在剪辑定稿后再调用（重剪会清除动画）。",
             "inputSchema": {
@@ -616,6 +657,25 @@ fn render_cut_contact_sheets(
         }
     }
     Ok(json!({ "content": content, "totalCuts": cuts.len(), "nextCutOffset": if next_offset < cuts.len() { json!(next_offset) } else { Value::Null } }))
+}
+
+/// 素材整体响度（LUFS），按素材 ID + 文件大小 / 修改时间缓存在 KV 中
+fn asset_loudness(state: &McpServerState, asset: &opencut_core::MediaAsset) -> Option<f64> {
+    let path = PathBuf::from(asset.original_file_path.as_deref().unwrap_or(asset.src.as_str()));
+    let meta = std::fs::metadata(&path).ok()?;
+    let mtime = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let key = format!("loudness:v1:{}:{}:{}", asset.id, meta.len(), mtime);
+    if let Some(v) = state.store.get_kv(&key).ok().flatten().and_then(|v| v.parse::<f64>().ok()) {
+        return Some(v);
+    }
+    let l = opencut_media_io::measure_integrated_loudness(&path).ok()?;
+    let _ = state.store.set_kv(&key, &l.to_string());
+    Some(l)
 }
 
 pub fn handle_tool_call(state: &McpServerState, name: &str, args: &Value) -> Value {
@@ -1540,6 +1600,200 @@ fn dispatch_tool(state: &McpServerState, name: &str, args: &Value) -> Result<Val
                 obj.insert("projectRevision".into(), json!(saved.revision));
             }
             Ok(text_result(res))
+        }
+
+        "normalize_loudness" => {
+            let speech_lufs = args["speechLufs"].as_f64().unwrap_or(-16.0).clamp(-40.0, -5.0);
+            let music_lufs = args["musicLufs"].as_f64().unwrap_or(-28.0).clamp(-50.0, -5.0);
+            let mut doc = load_target_doc(state)?;
+            let expected = doc.revision;
+            let active_id = doc.active_timeline_id.clone();
+            let used_assets: std::collections::BTreeSet<String> = doc
+                .timelines
+                .iter()
+                .find(|t| t.id == active_id)
+                .map(|tl| {
+                    tl.items
+                        .iter()
+                        .filter(|i| matches!(i.kind, ClipKind::Video | ClipKind::Audio))
+                        .filter_map(|i| i.source_asset_id.clone())
+                        .collect()
+                })
+                .unwrap_or_default();
+            let mut measured: std::collections::HashMap<String, f64> = std::collections::HashMap::new();
+            let mut report: Vec<Value> = Vec::new();
+            for aid in &used_assets {
+                let Some(asset) = doc.assets.iter().find(|a| &a.id == aid) else { continue };
+                match asset_loudness(state, asset) {
+                    Some(l) => {
+                        measured.insert(aid.clone(), l);
+                        report.push(json!({ "asset": asset.name, "integratedLufs": (l * 10.0).round() / 10.0 }));
+                    }
+                    None => report.push(json!({ "asset": asset.name, "skipped": "无音轨或无法测量" })),
+                }
+            }
+            let tl = doc
+                .timelines
+                .iter_mut()
+                .find(|t| t.id == active_id)
+                .ok_or_else(|| "未找到活跃时间轴".to_string())?;
+            let mut adjusted = 0_usize;
+            for item in tl.items.iter_mut() {
+                if !matches!(item.kind, ClipKind::Video | ClipKind::Audio) {
+                    continue;
+                }
+                let Some(l) = item.source_asset_id.as_ref().and_then(|a| measured.get(a)) else { continue };
+                let music = tl.tracks.get(&item.track_id).is_some_and(|t| t.ducking);
+                let target = if music { music_lufs } else { speech_lufs };
+                item.volume = 10f64.powf((target - l) / 20.0).clamp(0.05, 4.0) as f32;
+                adjusted += 1;
+            }
+            let saved = save_and_notify(state, doc, expected)?;
+            Ok(text_result(json!({
+                "changed": adjusted > 0,
+                "adjustedClipCount": adjusted,
+                "speechLufs": speech_lufs,
+                "musicLufs": music_lufs,
+                "assets": report,
+                "projectRevision": saved.revision,
+            })))
+        }
+
+        "set_track_ducking" => {
+            let track_id = args["trackId"].as_str().ok_or_else(|| "缺少 trackId".to_string())?;
+            let enabled = args["enabled"].as_bool().unwrap_or(true);
+            let mut doc = load_target_doc(state)?;
+            let expected = doc.revision;
+            let active_id = doc.active_timeline_id.clone();
+            let tl = doc
+                .timelines
+                .iter_mut()
+                .find(|t| t.id == active_id)
+                .ok_or_else(|| "未找到活跃时间轴".to_string())?;
+            let track = tl.tracks.get_mut(track_id).ok_or_else(|| format!("未找到轨道: {track_id}"))?;
+            if !matches!(track.kind, opencut_core::TrackKind::Audio) {
+                return Err("自动闪避只能用于音频轨".into());
+            }
+            track.ducking = enabled;
+            if let Some(db) = args["duckingDb"].as_f64() {
+                track.ducking_db = (db as f32).clamp(-40.0, 0.0);
+            }
+            let saved = save_and_notify(state, doc, expected)?;
+            Ok(text_result(json!({ "changed": true, "trackId": track_id, "ducking": enabled, "projectRevision": saved.revision })))
+        }
+
+        "add_background_music" => {
+            let asset_id = args["assetId"].as_str().ok_or_else(|| "缺少 assetId".to_string())?;
+            let mut doc = load_target_doc(state)?;
+            let expected = doc.revision;
+            let asset = doc
+                .assets
+                .iter()
+                .find(|a| a.id == asset_id)
+                .cloned()
+                .ok_or_else(|| format!("未找到素材: {asset_id}"))?;
+            if !matches!(asset.kind, MediaKind::Audio | MediaKind::Video) {
+                return Err("背景音乐素材需为音频（或带音轨的视频）".into());
+            }
+            let asset_sec = asset.duration_sec.filter(|d| *d > 0.1).ok_or_else(|| "素材时长未知，无法铺设".to_string())?;
+            let music_volume = asset_loudness(state, &asset)
+                .map(|l| 10f64.powf((-28.0 - l) / 20.0).clamp(0.05, 4.0) as f32)
+                .unwrap_or(0.35);
+            let active_id = doc.active_timeline_id.clone();
+            let tl = doc
+                .timelines
+                .iter_mut()
+                .find(|t| t.id == active_id)
+                .ok_or_else(|| "未找到活跃时间轴".to_string())?;
+            let fps = tl.fps.max(1) as f64;
+            let content_end = tl
+                .items
+                .iter()
+                .filter(|i| !i.disabled && matches!(i.kind, ClipKind::Video | ClipKind::Audio | ClipKind::Image))
+                .map(|i| i.start_frame + i.duration_in_frames)
+                .max()
+                .unwrap_or(0);
+            let start = (args["startSec"].as_f64().unwrap_or(0.0).max(0.0) * fps).round() as i64;
+            let end = args["endSec"].as_f64().map(|s| (s * fps).round() as i64).unwrap_or(content_end);
+            if end <= start + 1 {
+                return Err("铺设区间为空：时间轴上还没有内容，或 endSec 不大于 startSec".into());
+            }
+            // 选轨：指定轨 → 区间内空闲的音频轨 → 新建
+            let free = |tl: &opencut_core::Timeline, tid: &str| {
+                !tl.items.iter().any(|i| i.track_id == tid && !i.disabled && i.start_frame < end && i.start_frame + i.duration_in_frames > start)
+            };
+            let track_id = if let Some(t) = args["trackId"].as_str() {
+                if !tl.tracks.get(t).is_some_and(|f| matches!(f.kind, opencut_core::TrackKind::Audio)) {
+                    return Err(format!("{t} 不是音频轨"));
+                }
+                t.to_string()
+            } else if let Some(t) = tl
+                .track_order
+                .iter()
+                .find(|t| tl.tracks.get(*t).is_some_and(|f| matches!(f.kind, opencut_core::TrackKind::Audio)) && free(tl, t))
+                .cloned()
+            {
+                t
+            } else {
+                let mut n = 1;
+                while tl.tracks.contains_key(&format!("A{n}")) {
+                    n += 1;
+                }
+                let id = format!("A{n}");
+                tl.tracks.insert(id.clone(), opencut_core::TrackFlags::new(opencut_core::TrackKind::Audio));
+                tl.track_order.push(id.clone());
+                id
+            };
+            let loop_frames = ((asset_sec * fps).floor() as i64).max(1);
+            let fade_in = (args["fadeInSec"].as_f64().unwrap_or(1.0).max(0.0) * fps).round() as i64;
+            let fade_out = (args["fadeOutSec"].as_f64().unwrap_or(2.0).max(0.0) * fps).round() as i64;
+            let mut cursor = start;
+            let mut pieces: Vec<TimelineItem> = Vec::new();
+            while cursor < end {
+                let dur = loop_frames.min(end - cursor);
+                pieces.push(TimelineItem {
+                    id: format!("clip_{}", uuid::Uuid::new_v4().simple()),
+                    kind: ClipKind::Audio,
+                    track_id: track_id.clone(),
+                    start_frame: cursor,
+                    duration_in_frames: dur,
+                    src_in_frame: 0,
+                    playback_rate: 1.0,
+                    source_asset_id: Some(asset.id.clone()),
+                    text: None,
+                    transform: ClipTransform::default(),
+                    filters: ClipFilters::default(),
+                    volume: music_volume,
+                    fade_in_frames: 0,
+                    fade_out_frames: 0,
+                    disabled: false,
+                    label: Some(format!("背景音乐 · {}", asset.name)),
+                });
+                cursor += dur;
+            }
+            if let Some(first) = pieces.first_mut() {
+                first.fade_in_frames = fade_in.min(first.duration_in_frames);
+            }
+            if let Some(last) = pieces.last_mut() {
+                last.fade_out_frames = fade_out.min(last.duration_in_frames);
+            }
+            let piece_count = pieces.len();
+            tl.items.extend(pieces);
+            if let Some(flags) = tl.tracks.get_mut(&track_id) {
+                flags.ducking = true;
+                flags.ducking_db = args["duckingDb"].as_f64().map(|d| (d as f32).clamp(-40.0, 0.0)).unwrap_or(-12.0);
+            }
+            let saved = save_and_notify(state, doc, expected)?;
+            Ok(text_result(json!({
+                "changed": true,
+                "trackId": track_id,
+                "pieceCount": piece_count,
+                "loops": piece_count > 1,
+                "durationSec": (((end - start) as f64 / fps) * 100.0).round() / 100.0,
+                "volume": music_volume,
+                "ducking": true,
+                "projectRevision": saved.revision,
+            })))
         }
 
         "apply_zoom" => {

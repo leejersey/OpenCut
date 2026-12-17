@@ -831,6 +831,21 @@ export function App() {
     setStatusMessage(`已在 ${trackId} 轨的跳剪处交替推近（⌘Z 可撤回）`);
   }, [dispatch, selectedItem, timeline]);
 
+  const handleNormalizeLoudness = useCallback(async () => {
+    try {
+      await flushSaveNow();
+      setStatusMessage("正在按 EBU R128 测量素材响度…");
+      const raw = await desktopBridge.runProjectTool(doc.id, "normalize_loudness");
+      if (!raw) return;
+      const res = JSON.parse(raw) as { adjustedClipCount?: number };
+      setStatusMessage(
+        `已标准化 ${res.adjustedClipCount ?? 0} 个片段：人声 -16 LUFS、背景音乐（闪避轨）-28 LUFS（⌘Z 可撤回）`
+      );
+    } catch (err) {
+      setStatusMessage(`响度标准化失败: ${String(err)}`);
+    }
+  }, [doc.id, flushSaveNow]);
+
   const handleRefineCuts = useCallback(async () => {
     try {
       await flushSaveNow();
@@ -1328,6 +1343,7 @@ export function App() {
               }
               onRefineCuts={handleRefineCuts}
               onZoomJumpCuts={handleZoomJumpCuts}
+              onNormalizeLoudness={handleNormalizeLoudness}
               onSplitAtPlayhead={(allTracks = false) =>
                 dispatch({ type: "item.splitAtPlayhead", frame: playheadFrameRef.current, allTracks })
               }

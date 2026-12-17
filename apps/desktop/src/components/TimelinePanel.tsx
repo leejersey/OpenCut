@@ -63,6 +63,8 @@ interface TimelinePanelProps {
   onRefineCuts?: () => void;
   /** 口播轨跳剪处交替推近 */
   onZoomJumpCuts?: () => void;
+  /** 响度标准化（EBU R128） */
+  onNormalizeLoudness?: () => void;
   onTrimToPlayheadLeft: () => void;
   onTrimToPlayheadRight: () => void;
   onToggleDisabledSelected: () => void;
@@ -77,7 +79,7 @@ interface TimelinePanelProps {
   onAddTextAtFrame: (frame: number) => void;
   onAddTrack: (kind: TrackKind) => void;
   onRemoveTrack: (trackId: string) => void;
-  onToggleTrackFlag: (trackId: string, flag: "hidden" | "muted" | "locked") => void;
+  onToggleTrackFlag: (trackId: string, flag: "hidden" | "muted" | "locked" | "ducking") => void;
   onImportSrt: () => void;
   onExportSrt: () => void;
 }
@@ -195,6 +197,7 @@ export const TimelinePanel = memo(function TimelinePanel({
   onSplitAtPlayhead,
   onRefineCuts,
   onZoomJumpCuts,
+  onNormalizeLoudness,
   onTrimToPlayheadLeft,
   onTrimToPlayheadRight,
   onToggleDisabledSelected,
@@ -927,6 +930,15 @@ export const TimelinePanel = memo(function TimelinePanel({
           >
             分割 (⌘B)
           </button>
+          {onNormalizeLoudness && (
+            <button
+              className="btn-xs"
+              onClick={onNormalizeLoudness}
+              title="按 EBU R128 测量素材响度：人声轨统一到 -16 LUFS，开启闪避的背景音乐轨到 -28 LUFS（可 ⌘Z 撤回）"
+            >
+              🔊 响度标准化
+            </button>
+          )}
           {onZoomJumpCuts && (
             <button
               className="btn-xs"
@@ -1055,6 +1067,15 @@ export const TimelinePanel = memo(function TimelinePanel({
                   >
                     锁
                   </button>
+                  {flags.kind === "audio" && (
+                    <button
+                      className={`flag-btn ${flags.ducking ? "on" : ""}`}
+                      onClick={() => onToggleTrackFlag(trackId, "ducking")}
+                      title="自动闪避：其他轨道有人声时压低本轨（背景音乐轨用），默认 -12dB"
+                    >
+                      闪
+                    </button>
+                  )}
                   {isEmpty && (
                     <button
                       className="flag-btn"

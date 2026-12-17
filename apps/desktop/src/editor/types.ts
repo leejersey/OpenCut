@@ -26,6 +26,10 @@ export interface TrackFlags {
   muted: boolean;
   locked: boolean;
   collapsed: boolean;
+  /** 自动闪避：其他轨道有人声时压低本轨（背景音乐轨） */
+  ducking?: boolean;
+  /** 闪避深度 dB，默认 -12 */
+  duckingDb?: number;
 }
 
 export interface MediaAsset {

@@ -2607,4 +2607,97 @@ mod tests {
         assert!((right.transform.at(0.0).scale_x - before.scale_x).abs() < 1e-5);
         assert!(call("apply_zoom", serde_json::json!({ "preset": "spin", "itemIds": ["c1"] })).get("isError").is_some());
     }
+
+    #[test]
+    fn background_music_loops_ducks_and_loudness_normalizes() {
+        use crate::tools::handle_tool_call;
+        use crate::McpServerState;
+        use std::sync::{Arc, Mutex};
+
+        let id = uuid::Uuid::new_v4().simple().to_string();
+        let synth = |name: &str, expr: &str, dur: u32| {
+            let p = std::env::temp_dir().join(format!("opencut_bgm_{id}_{name}.wav"));
+            let ok = std::process::Command::new(opencut_media_io::resolve_ffmpeg_bin())
+                .args(["-v", "error", "-y", "-f", "lavfi", "-i", &format!("{expr}:duration={dur}"), "-ac", "2"])
+                .arg(&p)
+                .status()
+                .unwrap();
+            assert!(ok.success());
+            p
+        };
+        let speech = synth("speech", "sine=frequency=300", 10);
+        let music = synth("music", "sine=frequency=800", 4);
+
+        let mut doc = ProjectDoc::new("背景音乐");
+        for (aid, p, dur) in [("speech", &speech, 10.0), ("music", &music, 4.0)] {
+            doc.assets.push(MediaAsset {
+                id: aid.into(),
+                name: format!("{aid}.wav"),
+                kind: MediaKind::Audio,
+                src: p.to_string_lossy().to_string(),
+                original_file_path: Some(p.to_string_lossy().to_string()),
+                duration_sec: Some(dur),
+                width: None,
+                height: None,
+                fps: None,
+                source_content_hash: None,
+            });
+        }
+        doc.timelines[0].fps = 30;
+        doc.timelines[0].items.push(TimelineItem {
+            id: "voice".into(),
+            kind: ClipKind::Audio,
+            track_id: "A1".into(),
+            start_frame: 0,
+            duration_in_frames: 300,
+            src_in_frame: 0,
+            playback_rate: 1.0,
+            source_asset_id: Some("speech".into()),
+            text: None,
+            transform: ClipTransform::default(),
+            filters: ClipFilters::default(),
+            volume: 1.0,
+            fade_in_frames: 0,
+            fade_out_frames: 0,
+            disabled: false,
+            label: None,
+        });
+        let store = Arc::new(ProjectStore::open_in_memory().unwrap());
+        let saved = store.save_project(doc, None).unwrap();
+        let (tx, _rx) = tokio::sync::broadcast::channel(4);
+        let state = McpServerState {
+            store: Arc::clone(&store),
+            compositor: Arc::new(Mutex::new(None)),
+            token: "t".into(),
+            skills_dir: std::env::temp_dir(),
+            bound_port: Arc::new(Mutex::new(0)),
+            active_project_id: Arc::new(Mutex::new(Some(saved.id.clone()))),
+            change_tx: tx,
+        };
+        let call = |name: &str, args: Value| handle_tool_call(&state, name, &args);
+
+        let res = call("add_background_music", serde_json::json!({ "assetId": "music" }));
+        assert!(res.get("isError").is_none(), "{res}");
+        let tl = store.load_project(&saved.id).unwrap().unwrap().timelines[0].clone();
+        let mut bgm: Vec<&TimelineItem> = tl.items.iter().filter(|i| i.source_asset_id.as_deref() == Some("music")).collect();
+        bgm.sort_by_key(|i| i.start_frame);
+        assert_eq!(bgm.iter().map(|i| i.duration_in_frames).collect::<Vec<_>>(), vec![120, 120, 60], "4s 素材循环铺满 10s");
+        assert_eq!(bgm[0].track_id, "A2", "选中空闲的音频轨");
+        assert!(bgm[0].fade_in_frames > 0 && bgm[2].fade_out_frames > 0);
+        assert!(tl.tracks["A2"].ducking);
+
+        let res = call("normalize_loudness", serde_json::json!({}));
+        assert!(res.get("isError").is_none(), "{res}");
+        let tl = store.load_project(&saved.id).unwrap().unwrap().timelines[0].clone();
+        let voice = tl.items.iter().find(|i| i.id == "voice").unwrap();
+        let measured = opencut_media_io::measure_integrated_loudness(&speech).unwrap();
+        let expected = 10f64.powf((-16.0 - measured) / 20.0) as f32;
+        assert!((voice.volume - expected).abs() < 1e-3, "人声音量应把响度调到 -16 LUFS: {} vs {expected}", voice.volume);
+        let music_vol = tl.items.iter().find(|i| i.source_asset_id.as_deref() == Some("music")).unwrap().volume;
+        assert!(music_vol < voice.volume, "闪避轨（背景音乐）按 -28 LUFS 更低");
+
+        assert!(call("set_track_ducking", serde_json::json!({ "trackId": "V1", "enabled": true })).get("isError").is_some());
+        let _ = std::fs::remove_file(&speech);
+        let _ = std::fs::remove_file(&music);
+    }
 }

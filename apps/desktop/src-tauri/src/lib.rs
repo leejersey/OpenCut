@@ -271,6 +271,33 @@ async fn mix_preview_audio(
     .map_err(|e| format!("预览混音任务异常: {e}"))?
 }
 
+/// 前端按钮直接调用的工程级工具（白名单内的 MCP 工具，如响度标准化）；完成后通过 project-updated 同步
+#[tauri::command]
+async fn run_project_tool(
+    state: State<'_, AppState>,
+    project_id: String,
+    name: String,
+    args: serde_json::Value,
+) -> Result<String, String> {
+    const ALLOWED: &[&str] = &["normalize_loudness", "refine_cuts", "set_track_ducking"];
+    if !ALLOWED.contains(&name.as_str()) {
+        return Err(format!("不允许从界面调用的工具: {name}"));
+    }
+    let mcp = state.mcp.clone();
+    tokio::task::spawn_blocking(move || {
+        *mcp.active_project_id.lock().map_err(|_| "工程锁异常".to_string())? = Some(project_id);
+        let res = opencut_mcp_server::tools::handle_tool_call(&mcp, &name, &args);
+        let text = res["content"][0]["text"].as_str().unwrap_or_default().to_string();
+        if res.get("isError").and_then(|v| v.as_bool()).unwrap_or(false) {
+            Err(text)
+        } else {
+            Ok(text)
+        }
+    })
+    .await
+    .map_err(|e| format!("工具执行异常: {e}"))?
+}
+
 /// 一键修复当前工程口播轨的切点（吸附到真实静音，补回被吞掉的字尾）；完成后通过 project-updated 通知前端刷新
 #[tauri::command]
 async fn refine_timeline_cuts(state: State<'_, AppState>, project_id: String) -> Result<String, String> {
@@ -595,6 +622,7 @@ pub fn run() {
             render_preview_frame,
             mix_preview_audio,
             refine_timeline_cuts,
+            run_project_tool,
             get_asset_waveform,
             get_asset_thumbnail,
             get_asset_playable_audio,

@@ -47,12 +47,20 @@ impl PreviewAudioMixer {
         let fps = tl.fps.max(1) as f64;
         let window_end = start_frame + frame_count;
 
-        let handle_frames = 1 + tl
+        let transition_frames = tl
             .resolved_transitions()
             .iter()
             .map(|t| (t.cut_frame - t.start_frame).max(t.end_frame - t.cut_frame))
             .max()
             .unwrap_or(0);
+        // 闪避的侧链要看到窗口前后的人声
+        let ducking_frames = if tl.tracks.values().any(|t| t.ducking) {
+            let (back, ahead) = crate::ducking_margin_frames(tl.fps);
+            back.max(ahead)
+        } else {
+            0
+        };
+        let handle_frames = 1 + transition_frames.max(ducking_frames);
 
         // 汇总窗口内每个素材实际需要的源区间（秒）
         let mut needed: HashMap<&str, Vec<(f64, f64)>> = HashMap::new();

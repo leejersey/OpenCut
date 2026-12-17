@@ -411,6 +411,12 @@ export const desktopBridge = {
     return new Float32Array(raw);
   },
 
+  /** 调用工程级工具（响度标准化等），返回结果 JSON 文本；工程更新通过 project-updated 事件同步 */
+  async runProjectTool(projectId: string, name: string, args: Record<string, unknown> = {}): Promise<string | null> {
+    if (!isTauriRuntime()) return null;
+    return invoke<string>("run_project_tool", { projectId, name, args });
+  },
+
   /** 一键修复口播轨切点（吸附到真实静音），返回结果 JSON 文本；工程更新通过 project-updated 事件同步 */
   async refineTimelineCuts(projectId: string): Promise<string | null> {
     if (!isTauriRuntime()) return null;

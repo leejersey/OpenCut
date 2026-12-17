@@ -62,6 +62,8 @@ const BUILTIN_SKILLS: &[BuiltinSkill] = &[
    - 口播跳剪**不加转场**（硬切 + 切点吸附最自然）；只在换话题 / 段落切换处用 `set_transition`，优先 `dip-black` 或 `crossfade`，0.3~0.6s。
    - 重剪会重建口播片段并清除旧转场与缩放动画，所以这些包装要在剪辑定稿后再加。
    - 需要统一色调时用 `update_clip({ itemId, lutPath, lutStrength })` 套 `.cube` LUT，强度一般 0.6~0.9。
+   - 用户提供了背景音乐时用 `add_background_music({ assetId })`：自动铺满、循环、首尾淡化并开启自动闪避（人声出现时压低 12dB）；不要手动把音乐压到很小的固定音量。
+   - **最后一步**调用 `normalize_loudness()`：人声统一到 -16 LUFS、背景音乐到 -28 LUFS，避免成片忽大忽小或人声被音乐盖住。
 6. **改完必须自查（最多 3 轮修复）**：
    - `validate_timeline`，重点看 `audioCutStats` 与 `issues`：
      - `CUT_IN_SPEECH`：切点吞字，但附近有真实静音 → 调用 `refine_cuts`。

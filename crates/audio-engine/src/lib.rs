@@ -166,7 +166,27 @@ impl DecodedAudioSource {
     }
 }
 
-/// 混音指定帧窗口 `[start_frame, start_frame + frame_count)`，返回 48kHz 交错立体声 f32 缓冲
+/// 自动闪避：人声检测门限（10ms 块 RMS，dBFS）
+const DUCK_THRESHOLD_DB: f32 = -40.0;
+/// 人声出现前提前开始压低的时长（前瞻）
+const DUCK_ATTACK_SEC: f64 = 0.15;
+/// 人声停下后保持压低的时长（避免字与字之间忽高忽低）
+const DUCK_HOLD_SEC: f64 = 0.25;
+/// 保持结束后恢复原音量的时长
+const DUCK_RELEASE_SEC: f64 = 0.5;
+const DUCK_BLOCK_SAMPLES: usize = 480;
+
+/// 闪避需要的侧链前后余量（帧）：窗口外的人声也会影响窗口内的增益
+pub fn ducking_margin_frames(fps: u32) -> (i64, i64) {
+    let fps = fps.max(1) as f64;
+    (
+        ((DUCK_HOLD_SEC + DUCK_RELEASE_SEC) * fps).ceil() as i64 + 1,
+        (DUCK_ATTACK_SEC * fps).ceil() as i64 + 1,
+    )
+}
+
+/// 混音指定帧窗口 `[start_frame, start_frame + frame_count)`，返回 48kHz 交错立体声 f32 缓冲。
+/// 开启「闪避」的轨道（背景音乐）在其他轨道有人声时按轨道设置压低。
 pub fn mix_timeline_window(
     timeline: &Timeline,
     asset_audio: &HashMap<String, DecodedAudioSource>,
@@ -174,6 +194,120 @@ pub fn mix_timeline_window(
     frame_count: i64,
     spec: &AudioEngineSpec,
 ) -> Vec<f32> {
+    let ducked: Vec<(&str, f32)> = timeline
+        .tracks
+        .iter()
+        .filter(|(_, t)| t.ducking && !t.muted)
+        .map(|(id, t)| (id.as_str(), 10f32.powf(t.ducking_db.min(0.0) / 20.0)))
+        .collect();
+    let is_ducked = |item: &opencut_core::TimelineItem| ducked.iter().any(|(id, _)| *id == item.track_id);
+
+    let mut out = if ducked.is_empty() {
+        mix_items(timeline, asset_audio, start_frame, frame_count, spec, |_| true)
+    } else {
+        // 侧链：非闪避轨道（人声）在含前后余量的范围内混音，用于检测人声并给闪避轨计算增益
+        let fps = timeline.fps.max(1) as f64;
+        let spf = spec.sample_rate as f64 / fps;
+        let (back, ahead) = ducking_margin_frames(timeline.fps);
+        let side_start = start_frame - back;
+        let side = mix_items(timeline, asset_audio, side_start, frame_count + back + ahead, spec, |i| !is_ducked(i));
+        let side_origin = (side_start as f64 * spf).round() as i64;
+        let window_origin = (start_frame as f64 * spf).round() as i64;
+        let total = ((frame_count.max(0) as f64) * spf).round() as usize;
+        let skip = (window_origin - side_origin).max(0) as usize;
+        let mut out: Vec<f32> = side[skip * 2..(skip + total) * 2].to_vec();
+        let activity = duck_activity(&side, side_origin);
+        for (track_id, duck_gain) in &ducked {
+            let music = mix_items(timeline, asset_audio, start_frame, frame_count, spec, |i| i.track_id == *track_id);
+            for n in 0..total {
+                let g = duck_gain_at(&activity, window_origin + n as i64, *duck_gain, spec.sample_rate);
+                out[n * 2] += music[n * 2] * g;
+                out[n * 2 + 1] += music[n * 2 + 1] * g;
+            }
+        }
+        out
+    };
+
+    // 软削波保护
+    for s in &mut out {
+        if *s > 1.0 || *s < -1.0 {
+            *s = s.tanh();
+        }
+    }
+    out
+}
+
+/// 侧链人声检测：按绝对样本网格（与窗口位置无关）切 10ms 块，返回 (首块序号, 每块是否有人声)
+fn duck_activity(side: &[f32], side_origin: i64) -> (i64, Vec<bool>) {
+    let frames = side.len() / 2;
+    let first_block = side_origin.div_euclid(DUCK_BLOCK_SAMPLES as i64) + 1;
+    let mut flags = Vec::new();
+    let mut b = first_block;
+    loop {
+        let s0 = b * DUCK_BLOCK_SAMPLES as i64 - side_origin;
+        let s1 = s0 + DUCK_BLOCK_SAMPLES as i64;
+        if s1 as usize > frames {
+            break;
+        }
+        let seg = &side[s0 as usize * 2..s1 as usize * 2];
+        let rms = (seg.iter().map(|x| x * x).sum::<f32>() / seg.len().max(1) as f32).sqrt();
+        flags.push(20.0 * rms.max(1e-9).log10() > DUCK_THRESHOLD_DB);
+        b += 1;
+    }
+    (first_block, flags)
+}
+
+/// 某绝对样本处闪避轨的增益：只取决于离最近人声块的距离（无状态，分窗与整段结果一致）
+fn duck_gain_at(activity: &(i64, Vec<bool>), abs_sample: i64, duck_gain: f32, sample_rate: u32) -> f32 {
+    let (first_block, flags) = activity;
+    let block_sec = DUCK_BLOCK_SAMPLES as f64 / sample_rate as f64;
+    let attack = (DUCK_ATTACK_SEC / block_sec).ceil() as i64;
+    let hold = (DUCK_HOLD_SEC / block_sec).ceil() as i64;
+    let release = (DUCK_RELEASE_SEC / block_sec).ceil() as i64;
+    let pos = abs_sample as f64 / DUCK_BLOCK_SAMPLES as f64 - 0.5;
+    let amount_at = |b: i64| -> f64 {
+        let idx = |k: i64| -> bool {
+            let i = k - first_block;
+            i >= 0 && (i as usize) < flags.len() && flags[i as usize]
+        };
+        if idx(b) {
+            return 1.0;
+        }
+        let mut amount: f64 = 0.0;
+        // 之前的人声：保持后线性恢复
+        for d in 1..=(hold + release) {
+            if idx(b - d) {
+                amount = amount.max(if d <= hold { 1.0 } else { 1.0 - (d - hold) as f64 / release as f64 });
+                break;
+            }
+        }
+        // 之后的人声：提前线性压低
+        for d in 1..=attack {
+            if idx(b + d) {
+                amount = amount.max(1.0 - d as f64 / (attack + 1) as f64);
+                break;
+            }
+        }
+        amount
+    };
+    let b0 = pos.floor() as i64;
+    let frac = pos - b0 as f64;
+    let amount = amount_at(b0) * (1.0 - frac) + amount_at(b0 + 1) * frac;
+    (1.0 - amount * (1.0 - duck_gain as f64)) as f32
+}
+
+/// 混入 `include` 选中的片段（不做削波），返回窗口内的交错立体声缓冲
+fn mix_items<F>(
+    timeline: &Timeline,
+    asset_audio: &HashMap<String, DecodedAudioSource>,
+    start_frame: i64,
+    frame_count: i64,
+    spec: &AudioEngineSpec,
+    include: F,
+) -> Vec<f32>
+where
+    F: Fn(&opencut_core::TimelineItem) -> bool,
+{
     let fps = timeline.fps.max(1) as f64;
     let samples_per_frame = (spec.sample_rate as f64) / fps;
     let total_out_samples = ((frame_count.max(0) as f64) * samples_per_frame).round() as usize;
@@ -196,7 +330,7 @@ pub fn mix_timeline_window(
     }
 
     for item in &timeline.items {
-        if item.disabled || (item.kind != ClipKind::Audio && item.kind != ClipKind::Video) {
+        if item.disabled || (item.kind != ClipKind::Audio && item.kind != ClipKind::Video) || !include(item) {
             continue;
         }
         let Some(track) = timeline.tracks.get(&item.track_id) else {
@@ -290,12 +424,6 @@ pub fn mix_timeline_window(
         }
     }
 
-    // 软削波保护
-    for s in &mut out {
-        if *s > 1.0 || *s < -1.0 {
-            *s = s.tanh();
-        }
-    }
     out
 }
 
@@ -582,5 +710,47 @@ mod tests {
         assert!((out[s] - 0.653).abs() < 0.01, "转场时间窗内应为长交叉淡化: {}", out[s]);
         // 时间窗外（切点前 12 帧）不受影响
         assert!((out[(18 * 1600) * 2] - 0.5).abs() < 1e-3);
+    }
+
+    #[test]
+    fn music_track_ducks_under_speech_and_windowing_is_exact() {
+        // 人声：第 1~2 秒有声（0.5），其余静音；音乐：全程 0.2
+        let speech: Vec<f32> = (0..48_000 * 4)
+            .flat_map(|i| {
+                let v = if (48_000..96_000).contains(&i) { 0.5 } else { 0.0 };
+                [v, v]
+            })
+            .collect();
+        let mut map = HashMap::new();
+        map.insert("speech".to_string(), DecodedAudioSource { sample_rate: 48_000, channels: 2, interleaved: speech, kept_segments: None, src_offset_frames: 0, extra_spans: Vec::new() });
+        map.insert("music".to_string(), DecodedAudioSource { sample_rate: 48_000, channels: 2, interleaved: vec![0.2; 48_000 * 2 * 4], kept_segments: None, src_offset_frames: 0, extra_spans: Vec::new() });
+
+        let mut tl = Timeline::new_default("tl_d", "主轴");
+        tl.fps = 30;
+        let mut s = clip("s", 0, 120, 0);
+        s.source_asset_id = Some("speech".into());
+        let mut m = clip("m", 0, 120, 0);
+        m.track_id = "A2".into();
+        m.source_asset_id = Some("music".into());
+        tl.items.push(s);
+        tl.items.push(m);
+        tl.tracks.get_mut("A2").unwrap().ducking = true; // 默认 -12dB → 增益 ≈ 0.251
+
+        let spec = AudioEngineSpec::default();
+        let full = mix_timeline_window(&tl, &map, 0, 120, &spec);
+        let at = |sec: f64| full[((sec * 48_000.0) as usize) * 2];
+        assert!((at(0.3) - 0.2).abs() < 1e-3, "远离人声：音乐原音量");
+        assert!((at(1.5) - (0.5 + 0.2 * 0.251)).abs() < 2e-3, "人声期间音乐被压低: {}", at(1.5));
+        assert!(at(0.92) < 0.2 - 0.02, "人声前 80ms 已开始提前压低: {}", at(0.92));
+        assert!((at(2.15) - 0.2 * 0.251).abs() < 2e-3, "人声停下后保持压低: {}", at(2.15));
+        assert!((at(3.2) - 0.2).abs() < 1e-3, "保持 + 恢复结束后回到原音量: {}", at(3.2));
+
+        // 分窗（含切在人声边缘的窗口）与整段逐采样一致
+        let mut windowed = Vec::new();
+        for (a, b) in [(0, 13), (13, 30), (30, 61), (61, 64), (64, 120)] {
+            windowed.extend(mix_timeline_window(&tl, &map, a, b - a, &spec));
+        }
+        let max_diff = windowed.iter().zip(&full).map(|(a, b)| (a - b).abs()).fold(0.0_f32, f32::max);
+        assert!(max_diff < 1e-5, "分窗闪避应与整段一致: {max_diff}");
     }
 }

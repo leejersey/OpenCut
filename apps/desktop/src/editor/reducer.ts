@@ -17,7 +17,7 @@ export type AtomicAction =
   | { type: "asset.remove"; assetId: string }
   | { type: "track.add"; kind: TrackKind }
   | { type: "track.remove"; trackId: string }
-  | { type: "track.toggleFlag"; trackId: string; flag: "hidden" | "muted" | "locked" }
+  | { type: "track.toggleFlag"; trackId: string; flag: "hidden" | "muted" | "locked" | "ducking" }
   | { type: "item.add"; item: TimelineItem }
   | { type: "item.addToNewTrack"; kind: TrackKind; item: TimelineItem }
   | { type: "item.move"; itemId: string; startFrame: number; trackId?: string }
