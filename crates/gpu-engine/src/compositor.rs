@@ -6,12 +6,17 @@ use crate::text_raster::rasterize_text_overlay;
 use crate::{GpuAdapterSummary, GpuEngineError, GpuResult};
 use bytemuck::{Pod, Zeroable};
 use opencut_core::{ClipFilters, ClipKind, ClipTransform, ProjectDoc};
-use opencut_media_io::{decode_frame_rgba, RgbaFrame};
+use opencut_media_io::{decode_frame_rgba, RgbaFrame, VideoStreamDecoder};
+use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
 use std::path::Path;
+use std::sync::Arc;
 use std::time::Instant;
 
+/// 静态图片 / 文字光栅化结果缓存容量（视频帧由常驻流式解码器负责，不进此缓存）
 const FRAME_CACHE_CAPACITY: usize = 64;
+/// 同时常驻的流式解码会话上限（每个会话一个 ffmpeg 进程）
+const MAX_STREAM_DECODERS: usize = 12;
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Pod, Zeroable)]
@@ -32,10 +37,12 @@ struct TransitionUniforms {
 
 #[derive(Debug, Clone)]
 pub struct CompositeLayerInput {
-    pub frame: RgbaFrame,
+    pub frame: Arc<RgbaFrame>,
     pub transform: ClipTransform,
     pub filters: ClipFilters,
     pub lut_strength: f32,
+    /// 模糊高斯 σ（输出像素）；`filters.blur` 按「时间轴分辨率像素」定义，渲染时按输出尺寸换算
+    pub blur_sigma_px: f32,
 }
 
 #[derive(Debug, Clone)]
@@ -49,7 +56,7 @@ pub struct RenderedTimelineFrame {
 struct FrameLruCache {
     capacity: usize,
     order: VecDeque<String>,
-    map: HashMap<String, RgbaFrame>,
+    map: HashMap<String, Arc<RgbaFrame>>,
 }
 
 impl FrameLruCache {
@@ -61,7 +68,7 @@ impl FrameLruCache {
         }
     }
 
-    fn get(&mut self, key: &str) -> Option<RgbaFrame> {
+    fn get(&mut self, key: &str) -> Option<Arc<RgbaFrame>> {
         if let Some(frame) = self.map.get(key).cloned() {
             if let Some(pos) = self.order.iter().position(|k| k == key) {
                 self.order.remove(pos);
@@ -72,7 +79,7 @@ impl FrameLruCache {
         None
     }
 
-    fn insert(&mut self, key: String, frame: RgbaFrame) {
+    fn insert(&mut self, key: String, frame: Arc<RgbaFrame>) {
         if self.map.contains_key(&key) {
             if let Some(pos) = self.order.iter().position(|k| k == &key) {
                 self.order.remove(pos);
@@ -87,6 +94,33 @@ impl FrameLruCache {
     }
 }
 
+/// 构造图层：不透明度叠乘片段淡入淡出包络（与预览 / 音频淡入淡出一致），模糊按输出尺寸换算
+fn layer_input(
+    item: &opencut_core::TimelineItem,
+    frame_index: i64,
+    frame: Arc<RgbaFrame>,
+    blur_scale: f32,
+) -> CompositeLayerInput {
+    let local = (frame_index - item.start_frame) as f32;
+    let remaining = (item.start_frame + item.duration_in_frames - frame_index) as f32;
+    let mut fade = 1.0_f32;
+    if item.fade_in_frames > 0 && local < item.fade_in_frames as f32 {
+        fade *= (local / item.fade_in_frames as f32).clamp(0.0, 1.0);
+    }
+    if item.fade_out_frames > 0 && remaining < item.fade_out_frames as f32 {
+        fade *= (remaining / item.fade_out_frames as f32).clamp(0.0, 1.0);
+    }
+    let mut transform = item.transform.clone();
+    transform.opacity = (transform.opacity * fade).clamp(0.0, 1.0);
+    CompositeLayerInput {
+        frame,
+        transform,
+        filters: item.filters.clone(),
+        lut_strength: 0.0,
+        blur_sigma_px: item.filters.blur.max(0.0) * blur_scale,
+    }
+}
+
 pub struct GpuCompositor {
     device: wgpu::Device,
     queue: wgpu::Queue,
@@ -98,6 +132,18 @@ pub struct GpuCompositor {
     linear_sampler: wgpu::Sampler,
     default_lut_view: wgpu::TextureView,
     frame_cache: FrameLruCache,
+    decoders: HashMap<String, (VideoStreamDecoder, u64)>,
+    decoder_clock: u64,
+    gpu_pool: RefCell<GpuResourcePool>,
+}
+
+/// 跨帧复用的 GPU 资源：合成目标纹理、回读缓冲、各图层源纹理与 uniform 缓冲
+#[derive(Default)]
+struct GpuResourcePool {
+    target: Option<(u32, u32, wgpu::Texture)>,
+    readback: Option<(u64, wgpu::Buffer)>,
+    layer_textures: Vec<(u32, u32, wgpu::Texture)>,
+    layer_uniforms: Vec<wgpu::Buffer>,
 }
 
 impl GpuCompositor {
@@ -325,6 +371,9 @@ impl GpuCompositor {
             linear_sampler,
             default_lut_view,
             frame_cache: FrameLruCache::new(FRAME_CACHE_CAPACITY),
+            decoders: HashMap::new(),
+            decoder_clock: 0,
+            gpu_pool: RefCell::new(GpuResourcePool::default()),
         })
     }
 
@@ -333,12 +382,18 @@ impl GpuCompositor {
     }
 
     fn upload_rgba_2d(&self, frame: &RgbaFrame) -> wgpu::Texture {
+        let tex = self.create_layer_texture(frame.width, frame.height);
+        self.write_rgba_2d(&tex, frame);
+        tex
+    }
+
+    fn create_layer_texture(&self, width: u32, height: u32) -> wgpu::Texture {
         let size = wgpu::Extent3d {
-            width: frame.width.max(1),
-            height: frame.height.max(1),
+            width: width.max(1),
+            height: height.max(1),
             depth_or_array_layers: 1,
         };
-        let tex = self.device.create_texture(&wgpu::TextureDescriptor {
+        self.device.create_texture(&wgpu::TextureDescriptor {
             label: Some("layer-src-tex"),
             size,
             mip_level_count: 1,
@@ -347,10 +402,18 @@ impl GpuCompositor {
             format: wgpu::TextureFormat::Rgba8Unorm,
             usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
             view_formats: &[],
-        });
+        })
+    }
+
+    fn write_rgba_2d(&self, tex: &wgpu::Texture, frame: &RgbaFrame) {
+        let size = wgpu::Extent3d {
+            width: frame.width.max(1),
+            height: frame.height.max(1),
+            depth_or_array_layers: 1,
+        };
         self.queue.write_texture(
             wgpu::TexelCopyTextureInfo {
-                texture: &tex,
+                texture: tex,
                 mip_level: 0,
                 origin: wgpu::Origin3d::ZERO,
                 aspect: wgpu::TextureAspect::All,
@@ -363,7 +426,6 @@ impl GpuCompositor {
             },
             size,
         );
-        tex
     }
 
     fn upload_lut_3d(device: &wgpu::Device, queue: &wgpu::Queue, lut: &CubeLut3D) -> wgpu::Texture {
@@ -406,12 +468,22 @@ impl GpuCompositor {
         let padded_row = ((unpadded_row + align - 1) / align) * align;
         let buffer_size = (padded_row as u64) * (height as u64);
 
-        let readback = self.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("composite-readback"),
-            size: buffer_size,
-            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-            mapped_at_creation: false,
-        });
+        let readback = {
+            let mut pool = self.gpu_pool.borrow_mut();
+            match pool.readback {
+                Some((size, ref buf)) if size == buffer_size => buf.clone(),
+                _ => {
+                    let buf = self.device.create_buffer(&wgpu::BufferDescriptor {
+                        label: Some("composite-readback"),
+                        size: buffer_size,
+                        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+                        mapped_at_creation: false,
+                    });
+                    pool.readback = Some((buffer_size, buf.clone()));
+                    buf
+                }
+            }
+        };
 
         let mut encoder = self
             .device
@@ -452,12 +524,17 @@ impl GpuCompositor {
             .map_err(|e| GpuEngineError::Readback(e.to_string()))?;
 
         let mapped = slice.get_mapped_range();
-        let mut out = Vec::with_capacity((unpadded_row * height) as usize);
-        for row in 0..height as usize {
-            let start = row * (padded_row as usize);
-            let end = start + (unpadded_row as usize);
-            out.extend_from_slice(&mapped[start..end]);
-        }
+        let out = if padded_row == unpadded_row {
+            mapped.to_vec()
+        } else {
+            let mut out = Vec::with_capacity((unpadded_row * height) as usize);
+            for row in 0..height as usize {
+                let start = row * (padded_row as usize);
+                let end = start + (unpadded_row as usize);
+                out.extend_from_slice(&mapped[start..end]);
+            }
+            out
+        };
         drop(mapped);
         readback.unmap();
 
@@ -466,6 +543,83 @@ impl GpuCompositor {
             height,
             data: out,
         })
+    }
+
+    fn create_target_texture(&self, label: &str, w: u32, h: u32) -> wgpu::Texture {
+        self.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some(label),
+            size: wgpu::Extent3d {
+                width: w,
+                height: h,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        })
+    }
+
+    /// 按图层序号复用源纹理（尺寸一致时）与 uniform 缓冲，避免逐帧分配 GPU 资源
+    fn pooled_layer_resources(&self, idx: usize, frame: &RgbaFrame) -> (wgpu::Texture, wgpu::Buffer) {
+        let mut pool = self.gpu_pool.borrow_mut();
+        let (fw, fh) = (frame.width.max(1), frame.height.max(1));
+        if pool.layer_textures.len() <= idx {
+            let tex = self.create_layer_texture(fw, fh);
+            pool.layer_textures.push((fw, fh, tex));
+        } else if pool.layer_textures[idx].0 != fw || pool.layer_textures[idx].1 != fh {
+            pool.layer_textures[idx] = (fw, fh, self.create_layer_texture(fw, fh));
+        }
+        while pool.layer_uniforms.len() <= idx {
+            let ub = self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("layer-uniform-buf"),
+                size: std::mem::size_of::<LayerUniforms>() as u64,
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            pool.layer_uniforms.push(ub);
+        }
+        (pool.layer_textures[idx].2.clone(), pool.layer_uniforms[idx].clone())
+    }
+
+    /// 取（或新建）某片段的常驻流式解码器，超出上限时淘汰最久未用的会话
+    fn stream_frame(
+        &mut self,
+        key: &str,
+        path: &Path,
+        src_sec: f64,
+        w: u32,
+        h: u32,
+        grid_fps: f64,
+    ) -> Option<Arc<RgbaFrame>> {
+        self.decoder_clock += 1;
+        let clock = self.decoder_clock;
+        if !self.decoders.contains_key(key) {
+            if self.decoders.len() >= MAX_STREAM_DECODERS {
+                if let Some(oldest) = self
+                    .decoders
+                    .iter()
+                    .min_by_key(|(_, (_, used))| *used)
+                    .map(|(k, _)| k.clone())
+                {
+                    self.decoders.remove(&oldest);
+                }
+            }
+            self.decoders.insert(
+                key.to_string(),
+                (VideoStreamDecoder::new(path, w, h, grid_fps), clock),
+            );
+        }
+        let entry = self.decoders.get_mut(key)?;
+        entry.1 = clock;
+        entry.0.frame_at(src_sec).ok()
+    }
+
+    /// 释放全部流式解码会话（导出结束 / 工程切换时调用）
+    pub fn release_decoders(&mut self) {
+        self.decoders.clear();
     }
 
     /// 在 GPU 上自底向上合成多层 RGBA 图层（支持变换、基础调色与 3D LUT）
@@ -480,20 +634,17 @@ impl GpuCompositor {
         let h = height.max(2);
         let aspect = (w as f32) / (h as f32);
 
-        let target = self.device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("composite-target"),
-            size: wgpu::Extent3d {
-                width: w,
-                height: h,
-                depth_or_array_layers: 1,
-            },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Rgba8Unorm,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
-            view_formats: &[],
-        });
+        let target = {
+            let mut pool = self.gpu_pool.borrow_mut();
+            match pool.target {
+                Some((tw, th, ref tex)) if tw == w && th == h => tex.clone(),
+                _ => {
+                    let tex = self.create_target_texture("composite-target", w, h);
+                    pool.target = Some((w, h, tex.clone()));
+                    tex
+                }
+            }
+        };
         let target_view = target.create_view(&wgpu::TextureViewDescriptor::default());
 
         let custom_lut_tex = custom_lut.map(|lut| Self::upload_lut_3d(&self.device, &self.queue, lut));
@@ -503,8 +654,9 @@ impl GpuCompositor {
         let lut_view = custom_lut_view.as_ref().unwrap_or(&self.default_lut_view);
 
         let mut prepared = Vec::with_capacity(layers.len());
-        for layer in layers {
-            let src_tex = self.upload_rgba_2d(&layer.frame);
+        for (layer_idx, layer) in layers.iter().enumerate() {
+            let (src_tex, ub) = self.pooled_layer_resources(layer_idx, &layer.frame);
+            self.write_rgba_2d(&src_tex, &layer.frame);
             let src_view = src_tex.create_view(&wgpu::TextureViewDescriptor::default());
             let uniforms = LayerUniforms {
                 transform_a: [
@@ -523,15 +675,9 @@ impl GpuCompositor {
                     layer.filters.brightness,
                     layer.filters.contrast,
                     layer.filters.saturation,
-                    0.0,
+                    layer.blur_sigma_px,
                 ],
             };
-            let ub = self.device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("layer-uniform-buf"),
-                size: std::mem::size_of::<LayerUniforms>() as u64,
-                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            });
             self.queue.write_buffer(&ub, 0, bytemuck::bytes_of(&uniforms));
 
             let bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -608,20 +754,7 @@ impl GpuCompositor {
     ) -> GpuResult<RgbaFrame> {
         let w = outgoing.width.max(2);
         let h = outgoing.height.max(2);
-        let target = self.device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("transition-target"),
-            size: wgpu::Extent3d {
-                width: w,
-                height: h,
-                depth_or_array_layers: 1,
-            },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Rgba8Unorm,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
-            view_formats: &[],
-        });
+        let target = self.create_target_texture("transition-target", w, h);
         let target_view = target.create_view(&wgpu::TextureViewDescriptor::default());
 
         let out_tex = self.upload_rgba_2d(outgoing);
@@ -719,6 +852,9 @@ impl GpuCompositor {
         let asset_map: HashMap<&str, &opencut_core::MediaAsset> =
             doc.assets.iter().map(|a| (a.id.as_str(), a)).collect();
 
+        // filters.blur 以时间轴分辨率像素定义，按输出尺寸换算
+        let blur_scale = preview_w as f32 / tl.width.max(1) as f32;
+
         // trackOrder 从上到下定义视觉层级，合成时需自底向上（逆序）绘制
         let mut layers: Vec<CompositeLayerInput> = Vec::new();
         for track_id in tl.track_order.iter().rev() {
@@ -750,48 +886,45 @@ impl GpuCompositor {
                             .as_deref()
                             .unwrap_or(asset.src.as_str());
                         let local_frames = (frame_index - item.start_frame) as f64;
-                        let src_sec = if item.kind == ClipKind::Image {
-                            0.0
+                        let decoded = if item.kind == ClipKind::Image {
+                            let cache_key = format!("img@{path_str}@{preview_w}x{preview_h}");
+                            if let Some(cached) = self.frame_cache.get(&cache_key) {
+                                cached
+                            } else {
+                                match decode_frame_rgba(Path::new(path_str), 0.0, preview_w, preview_h) {
+                                    Ok(f) => {
+                                        let f = Arc::new(f);
+                                        self.frame_cache.insert(cache_key, f.clone());
+                                        f
+                                    }
+                                    Err(_) => continue,
+                                }
+                            }
                         } else {
-                            ((item.src_in_frame as f64) + local_frames * item.playback_rate)
-                                / (tl.fps.max(1) as f64)
-                        };
-                        // 量化至 33ms 槽位，拖动调色滑块时 100% 命中内存缓存
-                        let bucket_ms = (src_sec * 1000.0 / 33.0).round() as i64;
-                        let cache_key =
-                            format!("{path_str}@{bucket_ms}@{preview_w}x{preview_h}");
-
-                        let decoded = if let Some(cached) = self.frame_cache.get(&cache_key) {
-                            cached
-                        } else {
-                            match decode_frame_rgba(
+                            // 精确到时间轴帧网格（不再按 33ms 分桶，60fps 工程每帧都是独立画面）
+                            let grid_fps = tl.fps.max(1) as f64;
+                            let src_sec = ((item.src_in_frame as f64)
+                                + local_frames * item.playback_rate)
+                                / grid_fps;
+                            // 按片段 ID 建会话：同一素材的画中画 / 多段并存时互不抢占解码位置
+                            let decoder_key = format!("{}@{preview_w}x{preview_h}@{grid_fps}", item.id);
+                            match self.stream_frame(
+                                &decoder_key,
                                 Path::new(path_str),
                                 src_sec,
                                 preview_w,
                                 preview_h,
+                                grid_fps,
                             ) {
-                                Ok(f) => {
-                                    self.frame_cache.insert(cache_key, f.clone());
-                                    f
-                                }
-                                Err(_) => continue,
+                                Some(f) => f,
+                                None => continue,
                             }
                         };
 
-                        layers.push(CompositeLayerInput {
-                            frame: decoded,
-                            transform: item.transform.clone(),
-                            filters: item.filters.clone(),
-                            lut_strength: 0.0,
-                        });
+                        layers.push(layer_input(item, frame_index, decoded, blur_scale));
                     }
                     ClipKind::Solid => {
-                        layers.push(CompositeLayerInput {
-                            frame: RgbaFrame::solid(preview_w, preview_h, [32, 42, 68, 255]),
-                            transform: item.transform.clone(),
-                            filters: item.filters.clone(),
-                            lut_strength: 0.0,
-                        });
+                        layers.push(layer_input(item, frame_index, Arc::new(RgbaFrame::solid(preview_w, preview_h, [32, 42, 68, 255])), blur_scale));
                     }
                     ClipKind::Text => {
                         let content = item
@@ -804,16 +937,11 @@ impl GpuCompositor {
                             let frame = if let Some(cached) = self.frame_cache.get(&cache_key) {
                                 cached
                             } else {
-                                let raster = rasterize_text_overlay(preview_w, preview_h, content);
+                                let raster = Arc::new(rasterize_text_overlay(preview_w, preview_h, content));
                                 self.frame_cache.insert(cache_key, raster.clone());
                                 raster
                             };
-                            layers.push(CompositeLayerInput {
-                                frame,
-                                transform: item.transform.clone(),
-                                filters: item.filters.clone(),
-                                lut_strength: 0.0,
-                            });
+                            layers.push(layer_input(item, frame_index, frame, blur_scale));
                         }
                     }
                     _ => {}

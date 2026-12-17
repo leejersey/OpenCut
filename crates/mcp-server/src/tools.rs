@@ -1,6 +1,8 @@
 //! MCP JSON-RPC 2.0 协议分发与 12 个一期核心剪辑/视觉工具实现
 
+use crate::ripple::{clear_captions_in_span, is_caption_item, ripple_linked_items, RippleMap, RippleSeg};
 use crate::script_editor::{
+    load_transcript_words, rebuild_synced_captions,
     apply_timeline_script, build_timeline_script, clean_timeline_script, edit_captions_on_timeline,
     find_in_transcript, read_captions_summary, validate_active_timeline,
 };
@@ -213,7 +215,8 @@ pub fn tool_definitions() -> Value {
                         }
                     },
                     "padSec": { "type": "number", "description": "保留段前后缓冲余量（秒），默认 0.05" },
-                    "syncCaptions": { "type": "boolean", "description": "是否按缓存 ASR 逐字稿同步重生成与新画面严丝合缝的 C1 字幕，默认 true" }
+                    "syncCaptions": { "type": "boolean", "description": "是否按缓存 ASR 逐字稿同步重生成与新画面严丝合缝的 C1 字幕（只替换被剪片段范围内的字幕），默认 true" },
+                    "rippleLinkedTracks": { "type": "boolean", "description": "是否让其他轨道（B-Roll、贴纸、音乐、音效、标记）跟随口播剪辑联动移动，默认 true" }
                 }
             }
         },
@@ -239,7 +242,8 @@ pub fn tool_definitions() -> Value {
                     "track": { "type": "string", "description": "可选轨道 ID，与 read_script 保持一致" },
                     "preview": { "type": "boolean", "description": "true = 仅校验并预览改动 diff，不修改工程，默认 false" },
                     "syncCaptions": { "type": "boolean", "description": "是否同步重生成精准对齐的 C1 字幕，默认 true" },
-                    "cutPadMs": { "type": "integer", "description": "切口呼吸余量（毫秒，0~200），默认 60" }
+                    "cutPadMs": { "type": "integer", "description": "切口呼吸余量（毫秒，0~200），默认 60" },
+                    "rippleLinkedTracks": { "type": "boolean", "description": "是否让其他轨道（B-Roll、贴纸、音乐、音效、标记）跟随口播剪辑联动移动，默认 true" }
                 },
                 "required": ["timelineMd"]
             }
@@ -256,7 +260,8 @@ pub fn tool_definitions() -> Value {
                     "maxPauseSeconds": { "type": "number", "description": "最大保留停顿秒数（如 0.35），与 silence 二选一" },
                     "removeFillers": { "type": "boolean", "description": "是否删除固定无意义口癖词，默认随 only 决定" },
                     "cutPadMs": { "type": "integer", "description": "切口呼吸余量（毫秒，0~200），默认 60" },
-                    "syncCaptions": { "type": "boolean", "description": "是否同步重生成 C1 字幕，默认 true" }
+                    "syncCaptions": { "type": "boolean", "description": "是否同步重生成 C1 字幕，默认 true" },
+                    "rippleLinkedTracks": { "type": "boolean", "description": "是否让其他轨道（B-Roll、贴纸、音乐、音效、标记）跟随口播剪辑联动移动，默认 true" }
                 }
             }
         },
@@ -313,7 +318,7 @@ pub fn tool_definitions() -> Value {
         },
         {
             "name": "view_timeline_frames",
-            "description": "使用 Rust wgpu GPU 合成器渲染成片画面并返回 PNG 图像，供多模态 Agent 改完自查画面、切点与字幕安全区。支持单帧 frame、批量 frames 数组（最多 6 帧）或 cuts=true 自动抽检首尾及跳剪切点两侧画面。",
+            "description": "使用 Rust wgpu GPU 合成器渲染成片画面并返回 PNG 图像，供多模态 Agent 改完自查画面、切点与字幕安全区。支持单帧 frame、批量 frames 数组（最多 6 帧）或 cuts=true 以拼图形式覆盖全部跳剪切点（每次最多 24 个，按返回的 cutOffset 继续翻页直到覆盖全部）。",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -323,7 +328,8 @@ pub fn tool_definitions() -> Value {
                         "items": { "type": "integer" },
                         "description": "批量帧号列表（最多 6 帧）"
                     },
-                    "cuts": { "type": "boolean", "description": "true = 自动抽检首帧、关键跳剪切点两侧与尾帧（最多 6 帧）" },
+                    "cuts": { "type": "boolean", "description": "true = 抽检全部跳剪切点两侧画面（拼图，分页）" },
+                    "cutOffset": { "type": "integer", "description": "cuts=true 时的翻页偏移，取上次返回的 nextCutOffset" },
                     "width": { "type": "integer", "description": "渲染宽度（160~1280），默认 640" },
                     "height": { "type": "integer", "description": "渲染高度（90~720），默认 360" }
                 }
@@ -432,6 +438,134 @@ fn error_result(msg: impl Into<String>) -> Value {
         "isError": true,
         "content": [{ "type": "text", "text": msg.into() }]
     })
+}
+
+/// 每个切点抽两帧（切前 / 切后）拼成一格；每张拼图 4 列 × 3 行 = 6 个切点
+const CUTS_PER_SHEET: usize = 6;
+const MAX_SHEETS_PER_CALL: usize = 4;
+
+/// 把等尺寸 RGBA 帧按 `cols` 列平铺成一张拼图（格间留 4px 深色分隔）
+fn tile_frames(frames: &[opencut_media_io::RgbaFrame], cols: usize) -> opencut_media_io::RgbaFrame {
+    let gap = 4_usize;
+    let (fw, fh) = frames
+        .first()
+        .map(|f| (f.width as usize, f.height as usize))
+        .unwrap_or((2, 2));
+    let rows = frames.len().div_ceil(cols.max(1)).max(1);
+    let cols = cols.min(frames.len().max(1));
+    let w = cols * fw + (cols - 1) * gap;
+    let h = rows * fh + (rows - 1) * gap;
+    let mut data = vec![0_u8; w * h * 4];
+    for px in data.chunks_exact_mut(4) {
+        px.copy_from_slice(&[24, 24, 28, 255]);
+    }
+    for (idx, f) in frames.iter().enumerate() {
+        let (cx, cy) = (idx % cols, idx / cols);
+        let (ox, oy) = (cx * (fw + gap), cy * (fh + gap));
+        for row in 0..fh.min(f.height as usize) {
+            let src = &f.data[row * f.width as usize * 4..(row * f.width as usize + fw) * 4];
+            let dst_start = ((oy + row) * w + ox) * 4;
+            data[dst_start..dst_start + fw * 4].copy_from_slice(src);
+        }
+    }
+    opencut_media_io::RgbaFrame {
+        width: w as u32,
+        height: h as u32,
+        data,
+    }
+}
+
+/// `view_timeline_frames(cuts=true)`：覆盖全部跳剪切点（分页），每个切点渲染切前 2 帧 / 切后 2 帧并拼图返回
+fn render_cut_contact_sheets(
+    state: &McpServerState,
+    doc: &ProjectDoc,
+    tl: &opencut_core::Timeline,
+    args: &Value,
+) -> Result<Value, String> {
+    let report = validate_active_timeline(doc, tl, &state.store);
+    let mut cuts: Vec<i64> = report["jumpCutFrames"]
+        .as_array()
+        .map(|a| a.iter().filter_map(Value::as_i64).collect())
+        .unwrap_or_default();
+    cuts.sort_unstable();
+    cuts.dedup();
+    let max_end = tl
+        .items
+        .iter()
+        .filter(|i| !i.disabled)
+        .map(|i| i.start_frame + i.duration_in_frames)
+        .max()
+        .unwrap_or(0);
+    let last_frame = max_end.saturating_sub(1).max(0);
+    let offset = args["cutOffset"].as_u64().unwrap_or(0) as usize;
+    let page: Vec<i64> = cuts
+        .iter()
+        .skip(offset)
+        .take(CUTS_PER_SHEET * MAX_SHEETS_PER_CALL)
+        .copied()
+        .collect();
+    let next_offset = offset + page.len();
+
+    let (tw, th) = (320_u32, 180_u32);
+    let mut guard = state
+        .compositor
+        .lock()
+        .map_err(|_| "GPU 合成器锁异常".to_string())?;
+    if guard.is_none() {
+        *guard = Some(GpuCompositor::new().map_err(|e| e.to_string())?);
+    }
+    let compositor = guard.as_mut().expect("compositor initialized");
+    let fps_f = tl.fps.max(1) as f64;
+
+    let mut content: Vec<Value> = Vec::new();
+    content.push(json!({
+        "type": "text",
+        "text": format!(
+            "共 {} 个跳剪切点，本次抽检第 {}~{} 个（每格左=切前 2 帧，右=切后 2 帧，按行从左到右）。{}",
+            cuts.len(),
+            if page.is_empty() { 0 } else { offset + 1 },
+            next_offset,
+            if next_offset < cuts.len() {
+                format!("还有 {} 个未检，请以 cutOffset={next_offset} 继续调用。", cuts.len() - next_offset)
+            } else {
+                "已覆盖全部切点。".to_string()
+            }
+        )
+    }));
+
+    for (sheet_idx, chunk) in page.chunks(CUTS_PER_SHEET).enumerate() {
+        let mut tiles = Vec::with_capacity(chunk.len() * 2);
+        let mut legend = Vec::with_capacity(chunk.len());
+        for (i, &cf) in chunk.iter().enumerate() {
+            for f in [(cf - 2).max(0), (cf + 2).min(last_frame)] {
+                let rendered = compositor
+                    .render_timeline_frame(doc, f, tw, th)
+                    .map_err(|e| e.to_string())?;
+                tiles.push(rendered.frame);
+            }
+            legend.push(format!(
+                "#{} 切点帧 {cf} ({:.2}s)",
+                offset + sheet_idx * CUTS_PER_SHEET + i + 1,
+                cf as f64 / fps_f
+            ));
+        }
+        let sheet = tile_frames(&tiles, 4);
+        let png = encode_rgba_to_png(&sheet).map_err(|e| e.to_string())?;
+        content.push(json!({ "type": "text", "text": legend.join("；") }));
+        content.push(json!({ "type": "image", "mimeType": "image/png", "data": BASE64.encode(png) }));
+    }
+    if page.is_empty() {
+        // 无切点时退化为首尾帧
+        for f in [(tl.fps.max(1) as i64 / 2).min(last_frame), last_frame] {
+            let rendered = compositor
+                .render_timeline_frame(doc, f, 640, 360)
+                .map_err(|e| e.to_string())?;
+            let png = encode_rgba_to_png(&rendered.frame).map_err(|e| e.to_string())?;
+            content.push(json!({ "type": "text", "text": format!("第 {f} 帧") }));
+            content.push(json!({ "type": "image", "mimeType": "image/png", "data": BASE64.encode(png) }));
+        }
+    }
+    Ok(json!({ "content": content, "totalCuts": cuts.len(), "nextCutOffset": if next_offset < cuts.len() { json!(next_offset) } else { Value::Null } }))
 }
 
 pub fn handle_tool_call(state: &McpServerState, name: &str, args: &Value) -> Value {
@@ -1070,12 +1204,14 @@ fn dispatch_tool(state: &McpServerState, name: &str, args: &Value) -> Result<Val
                 return Err("计算后的保留区间为空，未执行剪辑".into());
             }
 
+            let ripple_linked = args["rippleLinkedTracks"].as_bool().unwrap_or(true);
             let mut new_clips: Vec<TimelineItem> = Vec::with_capacity(keep_ranges.len());
             let mut cursor_frame = target_item.start_frame;
             let base_label = target_item.label.clone().unwrap_or_else(|| "粗剪片段".into());
 
-            // 记录源时间段到新时间轴起始帧的映射，用于同步重排 C1 字幕
-            let mut timeline_mapping: Vec<(f64, f64, i64)> = Vec::with_capacity(keep_ranges.len());
+            // 源时间段 → 新时间轴起点（毫秒），供词级字幕重建；旧帧 → 新帧，供其他轨道联动
+            let mut caption_mapping: Vec<(u64, u64, i64, f64)> = Vec::with_capacity(keep_ranges.len());
+            let mut ripple_segs: Vec<RippleSeg> = Vec::with_capacity(keep_ranges.len());
 
             for (idx, (s_sec, e_sec, seg_label)) in keep_ranges.iter().enumerate() {
                 let src_in = (*s_sec * fps).round().max(0.0) as i64;
@@ -1096,7 +1232,19 @@ fn dispatch_tool(state: &McpServerState, name: &str, args: &Value) -> Result<Val
                         .clone()
                         .unwrap_or_else(|| format!("{base_label} #{}", idx + 1)),
                 );
-                timeline_mapping.push((*s_sec, *e_sec, cursor_frame));
+                caption_mapping.push((
+                    (*s_sec * 1000.0).round().max(0.0) as u64,
+                    (*e_sec * 1000.0).round().max(0.0) as u64,
+                    cursor_frame,
+                    rate,
+                ));
+                let old_start = target_item.start_frame
+                    + (((*s_sec - clip_src_start) / rate) * fps).round() as i64;
+                ripple_segs.push(RippleSeg {
+                    old_start,
+                    old_end: old_start + dur_frames,
+                    new_start: cursor_frame,
+                });
                 cursor_frame += dur_frames;
                 new_clips.push(piece);
             }
@@ -1105,16 +1253,13 @@ fn dispatch_tool(state: &McpServerState, name: &str, args: &Value) -> Result<Val
             let saved_frames = (target_item.duration_in_frames - new_total_frames).max(0);
             let orig_end = target_item.start_frame + target_item.duration_in_frames;
             let track_id = target_item.track_id.clone();
+            let ripple_map = RippleMap::new(ripple_segs, (target_item.start_frame, orig_end), cursor_frame);
 
-            let cached_transcript: Option<LocalTranscribeResponse> = if sync_captions {
-                target_item
+            let sync_captions = sync_captions
+                && target_item
                     .source_asset_id
                     .as_deref()
-                    .and_then(|aid| state.store.get_kv(&format!("transcript:v2:{aid}")).ok().flatten())
-                    .and_then(|raw| serde_json::from_str(&raw).ok())
-            } else {
-                None
-            };
+                    .is_some_and(|aid| load_transcript_words(&state.store, aid).is_some());
 
             let tl = doc
                 .timelines
@@ -1122,57 +1267,34 @@ fn dispatch_tool(state: &McpServerState, name: &str, args: &Value) -> Result<Val
                 .find(|t| t.id == active_id)
                 .ok_or_else(|| "未找到活跃时间轴".to_string())?;
             tl.items.retain(|i| i.id != target_item.id);
-            if saved_frames > 0 {
-                for item in &mut tl.items {
-                    if item.track_id == track_id && item.start_frame >= orig_end {
-                        item.start_frame = (item.start_frame - saved_frames).max(0);
-                    }
-                }
+
+            // 只替换被剪片段范围内的字幕；范围外字幕保留，范围后整体前移
+            if sync_captions {
+                clear_captions_in_span(tl, &ripple_map);
             }
+            let ripple_report = ripple_linked_items(tl, &ripple_map, |i| {
+                if sync_captions && is_caption_item(i) {
+                    return false;
+                }
+                // 关闭联动时仍保持旧行为：同轨后续片段波纹前移
+                ripple_linked || (i.track_id == track_id && i.start_frame >= orig_end)
+            });
+
             let first_new_id = new_clips.first().map(|c| c.id.clone());
             tl.items.extend(new_clips.iter().cloned());
             tl.selected_id = first_new_id.clone();
             tl.selected_ids = first_new_id.into_iter().collect();
 
-            // 若有缓存 ASR 逐字稿，自动按新保留段映射重写同步后的 C1 字幕
-            let mut synced_caption_count = 0_usize;
-            if let Some(tr) = cached_transcript {
-                tl.items.retain(|i| !(i.track_id == "C1" && i.kind == ClipKind::Text));
-                for cue in &tr.cues {
-                    let cs = (cue.start_ms as f64) / 1000.0;
-                    let ce = (cue.end_ms as f64) / 1000.0;
-                    for &(ks, ke, dst_start_frame) in &timeline_mapping {
-                        let ov_s = cs.max(ks);
-                        let ov_e = ce.min(ke);
-                        if ov_e > ov_s + 0.08 {
-                            let new_start =
-                                dst_start_frame + (((ov_s - ks) / rate) * fps).round() as i64;
-                            let new_dur =
-                                ((((ov_e - ov_s) / rate) * fps).round() as i64).max(1);
-                            tl.items.push(TimelineItem {
-                                id: format!("clip_{}", uuid::Uuid::new_v4().simple()),
-                                kind: ClipKind::Text,
-                                track_id: "C1".into(),
-                                start_frame: new_start,
-                                duration_in_frames: new_dur,
-                                src_in_frame: 0,
-                                playback_rate: 1.0,
-                                source_asset_id: None,
-                                text: Some(cue.text.clone()),
-                                transform: ClipTransform::default(),
-                                filters: ClipFilters::default(),
-                                volume: 1.0,
-                                fade_in_frames: 0,
-                                fade_out_frames: 0,
-                                disabled: false,
-                                label: Some(cue.text.chars().take(18).collect()),
-                            });
-                            synced_caption_count += 1;
-                            break;
-                        }
-                    }
-                }
-            }
+            let synced_caption_count = if sync_captions {
+                let mut mapping = std::collections::HashMap::new();
+                mapping.insert(
+                    target_item.source_asset_id.clone().unwrap_or_default(),
+                    caption_mapping,
+                );
+                rebuild_synced_captions(tl, &state.store, &mapping)
+            } else {
+                0
+            };
 
             let saved = save_and_notify(state, doc, expected)?;
             Ok(text_result(json!({
@@ -1180,6 +1302,8 @@ fn dispatch_tool(state: &McpServerState, name: &str, args: &Value) -> Result<Val
                 "originalItemId": target_item.id,
                 "keptSegmentCount": new_clips.len(),
                 "syncedCaptionCount": synced_caption_count,
+                "linkedItemsMoved": ripple_report.moved_items,
+                "markersMoved": ripple_report.moved_markers,
                 "originalDurationSec": ((target_item.duration_in_frames as f64) / fps * 100.0).round() / 100.0,
                 "newDurationSec": ((new_total_frames as f64) / fps * 100.0).round() / 100.0,
                 "savedSec": ((saved_frames as f64) / fps * 100.0).round() / 100.0,
@@ -1228,6 +1352,7 @@ fn dispatch_tool(state: &McpServerState, name: &str, args: &Value) -> Result<Val
                 preview,
                 sync_captions,
                 cut_pad_ms,
+                args["rippleLinkedTracks"].as_bool().unwrap_or(true),
             )?;
             if !preview {
                 let saved = save_and_notify(state, doc, expected)?;
@@ -1259,6 +1384,7 @@ fn dispatch_tool(state: &McpServerState, name: &str, args: &Value) -> Result<Val
                 remove_fillers,
                 cut_pad_ms,
                 sync_captions,
+                args["rippleLinkedTracks"].as_bool().unwrap_or(true),
             )?;
             let saved = save_and_notify(state, doc, expected)?;
             if let Some(obj) = res.as_object_mut() {
@@ -1338,30 +1464,7 @@ fn dispatch_tool(state: &McpServerState, name: &str, args: &Value) -> Result<Val
                     }
                 }
             } else if args["cuts"].as_bool().unwrap_or(false) {
-                let report = validate_active_timeline(&doc, tl, &state.store);
-                let fps = tl.fps.max(1) as i64;
-                let max_end = tl
-                    .items
-                    .iter()
-                    .filter(|i| !i.disabled)
-                    .map(|i| i.start_frame + i.duration_in_frames)
-                    .max()
-                    .unwrap_or(0);
-                target_frames.push((fps / 2).min(max_end.saturating_sub(1).max(0)));
-                if let Some(cuts) = report["jumpCutFrames"].as_array() {
-                    for c in cuts.iter().take(2) {
-                        if let Some(cf) = c.as_i64() {
-                            target_frames.push((cf - 2).max(0));
-                            target_frames.push((cf + 2).min(max_end.saturating_sub(1).max(0)));
-                        }
-                    }
-                }
-                if max_end > fps {
-                    target_frames.push((max_end - fps / 2).max(0));
-                }
-                target_frames.sort_unstable();
-                target_frames.dedup();
-                target_frames.truncate(6);
+                return render_cut_contact_sheets(state, &doc, tl, args);
             }
             if target_frames.is_empty() {
                 target_frames.push(args["frame"].as_i64().unwrap_or(0).max(0));
@@ -1421,5 +1524,23 @@ fn dispatch_tool(state: &McpServerState, name: &str, args: &Value) -> Result<Val
             let _ = MediaKind::Video;
             Err(format!("未知的 MCP 工具: {name}"))
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use opencut_media_io::RgbaFrame;
+
+    #[test]
+    fn tile_frames_lays_out_grid_with_gaps() {
+        let frames: Vec<RgbaFrame> = (0..6)
+            .map(|i| RgbaFrame::solid(8, 4, [i * 40, 0, 0, 255]))
+            .collect();
+        let sheet = tile_frames(&frames, 4);
+        assert_eq!((sheet.width, sheet.height), (4 * 8 + 3 * 4, 2 * 4 + 4));
+        // 第 2 行第 2 格（索引 5）左上像素
+        let (x, y) = (8 + 4, 4 + 4);
+        assert_eq!(sheet.data[(y * sheet.width as usize + x) * 4], 200);
     }
 }

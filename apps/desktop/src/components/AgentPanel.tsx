@@ -18,7 +18,8 @@ interface ChatMessage {
 
 interface AgentPanelProps {
   doc: ProjectDoc;
-  playheadFrame: number;
+  /** 发送时读取当前播放头（不订阅，避免播放期间面板随播放头重渲染） */
+  getPlayheadFrame: () => number;
   pendingProposal: DraftProposal | null;
   previewingDraft: boolean;
   onSetPendingProposal: (proposal: DraftProposal | null) => void;
@@ -27,6 +28,8 @@ interface AgentPanelProps {
   onDiscardProposal: () => void;
   onBeforeExternalTurn?: () => Promise<ProjectDoc>;
   onOpenMcpModal: () => void;
+  /** 外部 Agent 开始 / 结束执行，用于让时间轴在执行期间只读 */
+  onRunningChange?: (running: boolean) => void;
 }
 
 interface SavedAgentSelection {
@@ -85,7 +88,7 @@ function AgentBrandIcon({ id }: { id: string }) {
 
 export function AgentPanel({
   doc,
-  playheadFrame,
+  getPlayheadFrame,
   pendingProposal,
   previewingDraft,
   onSetPendingProposal,
@@ -94,6 +97,7 @@ export function AgentPanel({
   onDiscardProposal,
   onBeforeExternalTurn,
   onOpenMcpModal,
+  onRunningChange,
 }: AgentPanelProps) {
   const [messages, setMessages] = useState<ChatMessage[]>([
     {
@@ -106,6 +110,9 @@ export function AgentPanel({
   const [running, setRunning] = useState(false);
   const [elapsedSec, setElapsedSec] = useState(0);
   const [cancelling, setCancelling] = useState(false);
+  useEffect(() => {
+    onRunningChange?.(running);
+  }, [onRunningChange, running]);
 
   const [agents, setAgents] = useState<AgentProviderInfo[]>([]);
   const [scanning, setScanning] = useState(false);
@@ -312,7 +319,7 @@ export function AgentPanel({
           effort: selectedEffort,
           prompt,
           projectId: latestDoc.id,
-          playheadFrame,
+          playheadFrame: getPlayheadFrame(),
           skillContent: activeSkill?.content ?? null,
         });
         setMessages((prev) => [
@@ -326,7 +333,7 @@ export function AgentPanel({
         ]);
       } else {
         // 浏览器预览模式或本机未安装 CLI 时自动平滑回退本地 Draft 意图引擎
-        const res = runLocalIntentTurn(doc, prompt, playheadFrame);
+        const res = runLocalIntentTurn(doc, prompt, getPlayheadFrame());
         setMessages((prev) => [
           ...prev,
           { id: `a_${Date.now()}`, role: "assistant", text: res.reply, meta: "本地 Draft 兜底" },

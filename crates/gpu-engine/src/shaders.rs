@@ -13,7 +13,7 @@ struct LayerUniforms {
     transform_a: vec4<f32>,
     // rotation_rad, opacity, aspect_ratio, lut_strength
     transform_b: vec4<f32>,
-    // brightness, contrast, saturation, reserved
+    // brightness, contrast, saturation, blur_sigma（源纹理像素）
     color_grade: vec4<f32>,
 };
 
@@ -72,7 +72,26 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         return vec4<f32>(0.0, 0.0, 0.0, 0.0);
     }
 
-    var color = textureSample(src_tex, src_sampler, sample_uv);
+    var color = textureSampleLevel(src_tex, src_sampler, sample_uv, 0.0);
+
+    // 高斯模糊（与预览 CSS blur 对齐）：7x7 采样，步长 0.75σ 覆盖 ±2.25σ
+    let sigma = u.color_grade.w;
+    if (sigma > 0.25) {
+        let texel = 1.0 / vec2<f32>(textureDimensions(src_tex, 0));
+        let step = sigma * 0.75;
+        var acc = vec4<f32>(0.0);
+        var wsum = 0.0;
+        for (var iy: i32 = -3; iy <= 3; iy = iy + 1) {
+            for (var ix: i32 = -3; ix <= 3; ix = ix + 1) {
+                let d = vec2<f32>(f32(ix), f32(iy)) * step;
+                let w = exp(-dot(d, d) / (2.0 * sigma * sigma));
+                let uv = clamp(sample_uv + d * texel, vec2<f32>(0.0), vec2<f32>(1.0));
+                acc += textureSampleLevel(src_tex, src_sampler, uv, 0.0) * w;
+                wsum += w;
+            }
+        }
+        color = acc / max(wsum, 1e-5);
+    }
 
     // 基础调色：亮度 -> 对比度 -> 饱和度
     let brightness = u.color_grade.x;

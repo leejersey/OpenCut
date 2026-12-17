@@ -10,6 +10,7 @@
 //! 4. **改完必自查**：`validate_timeline` 提供确定性技术质检（黑缝/重叠/缺文件/字幕越界/超长行/残留长气口）
 //!    并输出跳剪切点帧列表供 `view_timeline_frames` 看图复核。
 
+use crate::ripple::{clear_captions_in_span, is_caption_item, ripple_linked_items, RippleMap, RippleSeg};
 use opencut_core::{
     ClipFilters, ClipKind, ClipTransform, ProjectDoc, Timeline, TimelineItem,
 };
@@ -171,7 +172,7 @@ pub fn resolve_speech_track(
         .ok_or_else(|| "当前时间轴上没有可处理的音视频口播片段".to_string())
 }
 
-fn load_transcript_words(store: &ProjectStore, asset_id: &str) -> Option<LocalTranscribeResponse> {
+pub(crate) fn load_transcript_words(store: &ProjectStore, asset_id: &str) -> Option<LocalTranscribeResponse> {
     store
         .get_kv(&format!("transcript:v2:{asset_id}"))
         .ok()
@@ -684,6 +685,7 @@ fn commit_word_sequence_to_timeline(
     kept_units: &[(ScriptWord, Option<u64>)], // (word, 可选紧随其前的最大保留停顿 ms)
     cut_pad_ms: u64,
     sync_captions: bool,
+    ripple_linked: bool,
 ) -> Result<(usize, f64, usize), String> {
     if kept_units.is_empty() {
         return Err("计算后的保留口播为空，已拒绝清空整条轨道".to_string());
@@ -759,6 +761,25 @@ fn commit_word_sequence_to_timeline(
         .min()
         .unwrap_or(0);
 
+    // 旧口播片段快照：用于把每个新片段反查回旧时间轴位置，驱动其他轨道联动
+    let old_speech_clips: Vec<TimelineItem> = tl
+        .items
+        .iter()
+        .filter(|i| {
+            i.track_id == track_id
+                && !i.disabled
+                && matches!(i.kind, ClipKind::Video | ClipKind::Audio)
+                && i.source_asset_id.is_some()
+        })
+        .cloned()
+        .collect();
+    let old_span_end = old_speech_clips
+        .iter()
+        .map(|i| i.start_frame + i.duration_in_frames)
+        .max()
+        .unwrap_or(track_origin);
+    let mut ripple_segs: Vec<RippleSeg> = Vec::with_capacity(spans.len());
+
     let mut cursor_frame = track_origin;
     let mut new_clips: Vec<TimelineItem> = Vec::with_capacity(spans.len());
     let mut mapping_by_asset: HashMap<String, Vec<(u64, u64, i64, f64)>> = HashMap::new();
@@ -787,6 +808,24 @@ fn commit_word_sequence_to_timeline(
             .or_default()
             .push((sp.src_start_ms, sp.src_end_ms, cursor_frame, sp.playback_rate));
 
+        let src_start_sec = sp.src_start_ms as f64 / 1000.0;
+        if let Some(old) = old_speech_clips.iter().find(|c| {
+            let c_src_start = c.src_in_frame as f64 / fps;
+            let c_src_end = c_src_start + c.duration_in_frames as f64 * c.playback_rate.max(0.05) / fps;
+            c.source_asset_id.as_deref() == Some(sp.asset_id.as_str())
+                && src_start_sec >= c_src_start - 0.001
+                && src_start_sec < c_src_end
+        }) {
+            let rate = old.playback_rate.max(0.05);
+            let old_start = old.start_frame
+                + (((src_start_sec - old.src_in_frame as f64 / fps) / rate) * fps).round() as i64;
+            ripple_segs.push(RippleSeg {
+                old_start,
+                old_end: old_start + duration_in_frames,
+                new_start: cursor_frame,
+            });
+        }
+
         cursor_frame += duration_in_frames;
         new_clips.push(clip);
     }
@@ -803,6 +842,18 @@ fn commit_word_sequence_to_timeline(
     tl.selected_id = first_id.clone();
     tl.selected_ids = first_id.into_iter().collect();
 
+    let ripple_map = RippleMap::new(ripple_segs, (track_origin, old_span_end), cursor_frame);
+    let new_ids: std::collections::HashSet<String> = new_clips.iter().map(|c| c.id.clone()).collect();
+    if sync_captions {
+        clear_captions_in_span(tl, &ripple_map);
+    }
+    if ripple_linked {
+        ripple_linked_items(tl, &ripple_map, |i| {
+            !new_ids.contains(&i.id)
+                && i.track_id != track_id
+                && !(sync_captions && is_caption_item(i))
+        });
+    }
     let synced_captions = if sync_captions {
         rebuild_synced_captions(tl, store, &mapping_by_asset)
     } else {
@@ -814,23 +865,26 @@ fn commit_word_sequence_to_timeline(
 }
 
 /// 根据新时间轴的源时间映射，从缓存 ASR 词级时间戳自动重生成严丝合缝的 C1 字幕（跨剪辑切点必断句，绝不跨段粘连）
-fn rebuild_synced_captions(
+pub(crate) fn rebuild_synced_captions(
     tl: &mut Timeline,
     store: &ProjectStore,
     mapping_by_asset: &HashMap<String, Vec<(u64, u64, i64, f64)>>,
 ) -> usize {
     let fps = tl.fps.max(1) as f64;
     let mut mapped_words: Vec<(i64, i64, usize, String)> = Vec::new();
-    let mut global_span_idx = 0_usize;
+    // 按素材 ID 排序遍历，保证结果与 HashMap 迭代顺序无关
+    let mut assets: Vec<&String> = mapping_by_asset.keys().collect();
+    assets.sort();
 
-    for (aid, segs) in mapping_by_asset {
+    for aid in assets {
+        let segs = &mapping_by_asset[aid];
         let Some(resp) = load_transcript_words(store, aid) else {
             continue;
         };
         let words = flatten_response_words(&resp);
         for &(ks_ms, ke_ms, dst_start_frame, rate) in segs {
-            let span_id = global_span_idx;
-            global_span_idx += 1;
+            // 每段在新时间轴上的起点唯一，直接作为切段标识
+            let span_id = dst_start_frame.max(0) as usize;
             for w in &words {
                 if w.start_ms >= ke_ms || w.end_ms <= ks_ms {
                     continue;
@@ -861,8 +915,7 @@ fn rebuild_synced_captions(
     mapped_words.sort_by_key(|x| (x.0, x.2, x.1));
 
     // 聚合成每条 <= 18 字、停顿 >= 0.45s 或跨越剪辑切点必断行的清晰字幕
-    tl.items
-        .retain(|i| !(i.track_id == "C1" && i.kind == ClipKind::Text));
+    // （调用方已用 clear_captions_in_span 只清除受影响区间的旧字幕）
 
     let gap_break_frames = (0.45 * fps).round() as i64;
     let mut cur: Vec<(i64, i64, usize, String)> = Vec::new();
@@ -933,6 +986,7 @@ pub fn apply_timeline_script(
     preview: bool,
     sync_captions: bool,
     cut_pad_ms: u64,
+    ripple_linked: bool,
 ) -> Result<Value, String> {
     let (parsed_stamp, parsed_track, show_silence, parsed_lines) =
         parse_script_markdown(timeline_md)?;
@@ -1051,6 +1105,7 @@ pub fn apply_timeline_script(
         &kept_units,
         cut_pad_ms,
         sync_captions,
+        ripple_linked,
     )?;
 
     Ok(json!({
@@ -1108,6 +1163,7 @@ pub fn clean_timeline_script(
     remove_fillers_flag: Option<bool>,
     cut_pad_ms: u64,
     sync_captions: bool,
+    ripple_linked: bool,
 ) -> Result<Value, String> {
     let only_norm = only.unwrap_or("fillers,silence").to_ascii_lowercase();
     let do_fillers = remove_fillers_flag.unwrap_or(only_norm.contains("filler"));
@@ -1165,6 +1221,7 @@ pub fn clean_timeline_script(
         &kept_units,
         cut_pad_ms,
         sync_captions,
+        ripple_linked,
     )?;
 
     Ok(json!({
@@ -1662,6 +1719,7 @@ mod tests {
             Some(true),
             60,
             true,
+            true,
         )
         .unwrap();
         assert_eq!(clean_res["removedFillerCount"], 1);
@@ -1676,13 +1734,13 @@ mod tests {
 
         // 干跑预览不改工程
         let preview_res =
-            apply_timeline_script(&mut doc, &store, &edited_md, None, true, true, 60).unwrap();
+            apply_timeline_script(&mut doc, &store, &edited_md, None, true, true, 60, true).unwrap();
         assert_eq!(preview_res["valid"], true);
         assert_eq!(preview_res["removedSegments"].as_array().unwrap().len(), 1);
 
         // 正式应用
         let apply_res =
-            apply_timeline_script(&mut doc, &store, &edited_md, None, false, true, 60).unwrap();
+            apply_timeline_script(&mut doc, &store, &edited_md, None, false, true, 60, true).unwrap();
         assert_eq!(apply_res["applied"], true);
         assert!(apply_res["syncedCaptionCount"].as_u64().unwrap() >= 2);
 
@@ -1703,8 +1761,109 @@ mod tests {
         let (mut doc, store) = seed_demo_project_and_store();
         let built = build_timeline_script(&doc, &doc.timelines[0], &store, None, false).unwrap();
         let bad_md = built.markdown.replace("大家好", "瞎编的台词");
-        let err = apply_timeline_script(&mut doc, &store, &bad_md, None, false, true, 60)
+        let err = apply_timeline_script(&mut doc, &store, &bad_md, None, false, true, 60, true)
             .expect_err("should reject fabricated text");
         assert!(err.contains("与源口播不匹配"));
+    }
+
+    fn overlay(id: &str, track: &str, kind: ClipKind, start: i64, dur: i64, text: Option<&str>) -> TimelineItem {
+        TimelineItem {
+            id: id.into(),
+            kind,
+            track_id: track.into(),
+            start_frame: start,
+            duration_in_frames: dur,
+            src_in_frame: 0,
+            playback_rate: 1.0,
+            source_asset_id: None,
+            text: text.map(str::to_string),
+            transform: ClipTransform::default(),
+            filters: ClipFilters::default(),
+            volume: 1.0,
+            fade_in_frames: 0,
+            fade_out_frames: 0,
+            disabled: false,
+            label: None,
+        }
+    }
+
+    #[test]
+    fn apply_script_moves_broll_with_its_sentence_and_keeps_outside_captions() {
+        let (mut doc, store) = seed_demo_project_and_store();
+        // B-Roll 挂在「现在开始」(9.0s = 第 270 帧)；片尾 C1 字幕在口播区间之后
+        doc.timelines[0].items.push(overlay("broll", "V2", ClipKind::Image, 270, 45, None));
+        doc.timelines[0].items.push(overlay("outro_cap", "C1", ClipKind::Text, 500, 30, Some("片尾字幕")));
+
+        let built = build_timeline_script(&doc, &doc.timelines[0], &store, None, false).unwrap();
+        let edited = built
+            .markdown
+            .replace("[s2] 呃这一段念错了重来。", "~~[s2] 呃这一段念错了重来。~~");
+        apply_timeline_script(&mut doc, &store, &edited, None, false, true, 60, true).unwrap();
+
+        let tl = &doc.timelines[0];
+        let hit = find_in_transcript(&doc, tl, &store, "现在开始", None, 5).unwrap();
+        let sentence_frame = hit["matches"][0]["fromFrame"].as_i64().expect("match frame");
+        let broll = tl.items.iter().find(|i| i.id == "broll").unwrap();
+        assert!(
+            (broll.start_frame - sentence_frame).abs() <= 3,
+            "B-Roll 应跟随句子: broll={} sentence={sentence_frame}",
+            broll.start_frame
+        );
+        assert_eq!(broll.duration_in_frames, 45);
+
+        let outro = tl.items.iter().find(|i| i.id == "outro_cap").expect("区间外字幕必须保留");
+        let speech_end = tl
+            .items
+            .iter()
+            .filter(|i| i.track_id == "V1")
+            .map(|i| i.start_frame + i.duration_in_frames)
+            .max()
+            .unwrap();
+        assert_eq!(outro.start_frame, 500 - (480 - speech_end), "片尾字幕随口播结尾平移");
+    }
+
+    #[test]
+    fn apply_transcript_cuts_tool_ripples_linked_tracks_and_rebuilds_word_captions() {
+        use crate::tools::handle_tool_call;
+        use crate::McpServerState;
+        use std::sync::{Arc, Mutex};
+
+        let (mut doc, store) = seed_demo_project_and_store();
+        doc.timelines[0].items.push(overlay("broll", "V2", ClipKind::Image, 300, 30, None));
+        doc.timelines[0].items.push(overlay("music", "A2", ClipKind::Audio, 0, 480, None));
+        let store = Arc::new(store);
+        let saved = store.save_project(doc, None).expect("save");
+        let (tx, _rx) = tokio::sync::broadcast::channel(4);
+        let state = McpServerState {
+            store: Arc::clone(&store),
+            compositor: Arc::new(Mutex::new(None)),
+            token: "t".into(),
+            skills_dir: std::env::temp_dir(),
+            bound_port: Arc::new(Mutex::new(0)),
+            active_project_id: Arc::new(Mutex::new(Some(saved.id.clone()))),
+            change_tx: tx,
+        };
+
+        // 删掉 4.8s~7.6s 的口误句（144~228 帧，共约 84 帧）
+        let res = handle_tool_call(
+            &state,
+            "apply_transcript_cuts",
+            &serde_json::json!({ "itemId": "clip_main", "removeRangesSec": [{ "startSec": 4.8, "endSec": 7.6 }], "padSec": 0.0 }),
+        );
+        assert!(res.get("isError").is_none(), "tool error: {res}");
+        let body: Value = serde_json::from_str(res["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(body["keptSegmentCount"], 2);
+
+        let doc = store.load_project(&saved.id).unwrap().unwrap();
+        let tl = &doc.timelines[0];
+        let broll = tl.items.iter().find(|i| i.id == "broll").unwrap();
+        assert_eq!(broll.start_frame, 300 - 84, "B-Roll 跟随后半段口播前移");
+        let music = tl.items.iter().find(|i| i.id == "music").unwrap();
+        assert_eq!(music.start_frame + music.duration_in_frames, 480 - 84, "背景音乐结尾跟随口播结尾");
+
+        let caps: Vec<&TimelineItem> = tl.items.iter().filter(|i| i.track_id == "C1").collect();
+        assert!(caps.len() >= 2, "应按词级时间戳重建字幕，而不是只用 cue");
+        assert!(caps.iter().all(|c| !c.text.as_deref().unwrap_or("").contains("念错")));
+        assert!(caps.iter().any(|c| c.text.as_deref().unwrap_or("").contains("干货")));
     }
 }

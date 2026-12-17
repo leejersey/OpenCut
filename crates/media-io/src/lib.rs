@@ -2,11 +2,13 @@
 
 pub mod cache;
 pub mod decode;
+pub mod stream_decoder;
 
 pub use cache::DerivativeCache;
+pub use stream_decoder::VideoStreamDecoder;
 pub use decode::{
     compute_waveform_peaks, decode_frame_rgba, detect_audio_silences, encode_rgba_to_png,
-    extract_pcm_f32, parse_silencedetect_output, RgbaFrame, SilenceDetectionReport, TimeRangeSec,
+    extract_pcm_f32, extract_pcm_f32_range, parse_silencedetect_output, RgbaFrame, SilenceDetectionReport, TimeRangeSec,
 };
 
 use opencut_core::{MediaAsset, MediaKind};

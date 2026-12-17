@@ -90,12 +90,28 @@ pub fn decode_frame_rgba(
 
 /// 直接以 file: 协议读取本地音视频并解码为交错 f32le PCM（禁止 stdin 管道防 moov 尾部失帧）
 pub fn extract_pcm_f32(path: &Path, sample_rate: u32, channels: u16) -> MediaIoResult<Vec<f32>> {
+    extract_pcm_f32_range(path, sample_rate, channels, 0.0, None)
+}
+
+/// 仅解码源素材 `[start_sec, start_sec + duration_sec)` 区间的 PCM（导出时避免整片长素材全量入内存）
+pub fn extract_pcm_f32_range(
+    path: &Path,
+    sample_rate: u32,
+    channels: u16,
+    start_sec: f64,
+    duration_sec: Option<f64>,
+) -> MediaIoResult<Vec<f32>> {
     let file_url = format!("file:{}", path.display());
-    let output = Command::new(resolve_ffmpeg_bin())
+    let mut cmd = Command::new(resolve_ffmpeg_bin());
+    cmd.args(["-v", "error", "-nostdin"]);
+    if start_sec > 0.0005 {
+        cmd.args(["-ss", &format!("{start_sec:.6}")]);
+    }
+    if let Some(d) = duration_sec.filter(|d| *d > 0.0) {
+        cmd.args(["-t", &format!("{d:.6}")]);
+    }
+    let output = cmd
         .args([
-            "-v",
-            "error",
-            "-nostdin",
             "-protocol_whitelist",
             "file",
             "-i",

@@ -105,9 +105,24 @@ export const PreviewStage = memo(function PreviewStage({
   const trackSlotAllocRef = useRef<Map<string, TrackSlotAlloc>>(new Map());
   const activeMasterSlotRef = useRef<{ slotKey: string; clip: TimelineItem } | null>(null);
   const canvasBoxRef = useRef<HTMLDivElement | null>(null);
+  // 监视器显示宽度：模糊半径以时间轴分辨率像素定义，CSS 预览需按显示缩放换算（与导出一致）
+  const [canvasDisplayWidth, setCanvasDisplayWidth] = useState(0);
+  useEffect(() => {
+    const el = canvasBoxRef.current;
+    if (!el || typeof ResizeObserver === "undefined") return;
+    const ro = new ResizeObserver((entries) => {
+      const w = entries[0]?.contentRect.width ?? 0;
+      setCanvasDisplayWidth((prev) => (Math.abs(prev - w) < 1 ? prev : w));
+    });
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, []);
   const inFlightRef = useRef(false);
   const pendingJobRef = useRef<RenderJob | null>(null);
   const lastRenderedKeyRef = useRef<string>("");
+  // 后端已缓存的工程快照：文档引用未变时只发帧号
+  const lastSentDocRef = useRef<ProjectDoc | null>(null);
+  const gpuCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const mountedRef = useRef(true);
   // 默认走原生硬件直出（Apple VideoToolbox 1080p/4K 60fps 零拷贝满帧），可一键切到 Rust wgpu 逐帧精绘
   const [useGpuEngine, setUseGpuEngine] = useState(false);
@@ -483,17 +498,21 @@ export const PreviewStage = memo(function PreviewStage({
     pendingJobRef.current = null;
     inFlightRef.current = true;
 
+    const docToSend = lastSentDocRef.current === job.doc ? null : job.doc;
     desktopBridge
-      .renderPreviewFrame(job.doc, job.frame, job.width, job.height)
+      .renderPreviewFrame(docToSend, job.frame, job.width, job.height)
       .then((res) => {
         if (!mountedRef.current) return;
         if (res) {
+          lastSentDocRef.current = job.doc;
           lastRenderedKeyRef.current = job.key;
           setGpuFrame(res);
           setGpuError(null);
         }
       })
       .catch((err) => {
+        // 失败时下次重新下发完整工程，防止后端快照缺失或过期
+        lastSentDocRef.current = null;
         if (!mountedRef.current) return;
         setGpuError(String(err));
       })
@@ -527,6 +546,15 @@ export const PreviewStage = memo(function PreviewStage({
     renderDims.targetW,
     visualRenderKey,
   ]);
+
+  // 把 GPU 合成帧的原始 RGBA 直接写入 canvas
+  useEffect(() => {
+    const canvas = gpuCanvasRef.current;
+    if (!canvas || !gpuFrame) return;
+    if (canvas.width !== gpuFrame.width) canvas.width = gpuFrame.width;
+    if (canvas.height !== gpuFrame.height) canvas.height = gpuFrame.height;
+    canvas.getContext("2d")?.putImageData(gpuFrame.pixels, 0, 0);
+  }, [gpuFrame]);
 
   // 销毁时释放独立音频流池
   useEffect(() => {
@@ -1027,7 +1055,11 @@ export const PreviewStage = memo(function PreviewStage({
       ...(finalOpacity < 0.999 ? { opacity: finalOpacity } : {}),
       ...(hasFilter
         ? {
-            filter: `brightness(${item.filters.brightness}) contrast(${item.filters.contrast}) saturate(${item.filters.saturation}) blur(${item.filters.blur}px)`,
+            filter: `brightness(${item.filters.brightness}) contrast(${item.filters.contrast}) saturate(${item.filters.saturation}) blur(${
+              canvasDisplayWidth > 0
+                ? (item.filters.blur * canvasDisplayWidth) / Math.max(1, timeline.width)
+                : item.filters.blur
+            }px)`,
           }
         : {}),
     };
@@ -1110,7 +1142,7 @@ export const PreviewStage = memo(function PreviewStage({
           style={{ aspectRatio: `${timeline.width} / ${timeline.height}` }}
         >
           {effectiveUseGpu && gpuFrame ? (
-            <img src={gpuFrame.dataUrl} alt="GPU 合成帧" className="preview-media" />
+            <canvas ref={gpuCanvasRef} aria-label="GPU 合成帧" className="preview-media" />
           ) : (
             <>
               {/* 持久化 A/B 双缓冲视频槽位：切点零销毁、提前预热下一段首帧，彻底消除剪辑后的黑色闪烁 */}

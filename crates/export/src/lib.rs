@@ -5,12 +5,12 @@
 //! 超 4K 或硬件编码失败时自动无缝回退至 `libx264`，确保 100% 导出成功率。
 
 use opencut_audio_engine::{
-    mix_timeline_window, write_wav_i16, AudioEngineSpec, DecodedAudioSource, INTERNAL_CHANNELS,
+    mix_timeline_window, AudioEngineSpec, DecodedAudioSource, WavStreamWriter, INTERNAL_CHANNELS,
     INTERNAL_SAMPLE_RATE,
 };
 use opencut_core::{ClipKind, ProjectDoc};
 use opencut_gpu_engine::GpuCompositor;
-use opencut_media_io::extract_pcm_f32;
+use opencut_media_io::{extract_pcm_f32_range, resolve_ffmpeg_bin};
 use opencut_pal::current_hw_codec;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -111,45 +111,69 @@ fn prepare_mixed_audio_wav(
     let asset_map: HashMap<&str, &opencut_core::MediaAsset> =
         doc.assets.iter().map(|a| (a.id.as_str(), a)).collect();
 
-    let mut decoded_audio: HashMap<String, DecodedAudioSource> = HashMap::new();
+    // 按素材汇总时间轴实际用到的源区间，只解码该区间（前后各留 1 秒余量），避免整片长素材全量入内存
+    let fps = tl.fps.max(1) as f64;
+    let mut used_spans: HashMap<&str, (f64, f64)> = HashMap::new();
     for item in &tl.items {
-        if item.kind != ClipKind::Audio && item.kind != ClipKind::Video {
+        if item.disabled || (item.kind != ClipKind::Audio && item.kind != ClipKind::Video) {
             continue;
         }
         let Some(ref asset_id) = item.source_asset_id else {
             continue;
         };
-        if decoded_audio.contains_key(asset_id) {
-            continue;
-        }
-        let Some(asset) = asset_map.get(asset_id.as_str()) else {
+        let src_start = item.src_in_frame.max(0) as f64 / fps;
+        let src_end = src_start + item.duration_in_frames.max(0) as f64 * item.playback_rate.max(0.05) / fps;
+        let span = used_spans.entry(asset_id.as_str()).or_insert((src_start, src_end));
+        span.0 = span.0.min(src_start);
+        span.1 = span.1.max(src_end);
+    }
+
+    let mut decoded_audio: HashMap<String, DecodedAudioSource> = HashMap::new();
+    for (asset_id, (span_start, span_end)) in used_spans {
+        let Some(asset) = asset_map.get(asset_id) else {
             continue;
         };
         let path_str = asset
             .original_file_path
             .as_deref()
             .unwrap_or(asset.src.as_str());
-        if let Ok(pcm) = extract_pcm_f32(
+        let decode_start = (span_start - 1.0).max(0.0);
+        let decode_dur = span_end - decode_start + 1.0;
+        if let Ok(pcm) = extract_pcm_f32_range(
             Path::new(path_str),
             INTERNAL_SAMPLE_RATE,
             INTERNAL_CHANNELS,
+            decode_start,
+            Some(decode_dur),
         ) {
             decoded_audio.insert(
-                asset_id.clone(),
+                asset_id.to_string(),
                 DecodedAudioSource {
                     sample_rate: INTERNAL_SAMPLE_RATE,
                     channels: INTERNAL_CHANNELS,
                     interleaved: pcm,
                     kept_segments: None,
+                    src_offset_frames: (decode_start * INTERNAL_SAMPLE_RATE as f64).round() as usize,
                 },
             );
         }
     }
 
+    // 分窗（10 秒）混音并流式写 WAV，混音缓冲内存与时间轴总时长无关
     let spec = AudioEngineSpec::default();
-    let mixed = mix_timeline_window(tl, &decoded_audio, 0, total_frames, &spec);
-    write_wav_i16(wav_path, &mixed, spec.sample_rate, spec.channels)
+    let window_frames = (tl.fps.max(1) as i64) * 10;
+    let mut writer = WavStreamWriter::create(wav_path, spec.sample_rate, spec.channels)
         .map_err(|e| ExportError::Audio(e.to_string()))?;
+    let mut window_start = 0_i64;
+    while window_start < total_frames {
+        let count = window_frames.min(total_frames - window_start);
+        let mixed = mix_timeline_window(tl, &decoded_audio, window_start, count, &spec);
+        writer
+            .write_samples(&mixed)
+            .map_err(|e| ExportError::Audio(e.to_string()))?;
+        window_start += count;
+    }
+    writer.finish().map_err(|e| ExportError::Audio(e.to_string()))?;
     Ok(())
 }
 
@@ -212,7 +236,7 @@ where
         output_path.to_string_lossy().to_string(),
     ]);
 
-    let mut child = Command::new("ffmpeg")
+    let mut child = Command::new(resolve_ffmpeg_bin())
         .args(&args)
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
@@ -224,22 +248,48 @@ where
         .take()
         .ok_or_else(|| ExportError::Encoder("无法打开 ffmpeg stdin 管道".into()))?;
 
+    // 三级流水线：解码（流式解码器后台线程预读）→ GPU 合成回读（当前线程）→ 编码管道写入（写线程）
+    let (frame_tx, frame_rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(3);
+    let writer = std::thread::Builder::new()
+        .name("opencut-export-writer".into())
+        .spawn(move || -> Option<String> {
+            for buf in frame_rx {
+                if let Err(err) = stdin.write_all(&buf) {
+                    return Some(err.to_string());
+                }
+            }
+            None
+        })?;
+
+    let abort = |child: &mut std::process::Child| {
+        let _ = child.kill();
+        let _ = child.wait();
+        let _ = std::fs::remove_file(output_path);
+    };
+
     let mut write_err: Option<String> = None;
     for frame in 0..total_frames {
         if cancel_flag.load(Ordering::Relaxed) {
-            drop(stdin);
-            let _ = child.kill();
-            let _ = child.wait();
-            let _ = std::fs::remove_file(output_path);
+            drop(frame_tx);
+            abort(&mut child);
+            let _ = writer.join();
+            compositor.release_decoders();
             return Err(ExportError::Cancelled);
         }
 
-        let rendered = compositor
-            .render_timeline_frame(doc, frame, width, height)
-            .map_err(|e| ExportError::Gpu(e.to_string()))?;
+        let rendered = match compositor.render_timeline_frame(doc, frame, width, height) {
+            Ok(r) => r,
+            Err(e) => {
+                drop(frame_tx);
+                abort(&mut child);
+                let _ = writer.join();
+                compositor.release_decoders();
+                return Err(ExportError::Gpu(e.to_string()));
+            }
+        };
 
-        if let Err(err) = stdin.write_all(&rendered.frame.data) {
-            write_err = Some(err.to_string());
+        if frame_tx.send(rendered.frame.data).is_err() {
+            // 写线程已因编码器退出而结束，具体错误在 join 时取回
             break;
         }
 
@@ -255,7 +305,11 @@ where
         }
     }
 
-    drop(stdin);
+    drop(frame_tx);
+    if let Ok(Some(err)) = writer.join() {
+        write_err = Some(err);
+    }
+    compositor.release_decoders();
     let output = child.wait_with_output()?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();

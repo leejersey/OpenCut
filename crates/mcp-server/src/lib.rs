@@ -2,6 +2,7 @@
 
 pub mod agent_bridge;
 pub mod auth;
+pub mod ripple;
 pub mod script_editor;
 pub mod skills;
 pub mod tools;

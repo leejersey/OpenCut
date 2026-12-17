@@ -1,6 +1,5 @@
 //! Tauri 2 桌面宿主入口：共享 SQLite / GPU / 本地推理状态 + 后台常驻 axum MCP Server + 实时同步广播
 
-use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
 use opencut_core::{format_srt, parse_srt, CaptionCue, MediaAsset, ProjectDoc, ProjectSummary};
 use opencut_export::{export_project_to_mp4, ExportRequest, ExportSummary};
 use opencut_gpu_engine::{probe_gpu_adapter, GpuAdapterSummary, GpuCompositor};
@@ -17,7 +16,7 @@ use opencut_mcp_server::{
     McpServerState, SkillSummary, DEFAULT_MCP_PORT,
 };
 use opencut_media_io::{
-    detect_ffmpeg_version, encode_rgba_to_png, register_local_media, DerivativeCache,
+    detect_ffmpeg_version, register_local_media, DerivativeCache,
 };
 use opencut_pal::{current_hw_codec, current_platform, AppPaths, HardwareProfile};
 use opencut_storage::ProjectStore;
@@ -32,6 +31,8 @@ pub struct AppState {
     pub store: Arc<ProjectStore>,
     pub cache: Arc<DerivativeCache>,
     pub compositor: Arc<Mutex<Option<GpuCompositor>>>,
+    /// 最近一次随预览请求下发的工程快照：文档未变时前端只发帧号，避免每帧 JSON 序列化整份工程
+    pub preview_doc: Arc<Mutex<Option<ProjectDoc>>>,
     pub inference: InferenceScheduler,
     pub mcp: McpServerState,
     pub export_cancel: Arc<AtomicBool>,
@@ -50,17 +51,6 @@ pub struct SystemDiagnostics {
     pub ffmpeg_version: Option<String>,
     pub gpu: Option<GpuAdapterSummary>,
     pub gpu_error: Option<String>,
-}
-
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct RenderedPreviewResponse {
-    pub data_url: String,
-    pub width: u32,
-    pub height: u32,
-    pub active_layers: usize,
-    pub render_ms: f64,
-    pub backend: String,
 }
 
 #[tauri::command]
@@ -189,16 +179,32 @@ fn reveal_in_file_manager(path: String) -> Result<(), String> {
         .map_err(|e| e.to_string())
 }
 
+/// 渲染预览帧并以二进制直接返回（取代 PNG 编码 + base64 data URL）。
+///
+/// 返回布局（小端）：`u32 width | u32 height | u32 active_layers | f32 render_ms | u32 backend_len | backend utf8 | RGBA 像素`。
+/// `doc` 为空时复用上次下发的工程快照。
 #[tauri::command]
 async fn render_preview_frame(
     state: State<'_, AppState>,
-    doc: ProjectDoc,
+    doc: Option<ProjectDoc>,
     frame: i64,
     width: u32,
     height: u32,
-) -> Result<RenderedPreviewResponse, String> {
+) -> Result<tauri::ipc::Response, String> {
     let compositor = Arc::clone(&state.compositor);
+    let preview_doc = Arc::clone(&state.preview_doc);
     tokio::task::spawn_blocking(move || {
+        let doc = {
+            let mut cached = preview_doc
+                .lock()
+                .map_err(|_| "预览工程快照锁异常".to_string())?;
+            if let Some(d) = doc {
+                *cached = Some(d);
+            }
+            cached
+                .clone()
+                .ok_or_else(|| "预览工程快照尚未下发".to_string())?
+        };
         let mut guard = compositor
             .lock()
             .map_err(|_| "GPU 合成器锁异常".to_string())?;
@@ -212,17 +218,16 @@ async fn render_preview_frame(
         let rendered = comp
             .render_timeline_frame(&doc, frame, w, h)
             .map_err(|e| e.to_string())?;
-        let png_bytes = encode_rgba_to_png(&rendered.frame).map_err(|e| e.to_string())?;
-        let data_url = format!("data:image/png;base64,{}", BASE64.encode(&png_bytes));
-
-        Ok(RenderedPreviewResponse {
-            data_url,
-            width: rendered.frame.width,
-            height: rendered.frame.height,
-            active_layers: rendered.active_layers,
-            render_ms: rendered.render_ms,
-            backend: rendered.backend,
-        })
+        let backend = rendered.backend.as_bytes();
+        let mut out = Vec::with_capacity(20 + backend.len() + rendered.frame.data.len());
+        out.extend_from_slice(&rendered.frame.width.to_le_bytes());
+        out.extend_from_slice(&rendered.frame.height.to_le_bytes());
+        out.extend_from_slice(&(rendered.active_layers as u32).to_le_bytes());
+        out.extend_from_slice(&(rendered.render_ms as f32).to_le_bytes());
+        out.extend_from_slice(&(backend.len() as u32).to_le_bytes());
+        out.extend_from_slice(backend);
+        out.extend_from_slice(&rendered.frame.data);
+        Ok(tauri::ipc::Response::new(out))
     })
     .await
     .map_err(|e| format!("预览渲染任务异常: {e}"))?
@@ -481,6 +486,7 @@ pub fn run() {
             store,
             cache,
             compositor,
+            preview_doc: Arc::new(Mutex::new(None)),
             inference,
             mcp: mcp_state,
             export_cancel: Arc::new(AtomicBool::new(false)),

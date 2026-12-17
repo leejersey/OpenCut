@@ -24,7 +24,15 @@ import {
   type DraggingAssetState,
 } from "./components/TimelinePanel";
 import { buildClipFromAsset, buildTextClip } from "./editor/commands";
-import { createEditorHistory, historyReduce } from "./editor/reducer";
+import { createPlayheadStore, WithPlayhead } from "./editor/playheadStore";
+import {
+  createEditorHistory,
+  historyReduce,
+  MUTATING_ACTION_TYPES,
+  type AnyAction,
+  type AtomicAction,
+  type HistoryControlAction,
+} from "./editor/reducer";
 import {
   findAdjacentEditPoint,
   JIANYING_SHORTCUTS,
@@ -42,20 +50,65 @@ import {
 
 type SaveStatus = "idle" | "saving" | "saved" | "error";
 
+/** 用户发起的时间轴编辑（AI Agent 运行期间需拦截） */
+function isUserEditAction(action: AnyAction | HistoryControlAction): boolean {
+  return (
+    action.type === "batch" ||
+    action.type === "undo" ||
+    action.type === "redo" ||
+    MUTATING_ACTION_TYPES.has(action.type as AtomicAction["type"])
+  );
+}
+
+/** 文档为不可变结构：除 revision/updatedAt 外任一顶层字段引用变化即视为有未保存改动（取代整份 JSON.stringify 比较） */
+function hasUnsavedChanges(doc: ProjectDoc, saved: ProjectDoc | null): boolean {
+  if (!saved) return true;
+  if (doc === saved) return false;
+  const keys = new Set([...Object.keys(doc), ...Object.keys(saved)]) as Set<keyof ProjectDoc>;
+  for (const key of keys) {
+    if (key === "revision" || key === "updatedAt") continue;
+    if (doc[key] !== saved[key]) return true;
+  }
+  return false;
+}
+
 export function App() {
-  const [history, dispatch] = useReducer(
+  const [history, rawDispatch] = useReducer(
     historyReduce,
     undefined,
     () => createEditorHistory(createLocalProjectDoc("正在加载…"))
   );
+  // 外部 AI Agent 执行期间时间轴只读：用户改动会与 Agent 的 MCP 写入产生版本冲突并被覆盖
+  const agentRunningRef = useRef(false);
+  const [agentRunning, setAgentRunning] = useState(false);
+  const dispatch = useCallback((action: AnyAction | HistoryControlAction) => {
+    if (agentRunningRef.current && isUserEditAction(action)) {
+      setStatusMessage("AI 剪辑进行中，时间轴暂时只读（可在 AI 面板点 ■ 停止）");
+      return;
+    }
+    rawDispatch(action);
+  }, []);
+  const handleAgentRunningChange = useCallback((running: boolean) => {
+    agentRunningRef.current = running;
+    setAgentRunning(running);
+  }, []);
   const [projects, setProjects] = useState<ProjectSummary[]>([]);
   const [ready, setReady] = useState(false);
   const [saveStatus, setSaveStatus] = useState<SaveStatus>("idle");
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
   const [importing, setImporting] = useState(false);
-  const [playheadFrame, setPlayheadFrame] = useState(0);
+  const playheadStore = useMemo(() => createPlayheadStore(0), []);
+  /** 最新播放头帧（播放循环中每个 rAF 都更新，可能领先于已提交到 UI 的值） */
   const playheadFrameRef = useRef(0);
-  playheadFrameRef.current = playheadFrame;
+  const setPlayheadFrame = useCallback(
+    (next: number | ((prev: number) => number)) => {
+      const resolved = typeof next === "function" ? next(playheadStore.get()) : next;
+      playheadFrameRef.current = resolved;
+      playheadStore.set(resolved);
+    },
+    [playheadStore]
+  );
+  const getPlayheadFrame = useCallback(() => playheadFrameRef.current, []);
   /** 硬件视频音频主时钟回调（有活跃视频出声时让时间轴跟随 CoreAudio 时钟，避免墙钟抢跑强行 seek 导致声音卡顿） */
   const masterClockRef = useRef<(() => number | null) | null>(null);
   const [isPlaying, setIsPlaying] = useState(false);
@@ -103,7 +156,8 @@ export function App() {
     [timeline]
   );
 
-  const lastSavedSignatureRef = useRef<string>("");
+  /** 最近一次已落盘（或从磁盘载入）的文档对象；文档不可变，按顶层字段引用比较即可判断是否有未保存改动 */
+  const lastSavedDocRef = useRef<ProjectDoc | null>(null);
   const lastSavedRevisionRef = useRef<number>(1);
   const requestedWaveformsRef = useRef<Set<string>>(new Set());
 
@@ -149,11 +203,7 @@ export function App() {
         }
         if (cancelled) return;
         lastSavedRevisionRef.current = initial.revision;
-        lastSavedSignatureRef.current = JSON.stringify({
-          ...initial,
-          revision: 0,
-          updatedAt: "",
-        });
+        lastSavedDocRef.current = initial;
         dispatch({ type: "doc.load", doc: initial });
         setReady(true);
         setSaveStatus("saved");
@@ -180,51 +230,15 @@ export function App() {
     };
   }, [refreshProjectList]);
 
-  // 发送给外部 AI Agent 前强制将未落盘的防抖改动写入 SQLite，确保 MCP 读到最新时间轴
-  const flushSaveNow = useCallback(async (): Promise<ProjectDoc> => {
-    if (!ready) return doc;
-    const signature = JSON.stringify({ ...doc, revision: 0, updatedAt: "" });
-    if (signature === lastSavedSignatureRef.current) return doc;
-    setSaveStatus("saving");
-    try {
-      const saved = await desktopBridge.saveProject(doc, lastSavedRevisionRef.current);
-      lastSavedRevisionRef.current = saved.revision;
-      lastSavedSignatureRef.current = JSON.stringify({
-        ...saved,
-        revision: 0,
-        updatedAt: "",
-      });
-      dispatch({
-        type: "doc.syncRevision",
-        revision: saved.revision,
-        updatedAt: saved.updatedAt,
-      });
-      setSaveStatus("saved");
-      await refreshProjectList();
-      return saved;
-    } catch (err) {
-      setSaveStatus("error");
-      setStatusMessage(`保存失败: ${String(err)}`);
-      throw err;
-    }
-  }, [doc, ready, refreshProjectList]);
-
-  // 500ms 防抖自动持久化到 SQLite（带 revision CAS 校验）
-  useEffect(() => {
-    if (!ready) return;
-    const signature = JSON.stringify({ ...doc, revision: 0, updatedAt: "" });
-    if (signature === lastSavedSignatureRef.current) return;
-
-    setSaveStatus("saving");
-    const timer = window.setTimeout(async () => {
+  // 写入 SQLite（revision CAS）；版本冲突时载入磁盘最新版本，本地改动压入撤销栈可 ⌘Z 找回
+  const persistDoc = useCallback(
+    async (target: ProjectDoc): Promise<ProjectDoc> => {
+      setSaveStatus("saving");
       try {
-        const saved = await desktopBridge.saveProject(doc, lastSavedRevisionRef.current);
+        const saved = await desktopBridge.saveProject(target, lastSavedRevisionRef.current);
         lastSavedRevisionRef.current = saved.revision;
-        lastSavedSignatureRef.current = JSON.stringify({
-          ...saved,
-          revision: 0,
-          updatedAt: "",
-        });
+        // 记录本地对象而非后端回包：doc.syncRevision 只替换 revision/updatedAt，其余字段引用不变
+        lastSavedDocRef.current = target;
         dispatch({
           type: "doc.syncRevision",
           revision: saved.revision,
@@ -232,14 +246,45 @@ export function App() {
         });
         setSaveStatus("saved");
         await refreshProjectList();
+        return saved;
       } catch (err) {
+        const message = String(err);
+        if (message.includes("版本冲突")) {
+          const latest = await desktopBridge.loadProject(target.id).catch(() => null);
+          if (latest) {
+            lastSavedRevisionRef.current = latest.revision;
+            lastSavedDocRef.current = latest;
+            rawDispatch({ type: "doc.applyExternal", doc: latest });
+            setSaveStatus("saved");
+            setStatusMessage("工程已被外部修改，已载入最新版本；你刚才未保存的改动可按 ⌘Z 找回");
+            return latest;
+          }
+        }
         setSaveStatus("error");
-        setStatusMessage(`保存失败: ${String(err)}`);
+        setStatusMessage(`保存失败: ${message}`);
+        throw err;
       }
-    }, 500);
+    },
+    [dispatch, refreshProjectList]
+  );
 
+  // 发送给外部 AI Agent 前强制将未落盘的防抖改动写入 SQLite，确保 MCP 读到最新时间轴
+  const flushSaveNow = useCallback(async (): Promise<ProjectDoc> => {
+    if (!ready) return doc;
+    if (!hasUnsavedChanges(doc, lastSavedDocRef.current)) return doc;
+    return persistDoc(doc);
+  }, [doc, persistDoc, ready]);
+
+  // 500ms 防抖自动持久化到 SQLite（带 revision CAS 校验）
+  useEffect(() => {
+    if (!ready) return;
+    if (!hasUnsavedChanges(doc, lastSavedDocRef.current)) return;
+    setSaveStatus("saving");
+    const timer = window.setTimeout(() => {
+      persistDoc(doc).catch(() => {});
+    }, 500);
     return () => window.clearTimeout(timer);
-  }, [doc, ready, refreshProjectList]);
+  }, [doc, persistDoc, ready]);
 
   // 监听 Tauri 2 原生系统文件拖放（零拷贝注册）
   useEffect(() => {
@@ -283,11 +328,7 @@ export function App() {
         const latest = await desktopBridge.loadProject(changedId);
         if (latest && latest.revision > lastSavedRevisionRef.current) {
           lastSavedRevisionRef.current = latest.revision;
-          lastSavedSignatureRef.current = JSON.stringify({
-            ...latest,
-            revision: 0,
-            updatedAt: "",
-          });
+          lastSavedDocRef.current = latest;
           dispatch({ type: "doc.applyExternal", doc: latest });
           setStatusMessage(`已同步 AI 剪辑改动（r${latest.revision}，按 ⌘Z 可一键撤回）`);
         }
@@ -778,7 +819,7 @@ export function App() {
     setIsPlaying(false);
     setPlayheadFrame(0);
     lastSavedRevisionRef.current = loaded.revision;
-    lastSavedSignatureRef.current = JSON.stringify({ ...loaded, revision: 0, updatedAt: "" });
+    lastSavedDocRef.current = loaded;
     dispatch({ type: "doc.load", doc: loaded });
     setSaveStatus("saved");
   };
@@ -791,7 +832,7 @@ export function App() {
     setIsPlaying(false);
     setPlayheadFrame(0);
     lastSavedRevisionRef.current = created.revision;
-    lastSavedSignatureRef.current = JSON.stringify({ ...created, revision: 0, updatedAt: "" });
+    lastSavedDocRef.current = created;
     dispatch({ type: "doc.load", doc: created });
     setSaveStatus("saved");
   };
@@ -843,7 +884,7 @@ export function App() {
   );
 
   const handleAddTextClip = () => {
-    const clip = buildTextClip(doc, "OpenCut 文字层", playheadFrame, timeline.fps * 3);
+    const clip = buildTextClip(doc, "OpenCut 文字层", playheadFrameRef.current, timeline.fps * 3);
     dispatch({ type: "item.add", item: clip });
   };
 
@@ -1115,29 +1156,33 @@ export function App() {
           }}
         />
 
-        <PreviewStage
-          doc={previewDoc}
-          timeline={previewTimeline}
-          assets={previewDoc.assets}
-          playheadFrame={playheadFrame}
-          isPlaying={isPlaying}
-          playbackSpeed={playbackSpeed}
-          previewingDraft={previewingDraft}
-          masterClockRef={masterClockRef}
-          onTogglePlay={() => {
-            setPlaybackSpeed(1);
-            setIsPlaying((p) => !p);
-          }}
-          onSeekFrame={(f) => {
-            setIsPlaying(false);
-            setPlaybackSpeed(1);
-            setPlayheadFrame(Math.max(0, f));
-          }}
-          onBeginGesture={() => dispatch({ type: "history.beginGesture" })}
-          onEndGesture={() => dispatch({ type: "history.endGesture" })}
-          onUpdateItem={(itemId, patch) => dispatch({ type: "item.update", itemId, patch })}
-          onChangeFps={handleChangeTimelineFps}
-        />
+        <WithPlayhead store={playheadStore}>
+          {(frame) => (
+            <PreviewStage
+              doc={previewDoc}
+              timeline={previewTimeline}
+              assets={previewDoc.assets}
+              playheadFrame={frame}
+              isPlaying={isPlaying}
+              playbackSpeed={playbackSpeed}
+              previewingDraft={previewingDraft}
+              masterClockRef={masterClockRef}
+              onTogglePlay={() => {
+                setPlaybackSpeed(1);
+                setIsPlaying((p) => !p);
+              }}
+              onSeekFrame={(f) => {
+                setIsPlaying(false);
+                setPlaybackSpeed(1);
+                setPlayheadFrame(Math.max(0, f));
+              }}
+              onBeginGesture={() => dispatch({ type: "history.beginGesture" })}
+              onEndGesture={() => dispatch({ type: "history.endGesture" })}
+              onUpdateItem={(itemId, patch) => dispatch({ type: "item.update", itemId, patch })}
+              onChangeFps={handleChangeTimelineFps}
+            />
+          )}
+        </WithPlayhead>
 
         <aside className="panel right-dock">
           <div className="dock-tabs">
@@ -1157,7 +1202,8 @@ export function App() {
           {rightTab === "agent" ? (
             <AgentPanel
               doc={doc}
-              playheadFrame={playheadFrame}
+              onRunningChange={handleAgentRunningChange}
+              getPlayheadFrame={getPlayheadFrame}
               pendingProposal={pendingProposal}
               previewingDraft={previewingDraft}
               onSetPendingProposal={(p) => {
@@ -1174,116 +1220,127 @@ export function App() {
               onOpenMcpModal={handleOpenMcpModal}
             />
           ) : (
-            <InspectorPanel
-              item={selectedItem}
-              fps={timeline.fps}
-              playheadFrame={playheadFrame}
-              onBeginGesture={() => dispatch({ type: "history.beginGesture" })}
-              onEndGesture={() => dispatch({ type: "history.endGesture" })}
-              onUpdateItem={(itemId: string, patch: Partial<TimelineItem>) =>
-                dispatch({ type: "item.update", itemId, patch })
-              }
-              onSplitItem={(itemId) =>
-                dispatch({ type: "item.split", itemId, splitFrame: playheadFrame })
-              }
-              onToggleDisabled={(itemId) =>
-                dispatch({ type: "item.toggleDisabled", itemIds: [itemId] })
-              }
-              onDuplicateItem={(itemId) => dispatch({ type: "item.duplicate", itemId })}
-              onDeleteItem={(itemId) => dispatch({ type: "item.remove", itemIds: [itemId] })}
-            />
+            <WithPlayhead store={playheadStore}>
+              {(frame) => (
+                <InspectorPanel
+                  item={selectedItem}
+                  fps={timeline.fps}
+                  playheadFrame={frame}
+                  onBeginGesture={() => dispatch({ type: "history.beginGesture" })}
+                  onEndGesture={() => dispatch({ type: "history.endGesture" })}
+                  onUpdateItem={(itemId: string, patch: Partial<TimelineItem>) =>
+                    dispatch({ type: "item.update", itemId, patch })
+                  }
+                  onSplitItem={(itemId) =>
+                    dispatch({ type: "item.split", itemId, splitFrame: playheadFrameRef.current })
+                  }
+                  onToggleDisabled={(itemId) =>
+                    dispatch({ type: "item.toggleDisabled", itemIds: [itemId] })
+                  }
+                  onDuplicateItem={(itemId) => dispatch({ type: "item.duplicate", itemId })}
+                  onDeleteItem={(itemId) => dispatch({ type: "item.remove", itemIds: [itemId] })}
+                />
+              )}
+            </WithPlayhead>
           )}
         </aside>
       </div>
 
-      <TimelinePanel
-        timeline={timeline}
-        waveforms={waveforms}
-        playheadFrame={playheadFrame}
-        toolMode={toolMode}
-        snapEnabled={snapEnabled}
-        hasClipboard={clipboardItems.length > 0}
-        zoomCommand={zoomCommand}
-        draggingAsset={draggingAsset}
-        onChangeToolMode={setToolMode}
-        onAssetDropPreviewChange={handleAssetDropPreviewChange}
-        onToggleSnap={() => setSnapEnabled((s) => !s)}
-        onSeekFrame={(f) => {
-          setIsPlaying(false);
-          setPlaybackSpeed(1);
-          setPlayheadFrame(Math.max(0, f));
-        }}
-        onSelectItems={(itemIds) => dispatch({ type: "select", itemIds })}
-        onBeginGesture={() => dispatch({ type: "history.beginGesture" })}
-        onEndGesture={() => dispatch({ type: "history.endGesture" })}
-        onMoveItem={(itemId, startFrame, trackId) =>
-          dispatch({ type: "item.move", itemId, startFrame, trackId })
-        }
-        onMoveBatch={(moves) => dispatch({ type: "item.moveBatch", moves })}
-        onMoveItemToNewTrack={(itemId, kind, startFrame) =>
-          dispatch({ type: "item.moveToNewTrack", itemId, kind, startFrame })
-        }
-        onTrimLeft={(itemId, newStartFrame) =>
-          dispatch({ type: "item.trimLeft", itemId, newStartFrame })
-        }
-        onTrimRight={(itemId, newEndFrame) =>
-          dispatch({ type: "item.trimRight", itemId, newEndFrame })
-        }
-        onUpdateItem={(itemId, patch) => dispatch({ type: "item.update", itemId, patch })}
-        onSplitClipAtFrame={(itemId, splitFrame) =>
-          dispatch({ type: "item.split", itemId, splitFrame })
-        }
-        onSplitAtPlayhead={(allTracks = false) =>
-          dispatch({ type: "item.splitAtPlayhead", frame: playheadFrame, allTracks })
-        }
-        onTrimToPlayheadLeft={handleTrimLeftToPlayhead}
-        onTrimToPlayheadRight={() =>
-          dispatch({ type: "item.trimToPlayheadRight", frame: playheadFrame, ripple: true })
-        }
-        onToggleDisabledSelected={() => {
-          if (timeline.selectedIds.length > 0) {
-            dispatch({ type: "item.toggleDisabled", itemIds: timeline.selectedIds });
-          }
-        }}
-        onAddMarkerAtPlayhead={() => dispatch({ type: "marker.add", fromFrame: playheadFrame })}
-        onRemoveMarker={(markerId) => dispatch({ type: "marker.remove", markerId })}
-        onDeleteSelected={() => {
-          if (timeline.selectedIds.length > 0) {
-            dispatch({ type: "item.remove", itemIds: timeline.selectedIds });
-          }
-        }}
-        onRippleDeleteSelected={() => {
-          if (timeline.selectedIds.length > 0) {
-            dispatch({ type: "item.rippleDelete", itemIds: timeline.selectedIds });
-          }
-        }}
-        onCopySelected={() => {
-          if (timeline.selectedIds.length > 0) {
-            const set = new Set(timeline.selectedIds);
-            const picked = timeline.items.filter((i) => set.has(i.id));
-            setClipboardItems(picked);
-            setStatusMessage(`已复制 ${picked.length} 个片段`);
-          }
-        }}
-        onCutSelected={handleCutSelected}
-        onPasteAtFrame={(frame) => {
-          if (clipboardItems.length > 0) {
-            dispatch({ type: "item.paste", items: clipboardItems, atFrame: frame });
-          }
-        }}
-        onDuplicateItem={(itemId) => dispatch({ type: "item.duplicate", itemId })}
-        onAddTextAtFrame={(frame) => {
-          const clip = buildTextClip(doc, "OpenCut 文字层", frame, timeline.fps * 3);
-          dispatch({ type: "item.add", item: clip });
-        }}
-        onAddTrack={(kind) => dispatch({ type: "track.add", kind })}
-        onRemoveTrack={(trackId) => dispatch({ type: "track.remove", trackId })}
-        onToggleTrackFlag={(trackId, flag) =>
-          dispatch({ type: "track.toggleFlag", trackId, flag })
-        }
-        onImportSrt={handleImportSrt}
-        onExportSrt={handleExportSrt}
-      />
+      <div className={agentRunning ? "timeline-shell timeline-locked" : "timeline-shell"}>
+        <WithPlayhead store={playheadStore}>
+          {(frame) => (
+            <TimelinePanel
+              timeline={timeline}
+              waveforms={waveforms}
+              playheadFrame={frame}
+              toolMode={toolMode}
+              snapEnabled={snapEnabled}
+              hasClipboard={clipboardItems.length > 0}
+              zoomCommand={zoomCommand}
+              draggingAsset={draggingAsset}
+              onChangeToolMode={setToolMode}
+              onAssetDropPreviewChange={handleAssetDropPreviewChange}
+              onToggleSnap={() => setSnapEnabled((s) => !s)}
+              onSeekFrame={(f) => {
+                setIsPlaying(false);
+                setPlaybackSpeed(1);
+                setPlayheadFrame(Math.max(0, f));
+              }}
+              onSelectItems={(itemIds) => dispatch({ type: "select", itemIds })}
+              onBeginGesture={() => dispatch({ type: "history.beginGesture" })}
+              onEndGesture={() => dispatch({ type: "history.endGesture" })}
+              onMoveItem={(itemId, startFrame, trackId) =>
+                dispatch({ type: "item.move", itemId, startFrame, trackId })
+              }
+              onMoveBatch={(moves) => dispatch({ type: "item.moveBatch", moves })}
+              onMoveItemToNewTrack={(itemId, kind, startFrame) =>
+                dispatch({ type: "item.moveToNewTrack", itemId, kind, startFrame })
+              }
+              onTrimLeft={(itemId, newStartFrame) =>
+                dispatch({ type: "item.trimLeft", itemId, newStartFrame })
+              }
+              onTrimRight={(itemId, newEndFrame) =>
+                dispatch({ type: "item.trimRight", itemId, newEndFrame })
+              }
+              onUpdateItem={(itemId, patch) => dispatch({ type: "item.update", itemId, patch })}
+              onSplitClipAtFrame={(itemId, splitFrame) =>
+                dispatch({ type: "item.split", itemId, splitFrame })
+              }
+              onSplitAtPlayhead={(allTracks = false) =>
+                dispatch({ type: "item.splitAtPlayhead", frame: playheadFrameRef.current, allTracks })
+              }
+              onTrimToPlayheadLeft={handleTrimLeftToPlayhead}
+              onTrimToPlayheadRight={() =>
+                dispatch({ type: "item.trimToPlayheadRight", frame: playheadFrameRef.current, ripple: true })
+              }
+              onToggleDisabledSelected={() => {
+                if (timeline.selectedIds.length > 0) {
+                  dispatch({ type: "item.toggleDisabled", itemIds: timeline.selectedIds });
+                }
+              }}
+              onAddMarkerAtPlayhead={() => dispatch({ type: "marker.add", fromFrame: playheadFrameRef.current })}
+              onRemoveMarker={(markerId) => dispatch({ type: "marker.remove", markerId })}
+              onDeleteSelected={() => {
+                if (timeline.selectedIds.length > 0) {
+                  dispatch({ type: "item.remove", itemIds: timeline.selectedIds });
+                }
+              }}
+              onRippleDeleteSelected={() => {
+                if (timeline.selectedIds.length > 0) {
+                  dispatch({ type: "item.rippleDelete", itemIds: timeline.selectedIds });
+                }
+              }}
+              onCopySelected={() => {
+                if (timeline.selectedIds.length > 0) {
+                  const set = new Set(timeline.selectedIds);
+                  const picked = timeline.items.filter((i) => set.has(i.id));
+                  setClipboardItems(picked);
+                  setStatusMessage(`已复制 ${picked.length} 个片段`);
+                }
+              }}
+              onCutSelected={handleCutSelected}
+              onPasteAtFrame={(frame) => {
+                if (clipboardItems.length > 0) {
+                  dispatch({ type: "item.paste", items: clipboardItems, atFrame: frame });
+                }
+              }}
+              onDuplicateItem={(itemId) => dispatch({ type: "item.duplicate", itemId })}
+              onAddTextAtFrame={(frame) => {
+                const clip = buildTextClip(doc, "OpenCut 文字层", frame, timeline.fps * 3);
+                dispatch({ type: "item.add", item: clip });
+              }}
+              onAddTrack={(kind) => dispatch({ type: "track.add", kind })}
+              onRemoveTrack={(trackId) => dispatch({ type: "track.remove", trackId })}
+              onToggleTrackFlag={(trackId, flag) =>
+                dispatch({ type: "track.toggleFlag", trackId, flag })
+              }
+              onImportSrt={handleImportSrt}
+              onExportSrt={handleExportSrt}
+            />
+          )}
+        </WithPlayhead>
+        {agentRunning && <div className="timeline-lock-badge">AI 剪辑中 · 时间轴只读</div>}
+      </div>
 
       {draggingAsset && (
         <div

@@ -165,12 +165,31 @@ export interface GpuAdapterSummary {
 }
 
 export interface RenderedPreviewResponse {
-  dataUrl: string;
+  /** 原始 RGBA 像素，直接 putImageData 到 canvas（不经 PNG / base64） */
+  pixels: ImageData;
   width: number;
   height: number;
   activeLayers: number;
   renderMs: number;
   backend: string;
+}
+
+/** 解析 render_preview_frame 的二进制布局：u32 w | u32 h | u32 layers | f32 ms | u32 backendLen | backend | RGBA */
+export function decodePreviewFrame(raw: ArrayBuffer): RenderedPreviewResponse {
+  const view = new DataView(raw);
+  const width = view.getUint32(0, true);
+  const height = view.getUint32(4, true);
+  const activeLayers = view.getUint32(8, true);
+  const renderMs = view.getFloat32(12, true);
+  const backendLen = view.getUint32(16, true);
+  const backend = new TextDecoder().decode(new Uint8Array(raw, 20, backendLen));
+  const pixelOffset = 20 + backendLen;
+  const pixels = new ImageData(
+    new Uint8ClampedArray(raw, pixelOffset, width * height * 4),
+    width,
+    height
+  );
+  return { pixels, width, height, activeLayers, renderMs, backend };
 }
 
 export interface SystemDiagnostics {
@@ -360,19 +379,21 @@ export const desktopBridge = {
     await invoke<void>("reveal_in_file_manager", { path });
   },
 
+  /** doc 传 null 时复用后端上次缓存的工程快照（工程未变时避免每帧序列化整份文档） */
   async renderPreviewFrame(
-    doc: ProjectDoc,
+    doc: ProjectDoc | null,
     frame: number,
     width = 640,
     height = 360
   ): Promise<RenderedPreviewResponse | null> {
     if (!isTauriRuntime()) return null;
-    return invoke<RenderedPreviewResponse>("render_preview_frame", {
+    const raw = await invoke<ArrayBuffer>("render_preview_frame", {
       doc,
       frame: Math.max(0, Math.round(frame)),
       width,
       height,
     });
+    return decodePreviewFrame(raw);
   },
 
   async getAssetWaveform(path: string, buckets = 96): Promise<number[]> {

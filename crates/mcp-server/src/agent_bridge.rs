@@ -758,8 +758,77 @@ pub fn cancel_running_agent(running_pid: &std::sync::Arc<std::sync::Mutex<Option
     true
 }
 
+/// 每个工程保留的最近对话轮数（外部 CLI 以 --ephemeral 冷启动，由 OpenCut 负责跨轮上下文）
+const AGENT_HISTORY_TURNS: usize = 6;
+const AGENT_HISTORY_REPLY_CHARS: usize = 1200;
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentTurnRecord {
+    pub prompt: String,
+    pub reply: String,
+}
+
+fn agent_history_key(project_id: &str) -> String {
+    format!("agent_history:v1:{project_id}")
+}
+
+pub fn load_agent_history(store: &opencut_storage::ProjectStore, project_id: &str) -> Vec<AgentTurnRecord> {
+    store
+        .get_kv(&agent_history_key(project_id))
+        .ok()
+        .flatten()
+        .and_then(|raw| serde_json::from_str(&raw).ok())
+        .unwrap_or_default()
+}
+
+pub fn record_agent_turn(store: &opencut_storage::ProjectStore, project_id: &str, prompt: &str, reply: &str) {
+    let mut history = load_agent_history(store, project_id);
+    history.push(AgentTurnRecord {
+        prompt: prompt.chars().take(AGENT_HISTORY_REPLY_CHARS).collect(),
+        reply: reply.chars().take(AGENT_HISTORY_REPLY_CHARS).collect(),
+    });
+    if history.len() > AGENT_HISTORY_TURNS {
+        history.drain(..history.len() - AGENT_HISTORY_TURNS);
+    }
+    if let Ok(raw) = serde_json::to_string(&history) {
+        let _ = store.set_kv(&agent_history_key(project_id), &raw);
+    }
+}
+
+pub fn clear_agent_history(store: &opencut_storage::ProjectStore, project_id: &str) {
+    let _ = store.delete_kv(&agent_history_key(project_id));
+}
+
+fn format_agent_history(history: &[AgentTurnRecord]) -> String {
+    if history.is_empty() {
+        return String::new();
+    }
+    let mut out = String::from(
+        "\n【本工程最近对话】（用于理解「刚才」「再紧一点」「撤回上一步那种改法」等指代；时间轴当前状态一律以实时 MCP 读取为准）\n",
+    );
+    for (i, turn) in history.iter().enumerate() {
+        out.push_str(&format!("第{}轮 用户：{}\n第{}轮 你的汇报：{}\n", i + 1, turn.prompt, i + 1, turn.reply));
+    }
+    out
+}
+
 /// 在 OpenCut 对话框内直接调用用户选中的外部 Agent CLI 执行一轮真实剪辑（通过本地 MCP 操控时间轴）
 pub async fn run_external_agent_turn(
+    state: &McpServerState,
+    req: ExternalAgentTurnRequest,
+    running_pid: std::sync::Arc<std::sync::Mutex<Option<u32>>>,
+) -> Result<ExternalAgentTurnResponse, String> {
+    let project_id = req.project_id.clone();
+    let prompt = req.prompt.clone();
+    let res = run_external_agent_turn_inner(state, req, running_pid).await;
+    if let Ok(ref r) = res {
+        record_agent_turn(&state.store, &project_id, &prompt, &r.reply);
+    }
+    res
+}
+
+async fn run_external_agent_turn_inner(
     state: &McpServerState,
     req: ExternalAgentTurnRequest,
     running_pid: std::sync::Arc<std::sync::Mutex<Option<u32>>>,
@@ -797,7 +866,7 @@ pub async fn run_external_agent_turn(
            - 批量去固定语气词（呃/额/um/uh）和压长气口先调 `clean_script`（如 `silence: \"compress:300\"`），清理后必须重新 `read_script` 拿到最新 `timeline.md`；\n\
            - 语义删口误、去重拍、提炼高光或调语序，直接在 `timeline.md` 中用 `~~删词/删行~~` 或调整 `[sN]` 行顺序，再调用 `apply_script` 原子重建多段并自动同步 C1 字幕（严禁手算浮点秒数乱切，严禁编造/改写原台词）。\n\
         2. 字幕校对/同步用 `read_captions` / `edit_captions`；定位口播锚点贴 B-Roll 或文字卡用 `find_transcript`。\n\
-        3. 【改完必自查再汇报】：完成剪辑后，必须调用 `validate_timeline` 确认零黑缝、零重叠、字幕对齐，并调用 `view_timeline_frames({{\"cuts\": true}})` 抽检切点画面；若有阻断问题先修再汇报。\n\
+        3. 【改完必自查再汇报】：完成剪辑后，必须调用 `validate_timeline` 确认零黑缝、零重叠、字幕对齐，并调用 `view_timeline_frames({{\"cuts\": true}})` 抽检切点画面（结果分页时按 cutOffset 继续，直到覆盖全部切点）；若有阻断问题先修再汇报。\n\
         4. 【用户友好汇报】：用简洁中文说明删改了哪些具体口播内容、时长变化与自查结果，不要向用户展示 `[s3]`、`clip_xxx` 等内部 ID。\n",
         req.project_id, req.playhead_frame
     );
@@ -808,6 +877,7 @@ pub async fn run_external_agent_turn(
             full_prompt.push('\n');
         }
     }
+    full_prompt.push_str(&format_agent_history(&load_agent_history(&state.store, &req.project_id)));
     full_prompt.push_str("\n用户剪辑需求：\n");
     full_prompt.push_str(&req.prompt);
 
@@ -1013,5 +1083,21 @@ mod tests {
             agy[0].effort_slugs.get("High").map(String::as_str),
             Some("gemini-4-neon-high")
         );
+    }
+
+    #[test]
+    fn agent_history_is_capped_per_project_and_injected() {
+        let store = opencut_storage::ProjectStore::open_in_memory().expect("mem db");
+        for i in 0..8 {
+            record_agent_turn(&store, "p1", &format!("需求{i}"), &format!("汇报{i}"));
+        }
+        record_agent_turn(&store, "p2", "别的工程", "无关");
+        let h = load_agent_history(&store, "p1");
+        assert_eq!(h.len(), AGENT_HISTORY_TURNS);
+        assert_eq!(h.first().unwrap().prompt, "需求2");
+        let block = format_agent_history(&h);
+        assert!(block.contains("需求7") && !block.contains("别的工程"));
+        clear_agent_history(&store, "p1");
+        assert!(load_agent_history(&store, "p1").is_empty());
     }
 }

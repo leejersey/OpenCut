@@ -65,19 +65,21 @@ mod tests {
 
         let layers = vec![
             CompositeLayerInput {
-                frame: red.clone(),
+                frame: std::sync::Arc::new(red.clone()),
                 transform: ClipTransform::default(),
                 filters: ClipFilters::default(),
                 lut_strength: 0.0,
+                blur_sigma_px: 0.0,
             },
             CompositeLayerInput {
-                frame: green.clone(),
+                frame: std::sync::Arc::new(green.clone()),
                 transform: ClipTransform {
                     opacity: 0.5,
                     ..ClipTransform::default()
                 },
                 filters: ClipFilters::default(),
                 lut_strength: 0.0,
+                blur_sigma_px: 0.0,
             },
         ];
 
@@ -98,6 +100,62 @@ mod tests {
             .expect("render GPU crossfade");
         assert!((trans.data[center] as i32 - 127).abs() <= 4);
         assert!((trans.data[center + 1] as i32 - 127).abs() <= 4);
+    }
+
+    #[test]
+    fn timeline_render_applies_clip_fades_and_blur() {
+        use opencut_core::{ClipKind, ProjectDoc, TimelineItem};
+        let mut comp = GpuCompositor::new().expect("init GPU compositor");
+
+        // 纯色片段淡入 10 帧：第 5 帧应约为 50% 亮度（背景为黑）
+        let mut doc = ProjectDoc::new("fade");
+        let tl = &mut doc.timelines[0];
+        tl.width = 64;
+        tl.height = 64;
+        tl.items.push(TimelineItem {
+            id: "s".into(),
+            kind: ClipKind::Solid,
+            track_id: "V1".into(),
+            start_frame: 0,
+            duration_in_frames: 30,
+            src_in_frame: 0,
+            playback_rate: 1.0,
+            source_asset_id: None,
+            text: None,
+            transform: ClipTransform::default(),
+            filters: ClipFilters::default(),
+            volume: 1.0,
+            fade_in_frames: 10,
+            fade_out_frames: 0,
+            disabled: false,
+            label: None,
+        });
+        let full = comp.render_timeline_frame(&doc, 20, 64, 64).unwrap().frame;
+        let half = comp.render_timeline_frame(&doc, 5, 64, 64).unwrap().frame;
+        let center = (32 * 64 + 32) * 4;
+        let (f, h) = (full.data[center + 2] as i32, half.data[center + 2] as i32);
+        assert!((h - f / 2).abs() <= 4, "淡入中段应约为一半亮度: full={f} half={h}");
+
+        // 左红右绿，模糊后分界处应混色
+        let mut data = Vec::with_capacity(64 * 64 * 4);
+        for _y in 0..64 {
+            for x in 0..64 {
+                data.extend_from_slice(if x < 32 { &[255, 0, 0, 255] } else { &[0, 255, 0, 255] });
+            }
+        }
+        let split = std::sync::Arc::new(RgbaFrame { width: 64, height: 64, data });
+        let layer = |sigma: f32| CompositeLayerInput {
+            frame: split.clone(),
+            transform: ClipTransform::default(),
+            filters: ClipFilters::default(),
+            lut_strength: 0.0,
+            blur_sigma_px: sigma,
+        };
+        let sharp = comp.composite_layers(64, 64, &[layer(0.0)], None).unwrap();
+        let blurred = comp.composite_layers(64, 64, &[layer(4.0)], None).unwrap();
+        let edge = (32 * 64 + 31) * 4;
+        assert!(sharp.data[edge + 1] < 10);
+        assert!(blurred.data[edge + 1] > 60, "模糊后分界左侧应混入绿色");
     }
 
     #[test]
