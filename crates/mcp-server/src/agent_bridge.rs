@@ -1,0 +1,1017 @@
+//! 外部 Agent CLI 自动探测、MCP 配置自动注入（自动链接）与统一回合调度
+//!
+//! 支持本机已安装的 Antigravity (`agy`)、Codex (`codex`)、Claude Code (`claude`)
+//! 以及内置 OpenAI 兼容 API 与本地离线快速意图引擎。
+
+use crate::McpServerState;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::path::{Path, PathBuf};
+use tokio::process::Command;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentModelOption {
+    pub id: String,
+    pub label: String,
+    pub is_new: bool,
+    #[serde(default)]
+    pub default_effort: String,
+    #[serde(default)]
+    pub efforts: Vec<String>,
+    /// 当同一模型族按强度拆分不同 CLI slug（如 agy 的 `gemini-4-neon-high`）时记录精确映射
+    #[serde(default)]
+    pub effort_slugs: std::collections::BTreeMap<String, String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentProviderInfo {
+    pub id: String,
+    pub name: String,
+    pub detected: bool,
+    pub binary_path: Option<String>,
+    pub mcp_connected: bool,
+    pub default_model: String,
+    pub default_effort: String,
+    pub models: Vec<AgentModelOption>,
+    pub efforts: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AutoConnectResult {
+    pub agent_id: String,
+    pub connected: bool,
+    pub config_path: Option<String>,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExternalAgentTurnRequest {
+    pub agent_id: String,
+    pub model: String,
+    pub effort: String,
+    pub prompt: String,
+    pub project_id: String,
+    pub playhead_frame: i64,
+    #[serde(default)]
+    pub skill_content: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExternalAgentTurnResponse {
+    pub agent_id: String,
+    pub model: String,
+    pub reply: String,
+    pub auto_connected: bool,
+}
+
+fn home_dir() -> PathBuf {
+    dirs::home_dir().unwrap_or_else(|| PathBuf::from("."))
+}
+
+/// 扫描 PATH 与 macOS/Linux 常见用户级安装目录（解决 GUI App 缺失 nvm/homebrew/local PATH 的问题）
+pub fn resolve_cli_binary(bin_name: &str) -> Option<PathBuf> {
+    let mut search_dirs: Vec<PathBuf> = Vec::new();
+    if let Ok(path_var) = std::env::var("PATH") {
+        search_dirs.extend(std::env::split_paths(&path_var));
+    }
+    let home = home_dir();
+    search_dirs.extend([
+        home.join(".local/bin"),
+        PathBuf::from("/opt/homebrew/bin"),
+        PathBuf::from("/usr/local/bin"),
+        home.join(".bun/bin"),
+        home.join(".npm-global/bin"),
+        home.join(".cargo/bin"),
+    ]);
+
+    // 扫描 nvm 管理的 node/bin 目录（倒序优先最新版本）
+    for nvm_root in [
+        home.join(".local/share/nvm"),
+        home.join(".nvm/versions/node"),
+    ] {
+        if let Ok(rd) = std::fs::read_dir(&nvm_root) {
+            let mut versions: Vec<PathBuf> = rd
+                .flatten()
+                .map(|e| e.path().join("bin"))
+                .filter(|p| p.is_dir())
+                .collect();
+            versions.sort();
+            versions.reverse();
+            search_dirs.extend(versions);
+        }
+    }
+
+    for dir in search_dirs {
+        let candidate = dir.join(bin_name);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+        #[cfg(target_os = "windows")]
+        {
+            for ext in ["exe", "cmd", "bat"] {
+                let win_cand = dir.join(format!("{bin_name}.{ext}"));
+                if win_cand.is_file() {
+                    return Some(win_cand);
+                }
+            }
+        }
+    }
+    None
+}
+
+/// 构造包含二进制所在目录与常见工具链路径的子进程 PATH，避免 `#!/usr/bin/env node` 找不到 node
+fn build_augmented_path(bin_path: &Path) -> String {
+    let mut parts: Vec<PathBuf> = Vec::new();
+    if let Some(parent) = bin_path.parent() {
+        parts.push(parent.to_path_buf());
+    }
+    let home = home_dir();
+    parts.push(home.join(".local/bin"));
+    parts.push(PathBuf::from("/opt/homebrew/bin"));
+    parts.push(PathBuf::from("/usr/local/bin"));
+    if let Ok(existing) = std::env::var("PATH") {
+        parts.extend(std::env::split_paths(&existing));
+    }
+    std::env::join_paths(parts)
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_default()
+}
+
+/// 若路径是软链接，沿软链接定位真实目标路径，防止原子替换破坏用户软链接
+fn resolve_write_target(path: &Path) -> PathBuf {
+    if path.exists() {
+        std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+    } else {
+        path.to_path_buf()
+    }
+}
+
+/// 将 `opencut` HTTP MCP 配置安全合并写入 JSON 文件（保留全部已有 mcpServers）
+pub fn upsert_json_mcp_config(
+    config_path: &Path,
+    endpoint: &str,
+    token: &str,
+    use_http_url_field: bool,
+) -> std::io::Result<PathBuf> {
+    let target = resolve_write_target(config_path);
+    if let Some(parent) = target.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+
+    let mut root: Value = if let Ok(raw) = std::fs::read_to_string(&target) {
+        serde_json::from_str(&raw).unwrap_or_else(|_| json!({}))
+    } else {
+        json!({})
+    };
+    if !root.is_object() {
+        root = json!({});
+    }
+
+    let entry = if use_http_url_field {
+        json!({
+            "serverUrl": endpoint,
+            "headers": {
+                "Authorization": format!("Bearer {token}")
+            }
+        })
+    } else {
+        json!({
+            "type": "http",
+            "url": endpoint,
+            "headers": {
+                "Authorization": format!("Bearer {token}")
+            }
+        })
+    };
+
+    let obj = root.as_object_mut().expect("json root object");
+    let servers = obj
+        .entry("mcpServers")
+        .or_insert_with(|| json!({}));
+    if !servers.is_object() {
+        *servers = json!({});
+    }
+    servers
+        .as_object_mut()
+        .expect("mcpServers object")
+        .insert("opencut".to_string(), entry);
+
+    let serialized = serde_json::to_string_pretty(&root).unwrap_or_else(|_| "{}".to_string());
+    let tmp = target.with_extension("json.opencut.tmp");
+    std::fs::write(&tmp, format!("{serialized}\n"))?;
+    std::fs::rename(&tmp, &target)?;
+    Ok(target)
+}
+
+/// 将 `[mcp_servers.opencut]` 幂等合并写入 Codex `config.toml`（保留原有其他配置）
+pub fn upsert_codex_toml_mcp(
+    config_path: &Path,
+    endpoint: &str,
+    token: &str,
+) -> std::io::Result<PathBuf> {
+    let target = resolve_write_target(config_path);
+    if let Some(parent) = target.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+
+    let existing = std::fs::read_to_string(&target).unwrap_or_default();
+    let start_marker = "# BEGIN OPENCUT MCP";
+    let end_marker = "# END OPENCUT MCP";
+
+    let block = format!(
+        "{start_marker}\n[mcp_servers.opencut]\nurl = \"{endpoint}\"\nhttp_headers = {{ Authorization = \"Bearer {token}\" }}\n{end_marker}\n"
+    );
+
+    let next_content = if let (Some(s), Some(e)) =
+        (existing.find(start_marker), existing.find(end_marker))
+    {
+        let after_end = e + end_marker.len();
+        let tail = existing[after_end..].trim_start_matches('\n');
+        let head = existing[..s].trim_end_matches('\n');
+        if head.is_empty() {
+            format!("{block}{tail}")
+        } else {
+            format!("{head}\n\n{block}{tail}")
+        }
+    } else if existing.contains("[mcp_servers.opencut]") {
+        // 已有手工配置但无标记：仅替换 url 行或原样保留后由运行时 -c 覆盖
+        existing
+    } else if existing.trim().is_empty() {
+        block
+    } else {
+        format!("{}\n\n{block}", existing.trim_end())
+    };
+
+    let tmp = target.with_extension("toml.opencut.tmp");
+    std::fs::write(&tmp, next_content)?;
+    std::fs::rename(&tmp, &target)?;
+    Ok(target)
+}
+
+fn check_json_mcp_connected(config_path: &Path, endpoint: &str) -> bool {
+    let target = resolve_write_target(config_path);
+    let Ok(raw) = std::fs::read_to_string(target) else {
+        return false;
+    };
+    let Ok(val) = serde_json::from_str::<Value>(&raw) else {
+        return false;
+    };
+    let Some(entry) = val.get("mcpServers").and_then(|s| s.get("opencut")) else {
+        return false;
+    };
+    entry
+        .get("serverUrl")
+        .or_else(|| entry.get("url"))
+        .or_else(|| entry.get("httpUrl"))
+        .and_then(Value::as_str)
+        .map(|u| u == endpoint)
+        .unwrap_or(false)
+}
+
+fn check_codex_mcp_connected(config_path: &Path, endpoint: &str) -> bool {
+    let target = resolve_write_target(config_path);
+    let Ok(raw) = std::fs::read_to_string(target) else {
+        return false;
+    };
+    raw.contains("[mcp_servers.opencut]") && raw.contains(endpoint)
+}
+
+fn capitalize_effort(raw: &str) -> String {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "low" => "Low".into(),
+        "medium" => "Medium".into(),
+        "high" => "High".into(),
+        "xhigh" => "XHigh".into(),
+        "max" => "Max".into(),
+        "ultra" => "Ultra".into(),
+        "persistent" => "Persistent".into(),
+        other if !other.is_empty() => {
+            let mut chars = other.chars();
+            match chars.next() {
+                Some(first) => format!("{}{}", first.to_uppercase(), chars.as_str()),
+                None => "High".into(),
+            }
+        }
+        _ => "High".into(),
+    }
+}
+
+fn read_codex_config_defaults(config_path: &Path) -> (Option<String>, Option<String>) {
+    let Ok(raw) = std::fs::read_to_string(config_path) else {
+        return (None, None);
+    };
+    let mut model = None;
+    let mut effort = None;
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with('[') {
+            break; // 只读顶层默认配置段
+        }
+        if let Some(rest) = trimmed.strip_prefix("model =") {
+            let v = rest.trim().trim_matches('"').trim_matches('\'');
+            if !v.is_empty() {
+                model = Some(v.to_string());
+            }
+        } else if let Some(rest) = trimmed.strip_prefix("model_reasoning_effort =") {
+            let v = rest.trim().trim_matches('"').trim_matches('\'');
+            if !v.is_empty() {
+                effort = Some(capitalize_effort(v));
+            }
+        }
+    }
+    (model, effort)
+}
+
+/// 从 `~/.codex/models_cache.json` 动态解析本机 Codex 最新可用模型与各模型推理强度
+pub fn parse_codex_models_cache(raw_json: &str) -> Vec<AgentModelOption> {
+    let Ok(root) = serde_json::from_str::<Value>(raw_json) else {
+        return Vec::new();
+    };
+    let Some(arr) = root.get("models").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+
+    let mut entries: Vec<(i64, AgentModelOption)> = Vec::new();
+    for item in arr {
+        let visibility = item
+            .get("visibility")
+            .and_then(Value::as_str)
+            .unwrap_or("list");
+        if visibility != "list" {
+            continue;
+        }
+        let Some(slug) = item.get("slug").and_then(Value::as_str) else {
+            continue;
+        };
+        let label = item
+            .get("display_name")
+            .and_then(Value::as_str)
+            .unwrap_or(slug)
+            .to_string();
+        let priority = item.get("priority").and_then(Value::as_i64).unwrap_or(999);
+        let default_effort = capitalize_effort(
+            item.get("default_reasoning_level")
+                .and_then(Value::as_str)
+                .unwrap_or("medium"),
+        );
+
+        let mut efforts: Vec<String> = item
+            .get("supported_reasoning_levels")
+            .and_then(Value::as_array)
+            .map(|levels| {
+                levels
+                    .iter()
+                    .filter_map(|lvl| lvl.get("effort").and_then(Value::as_str))
+                    .map(capitalize_effort)
+                    .collect()
+            })
+            .unwrap_or_default();
+        if efforts.is_empty() {
+            efforts = vec!["Low".into(), "Medium".into(), "High".into(), "Max".into()];
+        }
+
+        entries.push((
+            priority,
+            AgentModelOption {
+                id: slug.to_string(),
+                label,
+                is_new: false,
+                default_effort,
+                efforts,
+                effort_slugs: std::collections::BTreeMap::new(),
+            },
+        ));
+    }
+
+    entries.sort_by_key(|(prio, _)| *prio);
+    let mut models: Vec<AgentModelOption> = entries.into_iter().map(|(_, m)| m).collect();
+    for m in models.iter_mut().take(2) {
+        m.is_new = true;
+    }
+    models
+}
+
+fn load_codex_models_dynamic(home: &Path) -> (Vec<AgentModelOption>, String, String) {
+    let cache_path = home.join(".codex/models_cache.json");
+    let mut models = std::fs::read_to_string(&cache_path)
+        .ok()
+        .map(|raw| parse_codex_models_cache(&raw))
+        .unwrap_or_default();
+
+    if models.is_empty() {
+        models = vec![
+            AgentModelOption {
+                id: "gpt-6.3-astra".into(),
+                label: "GPT-6.3-Astra".into(),
+                is_new: true,
+                default_effort: "Medium".into(),
+                efforts: vec!["Low".into(), "Medium".into(), "High".into(), "XHigh".into(), "Max".into()],
+                effort_slugs: Default::default(),
+            },
+            AgentModelOption {
+                id: "gpt-6.2-sol".into(),
+                label: "GPT-6.2-Sol".into(),
+                is_new: true,
+                default_effort: "Medium".into(),
+                efforts: vec!["Low".into(), "Medium".into(), "High".into(), "XHigh".into(), "Max".into()],
+                effort_slugs: Default::default(),
+            },
+            AgentModelOption {
+                id: "gpt-6.2-astra".into(),
+                label: "GPT-6.2-Astra".into(),
+                is_new: false,
+                default_effort: "Medium".into(),
+                efforts: vec!["Low".into(), "Medium".into(), "High".into(), "XHigh".into(), "Max".into()],
+                effort_slugs: Default::default(),
+            },
+        ];
+    }
+
+    let (cfg_model, cfg_effort) = read_codex_config_defaults(&home.join(".codex/config.toml"));
+    let default_model = cfg_model
+        .filter(|m| models.iter().any(|opt| &opt.id == m))
+        .unwrap_or_else(|| models[0].id.clone());
+    let default_effort = cfg_effort
+        .or_else(|| {
+            models
+                .iter()
+                .find(|m| m.id == default_model)
+                .map(|m| m.default_effort.clone())
+        })
+        .unwrap_or_else(|| "High".into());
+
+    (models, default_model, default_effort)
+}
+
+/// 解析 `agy models` 输出的 `<slug>\t<Family> (<Variant>)` 文本，按模型族聚合并保留精确 CLI slug 映射
+pub fn parse_agy_models_output(output: &str) -> Vec<AgentModelOption> {
+    let mut order: Vec<String> = Vec::new();
+    let mut grouped: std::collections::HashMap<String, AgentModelOption> =
+        std::collections::HashMap::new();
+
+    for raw_line in output.lines() {
+        let line = raw_line.trim();
+        let Some((slug_raw, disp_raw)) = line.split_once('\t') else {
+            continue;
+        };
+        let slug = slug_raw.trim();
+        let disp = disp_raw.trim();
+        if slug.is_empty() || disp.is_empty() {
+            continue;
+        }
+
+        let (family, variant) = if let (Some(lp), Some(rp)) = (disp.rfind('('), disp.rfind(')')) {
+            if rp > lp {
+                (disp[..lp].trim().to_string(), disp[lp + 1..rp].trim().to_string())
+            } else {
+                (disp.to_string(), "High".to_string())
+            }
+        } else {
+            (disp.to_string(), "High".to_string())
+        };
+
+        if !grouped.contains_key(&family) {
+            order.push(family.clone());
+            grouped.insert(
+                family.clone(),
+                AgentModelOption {
+                    id: family.clone(),
+                    label: family.clone(),
+                    is_new: family.contains("Neon") || family.contains("Orchestrator"),
+                    default_effort: variant.clone(),
+                    efforts: Vec::new(),
+                    effort_slugs: std::collections::BTreeMap::new(),
+                },
+            );
+        }
+
+        if let Some(opt) = grouped.get_mut(&family) {
+            if !opt.efforts.contains(&variant) {
+                opt.efforts.push(variant.clone());
+            }
+            opt.effort_slugs.insert(variant, slug.to_string());
+        }
+    }
+
+    order
+        .into_iter()
+        .filter_map(|k| grouped.remove(&k))
+        .map(|mut opt| {
+            // 将常见推理强度按 Low -> Medium -> High -> XHigh -> Max 排序
+            let rank = |e: &str| match e.to_ascii_lowercase().as_str() {
+                "low" => 1,
+                "medium" => 2,
+                "high" => 3,
+                "xhigh" => 4,
+                "max" => 5,
+                _ => 50,
+            };
+            opt.efforts.sort_by_key(|e| rank(e));
+            if opt.efforts.iter().any(|e| e == "High") {
+                opt.default_effort = "High".into();
+            } else if let Some(first) = opt.efforts.first() {
+                opt.default_effort = first.clone();
+            }
+            opt
+        })
+        .collect()
+}
+
+fn default_agy_models_fallback() -> Vec<AgentModelOption> {
+    parse_agy_models_output(
+        "gemini-4-neon-low\tGemini 4 Neon (Low)\n\
+         gemini-4-neon-medium\tGemini 4 Neon (Medium)\n\
+         gemini-4-neon-high\tGemini 4 Neon (High)\n\
+         gemini-4-neon-xhigh\tGemini 4 Neon (XHigh)\n\
+         gemini-4-carbon-low\tGemini 4 Carbon (Low)\n\
+         gemini-4-carbon-medium\tGemini 4 Carbon (Medium)\n\
+         gemini-4-carbon-high\tGemini 4 Carbon (High)\n\
+         gemini-4-hydrogen-low\tGemini 4 Hydrogen (Low)\n\
+         gemini-4-hydrogen-medium\tGemini 4 Hydrogen (Medium)\n\
+         gemini-4-hydrogen-high\tGemini 4 Hydrogen (High)\n\
+         gemini-4-hydrogen-xhigh\tGemini 4 Hydrogen (XHigh)\n\
+         gemini-pro-orchestrator-neon\tOrchestrator (Neon)\n\
+         gemini-pro-orchestrator\tOrchestrator (Carbon)\n\
+         gemini-pro-orchestrator-argon\tOrchestrator (Argon)\n\
+         claude-opus-5-5-low\tClaude Opus 5.5 (Low)\n\
+         claude-opus-5-5-medium\tClaude Opus 5.5 (Medium)\n\
+         claude-opus-5-5-high\tClaude Opus 5.5 (High)\n\
+         claude-sonnet-5-5-low\tClaude Sonnet 5.5 (Low)\n\
+         claude-sonnet-5-5-medium\tClaude Sonnet 5.5 (Medium)\n\
+         claude-sonnet-5-5-high\tClaude Sonnet 5.5 (High)\n",
+    )
+}
+
+async fn load_agy_models_dynamic(
+    agy_bin: Option<&Path>,
+    home: &Path,
+    force_refresh: bool,
+) -> Vec<AgentModelOption> {
+    let cache_file = home.join(".opencut/cache/agy-models.json");
+
+    if !force_refresh {
+        if let Ok(raw) = std::fs::read_to_string(&cache_file) {
+            if let Ok(cached) = serde_json::from_str::<Vec<AgentModelOption>>(&raw) {
+                if !cached.is_empty() {
+                    return cached;
+                }
+            }
+        }
+    }
+
+    if let Some(bin) = agy_bin {
+        let mut cmd = Command::new(bin);
+        cmd.env("PATH", build_augmented_path(bin)).arg("models");
+        if let Ok(Ok(out)) =
+            tokio::time::timeout(std::time::Duration::from_secs(12), cmd.output()).await
+        {
+            if out.status.success() {
+                let text = String::from_utf8_lossy(&out.stdout);
+                let parsed = parse_agy_models_output(&text);
+                if !parsed.is_empty() {
+                    if let Some(parent) = cache_file.parent() {
+                        let _ = std::fs::create_dir_all(parent);
+                    }
+                    if let Ok(json) = serde_json::to_string_pretty(&parsed) {
+                        let _ = std::fs::write(&cache_file, json);
+                    }
+                    return parsed;
+                }
+            }
+        }
+    }
+
+    if let Ok(raw) = std::fs::read_to_string(&cache_file) {
+        if let Ok(cached) = serde_json::from_str::<Vec<AgentModelOption>>(&raw) {
+            if !cached.is_empty() {
+                return cached;
+            }
+        }
+    }
+    default_agy_models_fallback()
+}
+
+/// 扫描本机可用的 Codex 与 Antigravity (agy) CLI 并动态读取实时最新模型与推理强度
+pub async fn discover_agents(state: &McpServerState, force_refresh: bool) -> Vec<AgentProviderInfo> {
+    let info = state.connection_info();
+    let home = home_dir();
+
+    let codex_bin = resolve_cli_binary("codex");
+    let agy_bin = resolve_cli_binary("agy");
+
+    let codex_cfg = home.join(".codex/config.toml");
+    let agy_cfg = home.join(".gemini/antigravity/mcp_config.json");
+
+    let (codex_models, codex_default_model, codex_default_effort) =
+        load_codex_models_dynamic(&home);
+    let codex_efforts = codex_models
+        .iter()
+        .find(|m| m.id == codex_default_model)
+        .map(|m| m.efforts.clone())
+        .unwrap_or_else(|| vec!["Low".into(), "Medium".into(), "High".into(), "XHigh".into(), "Max".into()]);
+
+    let agy_models = load_agy_models_dynamic(agy_bin.as_deref(), &home, force_refresh).await;
+    let agy_default_model = agy_models
+        .first()
+        .map(|m| m.id.clone())
+        .unwrap_or_else(|| "Gemini 4 Neon".into());
+    let agy_default_effort = agy_models
+        .first()
+        .map(|m| m.default_effort.clone())
+        .unwrap_or_else(|| "High".into());
+    let agy_efforts = agy_models
+        .first()
+        .map(|m| m.efforts.clone())
+        .unwrap_or_else(|| vec!["Low".into(), "Medium".into(), "High".into(), "XHigh".into()]);
+
+    vec![
+        AgentProviderInfo {
+            id: "codex".into(),
+            name: "Codex".into(),
+            detected: codex_bin.is_some(),
+            binary_path: codex_bin.map(|p| p.to_string_lossy().to_string()),
+            mcp_connected: check_codex_mcp_connected(&codex_cfg, &info.endpoint),
+            default_model: codex_default_model,
+            default_effort: codex_default_effort,
+            models: codex_models,
+            efforts: codex_efforts,
+        },
+        AgentProviderInfo {
+            id: "antigravity".into(),
+            name: "Antigravity".into(),
+            detected: agy_bin.is_some(),
+            binary_path: agy_bin.map(|p| p.to_string_lossy().to_string()),
+            mcp_connected: check_json_mcp_connected(&agy_cfg, &info.endpoint),
+            default_model: agy_default_model,
+            default_effort: agy_default_effort,
+            models: agy_models,
+            efforts: agy_efforts,
+        },
+    ]
+}
+
+/// 自动将 OpenCut 本地 MCP Server 注入 Codex 或 Antigravity 配置文件
+pub fn auto_connect_agent(state: &McpServerState, agent_id: &str) -> Result<AutoConnectResult, String> {
+    let info = state.connection_info();
+    let home = home_dir();
+
+    match agent_id {
+        "antigravity" => {
+            // 优先调用官方 `agy mcp add --type http` 确保 100% 对齐最新版 agy 配置 Schema
+            if let Some(bin) = resolve_cli_binary("agy") {
+                let auth_header = format!("Authorization: Bearer {}", info.token);
+                let out = std::process::Command::new(&bin)
+                    .env("PATH", build_augmented_path(&bin))
+                    .args([
+                        "mcp",
+                        "add",
+                        "--type",
+                        "http",
+                        "--header",
+                        &auth_header,
+                        "opencut",
+                        &info.endpoint,
+                    ])
+                    .output();
+                if let Ok(res) = out {
+                    if res.status.success() {
+                        let cfg = home.join(".gemini/antigravity/mcp_config.json");
+                        return Ok(AutoConnectResult {
+                            agent_id: agent_id.into(),
+                            connected: true,
+                            config_path: Some(resolve_write_target(&cfg).to_string_lossy().to_string()),
+                            message: format!("已通过 agy CLI 自动链接 MCP -> {}", info.endpoint),
+                        });
+                    }
+                }
+            }
+            let cfg = home.join(".gemini/antigravity/mcp_config.json");
+            let written = upsert_json_mcp_config(&cfg, &info.endpoint, &info.token, true)
+                .map_err(|e| format!("写入 Antigravity MCP 配置失败: {e}"))?;
+            Ok(AutoConnectResult {
+                agent_id: agent_id.into(),
+                connected: true,
+                config_path: Some(written.to_string_lossy().to_string()),
+                message: format!("已自动链接 Antigravity MCP -> {}", info.endpoint),
+            })
+        }
+        "codex" => {
+            let cfg = home.join(".codex/config.toml");
+            let written = upsert_codex_toml_mcp(&cfg, &info.endpoint, &info.token)
+                .map_err(|e| format!("写入 Codex MCP 配置失败: {e}"))?;
+            Ok(AutoConnectResult {
+                agent_id: agent_id.into(),
+                connected: true,
+                config_path: Some(written.to_string_lossy().to_string()),
+                message: format!("已自动链接 Codex MCP -> {}", info.endpoint),
+            })
+        }
+        _ => Ok(AutoConnectResult {
+            agent_id: agent_id.into(),
+            connected: true,
+            config_path: None,
+            message: "内置引擎无需外部 MCP 配置，已就绪".into(),
+        }),
+    }
+}
+
+async fn run_cancellable_command(
+    mut cmd: Command,
+    running_pid: &std::sync::Arc<std::sync::Mutex<Option<u32>>>,
+) -> Result<std::process::Output, String> {
+    cmd.stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    let child = cmd
+        .spawn()
+        .map_err(|e| format!("启动 Agent CLI 失败: {e}"))?;
+    if let Some(pid) = child.id() {
+        *running_pid.lock().expect("pid lock") = Some(pid);
+    }
+    let result = child.wait_with_output().await;
+    *running_pid.lock().expect("pid lock") = None;
+    result.map_err(|e| format!("等待 Agent CLI 输出失败: {e}"))
+}
+
+/// 终止当前正在运行的外部 Agent CLI 进程
+pub fn cancel_running_agent(running_pid: &std::sync::Arc<std::sync::Mutex<Option<u32>>>) -> bool {
+    let pid_opt = { running_pid.lock().expect("pid lock").take() };
+    let Some(pid) = pid_opt else {
+        return false;
+    };
+    #[cfg(unix)]
+    {
+        let _ = std::process::Command::new("kill")
+            .args(["-TERM", &pid.to_string()])
+            .status();
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let _ = std::process::Command::new("taskkill")
+            .args(["/PID", &pid.to_string(), "/F"])
+            .status();
+    }
+    true
+}
+
+/// 在 OpenCut 对话框内直接调用用户选中的外部 Agent CLI 执行一轮真实剪辑（通过本地 MCP 操控时间轴）
+pub async fn run_external_agent_turn(
+    state: &McpServerState,
+    req: ExternalAgentTurnRequest,
+    running_pid: std::sync::Arc<std::sync::Mutex<Option<u32>>>,
+) -> Result<ExternalAgentTurnResponse, String> {
+    // 锁定 MCP 目标工程为当前打开的工程
+    *state.active_project_id.lock().expect("active lock") = Some(req.project_id.clone());
+
+    let info = state.connection_info();
+    let workdir = home_dir().join(".opencut/agent-workdir");
+    let _ = std::fs::create_dir_all(&workdir);
+
+    // 仅在首次未连接时写入配置（Codex 每次调用通过 --ignore-user-config + -c 精准直连，跳过全部无关 MCP）
+    let connect_res = if req.agent_id == "codex" {
+        let cfg = home_dir().join(".codex/config.toml");
+        if check_codex_mcp_connected(&cfg, &info.endpoint) {
+            AutoConnectResult {
+                agent_id: req.agent_id.clone(),
+                connected: true,
+                config_path: Some(cfg.to_string_lossy().to_string()),
+                message: "Codex MCP 已直连".into(),
+            }
+        } else {
+            auto_connect_agent(state, &req.agent_id)?
+        }
+    } else {
+        auto_connect_agent(state, &req.agent_id)?
+    };
+
+    let mut full_prompt = format!(
+        "你正在通过名为 `opencut` 的 MCP Server 直接协助用户剪辑视频工程（projectId={}，当前播放头在第 {} 帧）。\n\
+        只操作 `opencut` MCP 工具，不要扫描本地代码或运行无关命令。\n\
+        【核心 AI 剪辑规范（对齐 OpenChatCut）】\n\
+        1. 口播粗剪 / 去气口 / 删口误重拍 / 去口癖 / 挑高光 / 调语序：必须依赖 ASR 逐字稿与文档式剪辑！\n\
+           - 先调 `read_script`（若提示未转写则先调 `transcribe_asset_local`）；\n\
+           - 批量去固定语气词（呃/额/um/uh）和压长气口先调 `clean_script`（如 `silence: \"compress:300\"`），清理后必须重新 `read_script` 拿到最新 `timeline.md`；\n\
+           - 语义删口误、去重拍、提炼高光或调语序，直接在 `timeline.md` 中用 `~~删词/删行~~` 或调整 `[sN]` 行顺序，再调用 `apply_script` 原子重建多段并自动同步 C1 字幕（严禁手算浮点秒数乱切，严禁编造/改写原台词）。\n\
+        2. 字幕校对/同步用 `read_captions` / `edit_captions`；定位口播锚点贴 B-Roll 或文字卡用 `find_transcript`。\n\
+        3. 【改完必自查再汇报】：完成剪辑后，必须调用 `validate_timeline` 确认零黑缝、零重叠、字幕对齐，并调用 `view_timeline_frames({{\"cuts\": true}})` 抽检切点画面；若有阻断问题先修再汇报。\n\
+        4. 【用户友好汇报】：用简洁中文说明删改了哪些具体口播内容、时长变化与自查结果，不要向用户展示 `[s3]`、`clip_xxx` 等内部 ID。\n",
+        req.project_id, req.playhead_frame
+    );
+    if let Some(ref skill) = req.skill_content {
+        if !skill.trim().is_empty() {
+            full_prompt.push_str("\n当前已加载剪辑技能参考：\n");
+            full_prompt.push_str(skill);
+            full_prompt.push('\n');
+        }
+    }
+    full_prompt.push_str("\n用户剪辑需求：\n");
+    full_prompt.push_str(&req.prompt);
+
+    match req.agent_id.as_str() {
+        "antigravity" => {
+            let bin = resolve_cli_binary("agy")
+                .ok_or_else(|| "未检测到本机 Antigravity (`agy`) CLI".to_string())?;
+            let agy_models = load_agy_models_dynamic(Some(&bin), &home_dir(), false).await;
+            let resolved_slug = agy_models
+                .iter()
+                .find(|m| m.id == req.model || m.label == req.model)
+                .and_then(|m| {
+                    m.effort_slugs
+                        .get(&req.effort)
+                        .or_else(|| m.effort_slugs.values().next())
+                        .cloned()
+                })
+                .unwrap_or_else(|| req.model.clone());
+
+            let mut cmd = Command::new(&bin);
+            cmd.current_dir(&workdir)
+                .env("PATH", build_augmented_path(&bin))
+                .args([
+                "-p",
+                &full_prompt,
+                "--model",
+                &resolved_slug,
+                "--output-format",
+                "text",
+                "--dangerously-skip-permissions",
+            ]);
+            let output = run_cancellable_command(cmd, &running_pid).await?;
+            if !output.status.success() {
+                let stderr = String::from_utf8_lossy(&output.stderr);
+                let stdout = String::from_utf8_lossy(&output.stdout);
+                return Err(format!(
+                    "Antigravity 执行中断或失败: {}",
+                    if stderr.trim().is_empty() { stdout.trim() } else { stderr.trim() }
+                ));
+            }
+            let reply = String::from_utf8_lossy(&output.stdout).trim().to_string();
+            Ok(ExternalAgentTurnResponse {
+                agent_id: req.agent_id,
+                model: req.model,
+                reply: if reply.is_empty() {
+                    "Antigravity 已完成 MCP 剪辑操作。".into()
+                } else {
+                    reply
+                },
+                auto_connected: connect_res.connected,
+            })
+        }
+
+        "codex" => {
+            let bin = resolve_cli_binary("codex")
+                .ok_or_else(|| "未检测到本机 Codex (`codex`) CLI".to_string())?;
+            let codex_effort = req.effort.trim().to_ascii_lowercase();
+            let last_msg_path = std::env::temp_dir().join(format!(
+                "opencut_codex_reply_{}.txt",
+                uuid::Uuid::new_v4().simple()
+            ));
+            let mut cmd = Command::new(&bin);
+            cmd.current_dir(&workdir)
+                .env("PATH", build_augmented_path(&bin))
+                .args([
+                    "exec",
+                    "--ignore-user-config",
+                    "--ignore-rules",
+                    "--ephemeral",
+                    "--skip-git-repo-check",
+                    "--dangerously-bypass-approvals-and-sandbox",
+                    "-C",
+                    &workdir.to_string_lossy(),
+                    "-m",
+                    &req.model,
+                    "-c",
+                    &format!("model_reasoning_effort=\"{codex_effort}\""),
+                    "-c",
+                    &format!("mcp_servers.opencut.url=\"{}\"", info.endpoint),
+                    "-c",
+                    &format!(
+                        "mcp_servers.opencut.http_headers.Authorization=\"Bearer {}\"",
+                        info.token
+                    ),
+                    "-c",
+                    "mcp_servers.opencut.enabled=true",
+                    "-c",
+                    "mcp_servers.opencut.startup_timeout_sec=8",
+                    "-o",
+                    &last_msg_path.to_string_lossy(),
+                    &full_prompt,
+                ]);
+            let output = run_cancellable_command(cmd, &running_pid).await?;
+            let last_msg = std::fs::read_to_string(&last_msg_path)
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+            let _ = std::fs::remove_file(&last_msg_path);
+
+            if !output.status.success() {
+                let stderr = String::from_utf8_lossy(&output.stderr);
+                let stdout = String::from_utf8_lossy(&output.stdout);
+                return Err(format!(
+                    "Codex 执行中断或失败: {}",
+                    if stderr.trim().is_empty() { stdout.trim() } else { stderr.trim() }
+                ));
+            }
+            let reply = last_msg
+                .unwrap_or_else(|| String::from_utf8_lossy(&output.stdout).trim().to_string());
+            Ok(ExternalAgentTurnResponse {
+                agent_id: req.agent_id,
+                model: req.model,
+                reply: if reply.is_empty() {
+                    "Codex 已完成 MCP 剪辑操作。".into()
+                } else {
+                    reply
+                },
+                auto_connected: connect_res.connected,
+            })
+        }
+
+        other => Err(format!("不支持通过外部 CLI 调度该 Agent: {other}")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn json_and_codex_toml_upsert_preserve_existing_entries() {
+        let id = uuid::Uuid::new_v4().simple().to_string();
+        let tmp_dir = std::env::temp_dir().join(format!("opencut_agent_bridge_{id}"));
+        std::fs::create_dir_all(&tmp_dir).expect("mkdir");
+
+        // 1. JSON 合并保留原有其他 MCP Server
+        let json_cfg = tmp_dir.join("mcp_config.json");
+        std::fs::write(
+            &json_cfg,
+            r#"{"mcpServers":{"other":{"url":"http://localhost:9999"}}}"#,
+        )
+        .expect("write initial json");
+        upsert_json_mcp_config(&json_cfg, "http://127.0.0.1:5199/api/external-mcp/mcp", "tok_123", true)
+            .expect("upsert json");
+        let parsed: Value =
+            serde_json::from_str(&std::fs::read_to_string(&json_cfg).unwrap()).unwrap();
+        assert_eq!(parsed["mcpServers"]["other"]["url"], "http://localhost:9999");
+        assert_eq!(
+            parsed["mcpServers"]["opencut"]["serverUrl"],
+            "http://127.0.0.1:5199/api/external-mcp/mcp"
+        );
+        assert!(check_json_mcp_connected(
+            &json_cfg,
+            "http://127.0.0.1:5199/api/external-mcp/mcp"
+        ));
+
+        // 2. Codex TOML 幂等合并与二次更新不重复
+        let toml_cfg = tmp_dir.join("config.toml");
+        std::fs::write(&toml_cfg, "model = \"gpt-5.4\"\n").expect("write toml");
+        upsert_codex_toml_mcp(&toml_cfg, "http://127.0.0.1:5199/api/external-mcp/mcp", "tok_a")
+            .expect("upsert toml 1");
+        upsert_codex_toml_mcp(&toml_cfg, "http://127.0.0.1:5200/api/external-mcp/mcp", "tok_b")
+            .expect("upsert toml 2");
+        let content = std::fs::read_to_string(&toml_cfg).unwrap();
+        assert!(content.contains("model = \"gpt-5.4\""));
+        assert_eq!(content.matches("[mcp_servers.opencut]").count(), 1);
+        assert!(content.contains("5200"));
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn parses_codex_models_cache_and_agy_models_output() {
+        let codex_json = r#"{
+            "models": [
+                {
+                    "slug": "gpt-6.3-astra",
+                    "display_name": "GPT-6.3-Astra",
+                    "visibility": "list",
+                    "priority": 1,
+                    "default_reasoning_level": "low",
+                    "supported_reasoning_levels": [{"effort":"low"},{"effort":"high"},{"effort":"xhigh"}]
+                },
+                {
+                    "slug": "hidden-internal",
+                    "display_name": "Hidden",
+                    "visibility": "hide",
+                    "priority": 0
+                }
+            ]
+        }"#;
+        let codex = parse_codex_models_cache(codex_json);
+        assert_eq!(codex.len(), 1);
+        assert_eq!(codex[0].id, "gpt-6.3-astra");
+        assert_eq!(codex[0].efforts, vec!["Low", "High", "XHigh"]);
+
+        let agy_txt = "gemini-4-neon-high\tGemini 4 Neon (High)\ngemini-4-neon-low\tGemini 4 Neon (Low)\n";
+        let agy = parse_agy_models_output(agy_txt);
+        assert_eq!(agy.len(), 1);
+        assert_eq!(agy[0].id, "Gemini 4 Neon");
+        assert_eq!(agy[0].efforts, vec!["Low", "High"]);
+        assert_eq!(
+            agy[0].effort_slugs.get("High").map(String::as_str),
+            Some("gemini-4-neon-high")
+        );
+    }
+}

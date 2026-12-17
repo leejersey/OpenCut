@@ -1,0 +1,16 @@
+[package]
+name = "opencut-gpu-engine"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+bytemuck.workspace = true
+cosmic-text.workspace = true
+opencut-core.workspace = true
+opencut-media-io.workspace = true
+pollster.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+wgpu.workspace = true

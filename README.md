@@ -1,0 +1,152 @@
+<div align="center">
+  <img src="./apps/desktop/public/opencut-icon.png" alt="OpenCut Logo" width="112" height="112" />
+  <h1>OpenCut</h1>
+  <p><strong>本地优先、Agent 原生的多轨 AI 视频剪辑桌面软件</strong></p>
+  <p>基于 Tauri 2 + Rust <code>wgpu</code> GPU 合成器 + React 19 构建（参考 <a href="https://github.com/0xsline/OpenChatCut">OpenChatCut</a>）</p>
+
+  <p>
+    <img src="https://img.shields.io/badge/Tauri-2.x-FFC131?style=flat-square&logo=tauri&logoColor=111" alt="Tauri 2" />
+    <img src="https://img.shields.io/badge/Rust-2024%20Edition-DEA584?style=flat-square&logo=rust&logoColor=111" alt="Rust" />
+    <img src="https://img.shields.io/badge/GPU-wgpu%20%2F%20Metal-6366F1?style=flat-square" alt="wgpu Metal" />
+    <img src="https://img.shields.io/badge/React-19-61DAFB?style=flat-square&logo=react&logoColor=111" alt="React 19" />
+    <img src="https://img.shields.io/badge/TypeScript-5.x-3178C6?style=flat-square&logo=typescript&logoColor=fff" alt="TypeScript" />
+    <img src="https://img.shields.io/badge/FFmpeg-VideoToolbox%20%2F%20x264-007808?style=flat-square&logo=ffmpeg&logoColor=fff" alt="FFmpeg" />
+    <img src="https://img.shields.io/badge/SQLite-WAL%20%2B%20CAS-003B57?style=flat-square&logo=sqlite&logoColor=fff" alt="SQLite" />
+    <img src="https://img.shields.io/badge/Protocol-MCP%20Streamable%20HTTP-F97316?style=flat-square" alt="MCP" />
+    <img src="https://img.shields.io/badge/ASR-whisper.cpp%20%2F%20Cloud-10B981?style=flat-square" alt="ASR" />
+    <img src="https://img.shields.io/badge/License-AGPL--3.0-blue?style=flat-square" alt="AGPL-3.0" />
+  </p>
+</div>
+
+---
+
+## 技术栈
+
+| 层级 | 核心技术 | 职责说明 |
+| :--- | :--- | :--- |
+| **桌面宿主** | Tauri 2 + Rust (Edition 2024) | 轻量原生桌面壳、文件零拷贝访问、异步命令调度与平台抽象 (`crates/pal`) |
+| **前端界面** | React 19 + TypeScript + Vite | 多轨时间轴状态机、120fps 局部 GPU 拖拽、剪映 24 组快捷键与 Agent 交互面板 |
+| **实时预览** | Apple VideoToolbox + HTTP 206 流 + Web Audio API | 1080p/4K 60fps 硬件直出多层合成、非原生容器代理热切与多轨采样级混音 |
+| **GPU 合成与导出** | Rust `wgpu` (Metal) + `cosmic-text` + FFmpeg | 多轨 2D 仿射变换、调色、`.cube` 3D LUT、双输入转场、字幕光栅化与硬编 MP4 导出 |
+| **音频混音** | `opencut-audio-engine` (48kHz / f32 / Stereo) | 多轨混音、淡入淡出包络、倍速线性插值重采样与非破坏性切片 |
+| **ASR 语音识别** | 本地 `whisper.cpp` (Metal + Silero VAD) / 云端 OpenAI 兼容 API | 支持本地离线与云端（硅基流动 SenseVoice / Groq / OpenAI）双引擎转写与逐字稿持久化 |
+| **AI Agent & MCP** | 内嵌 `axum` MCP Server + Codex / Antigravity (`agy`) | Streamable HTTP (`5199` + Bearer Token)、17 个剪辑/视觉/ASR 工具、隔离极速调度与 `⌘Z` 撤回 |
+| **工程存储** | `rusqlite` (SQLite bundled + WAL + CAS 乐观锁) | 多工程单一事实源、自动保存、ASR 逐字稿与配置持久化 |
+
+---
+
+## 核心特性
+
+### 1. 丝滑专业多轨剪辑（剪映专业版快捷键 + 120fps 局部 GPU 拖拽）
+- **自由拖拽与高性能交互**：
+  - 素材池零拷贝探针入池（支持系统拖放 / 文件弹窗），直接按住拖入时间轴任意轨道与帧位（实时虚线落点预览、磁性吸附、越界自动新建轨道）；
+  - 片段单选/多选（框选 Marquee + `⌘/⇧` 加选）跨轨拖动、左右边缘修剪、淡入淡出圆点拖拽、右键专业菜单、`⌘+滚轮` 以鼠标所在帧为锚点缩放；
+  - 拖拽全程走局部 GPU `translate3d` 与 `rAF` 合帧（松手一次性提交状态，零全局重渲染），波形采用单节点 `<svg><path/></svg>` 渲染，支持手势合并 100 步 Undo/Redo；
+  - 监视器画布支持**所见即拖**（直接拖拽画面定位、四角手柄等比缩放）。
+- **完整剪映专业版快捷键（24 组，顶栏内置 `⌨ 快捷键` 速查表）**：
+  - `A` / `B`（选择指针 / 真实剃刀点击切分）、`⌘B` / `⇧⌘B`（分割选中 / 批量全轨分割）；
+  - `Q` / `W`（向左 / 向右波纹快裁）、`V`（启用/停用片段）、`M`（时间轴标记）、`N`（磁性吸附开关）；
+  - `Space` / `J` / `K` / `L`（播放暂停 / 倒放 / 多档倍速）、`←/→` / `↑/↓`（逐帧与剪辑点导航）、`⇧Z`（一键适配整屏）、`⌘C/X/V/D/A/Z/I/E`、`Del` / `⇧Del`（普通/波纹删除）。
+
+### 2. 原画 1080p 60fps 硬件直出 + Rust `wgpu` 精绘与导出
+- **混合双通道预览**：
+  - 默认 **⚡ 硬件直出（Apple VideoToolbox 原画 60fps）**：通过内嵌 `axum` 本地 HTTP 206 流式服务（`256KB` 零内存分块）直驱原生硬件解码，零 FFmpeg 子进程与 PNG 编码开销，支持多轨画中画、图片、文字字幕叠加、2D 变换与调色；对 `.mkv` / `hev1` / VP9 等非原生封装后台秒级无损重封装/硬编代理并自动热切回硬件直出；
+  - 支持随时在顶栏切换 **24 / 25 / 30 / 50 / 60 fps** 工程帧率（首支视频入轨自动匹配原生帧率，切换时自动等比例换算片段帧数保持物理时长不变）；
+  - 可一键切换 **🎨 Rust `wgpu` 精绘**（1080p / 720p / 540p）进行像素级校验。
+- **Web Audio API 多轨实时音频引擎**：
+  - 通过本地 HTTP 206 媒体流 + Rust 后台 48kHz AAC 代理提取 + `AudioContext` 采样级精准混音，绕开 macOS WKWebView `asset://` 与 Autoplay 限制；
+  - 支持视频原声 + 多音频轨叠加、淡入淡出包络、轨道静音、片段停用、倍速播放与主音量控制。
+- **硬件编码导出闭环（`crates/export` + `crates/gpu-engine` + `crates/audio-engine`）**：
+  - Rust `wgpu`（Metal）逐帧多轨合成（2D 变换、调色、`.cube` 3D LUT、双输入转场、`cosmic-text` 中英文混排光栅化）+ 48kHz/f32/Stereo 多轨混音 + macOS `h264_videotoolbox`（失败或超 4K 自动回退 `libx264`）输出 MP4。
+
+### 3. 本地 + 云端双引擎 ASR 与逐字稿驱动 AI 粗剪
+- **双引擎 ASR 自由切换（顶栏 `⚙ 设置 → ASR 语音转写` 一键配置，持久化在 SQLite）**：
+  - **本地离线模式**：`whisper.cpp` Sidecar（macOS Metal GPU + Silero VAD + `-nlp` 防静音崩溃 + CPU 自动回退 + 中英混排词级时间戳聚合）；
+  - **云端 ASR 模式**：兼容所有 OpenAI `/v1/audio/transcriptions` 接口，内置一键预设（**硅基流动 SenseVoiceSmall 国内直连** / **Groq `whisper-large-v3-turbo`** / **OpenAI Whisper** / 自定义 Base URL），超长视频自动按 15 分钟分块转写并合并时间戳偏移；
+  - 支持标准 `.srt` 字幕双向导入/导出。
+- **逐字稿持久化 + 语义粗剪闭环**：
+  - 转写结果自动缓存至本地 SQLite（按素材持久化，转写一次永久复用），供 AI Agent 直接通过 `read_transcript` 读取带段号、起止秒与停顿间隙 `gapBeforeSec` 的完整文稿；
+  - AI 分析主流程、口误、重拍与冗余停顿后，调用 `apply_transcript_cuts` 一步完成主轨波纹粗剪并自动重排同步 `C1` 字幕轨。
+
+### 4. 原生对接 Codex & Antigravity（自动链接 MCP + 隔离极速调度）
+- **双栏级联 Agent 选择器**：自动探测本机 **Codex (`codex`)** 与 **Antigravity (`agy`)**，动态读取本机最新可用模型与各模型推理强度（如 Codex `GPT-6.3-Astra` / `GPT-6.2-Sol`、Antigravity `Gemini 4 Neon` 等），支持一键自动注入并校验本地 MCP 配置；
+- **隔离极速执行**：
+  - Codex 调用采用 `--ignore-user-config --ignore-rules --ephemeral --dangerously-bypass-approvals-and-sandbox` 隔离模式，跳过用户全局其他无关 MCP 与代码仓扫描，仅精准直连 OpenCut 本地 MCP；
+  - 发送指令前强制将未落盘编辑写入 SQLite；执行中展示实时耗时状态条与 **■ 停止** 按钮；
+  - 外部 AI 通过 MCP 修改时间轴后实时广播 `project-updated` 刷新桌面端，并**自动压入 `⌘Z` 撤销栈**，不满意可一键撤回。
+- **内嵌 `axum` MCP Server（17 个工具）**：
+  - 端口亲和 `5199` + `0600` Bearer Token 鉴权，同步提供 `occ mcp` stdio ↔ HTTP 桥接。
+
+| 分类 | MCP 工具 |
+| :--- | :--- |
+| 工程与状态 | `opencut_status`、`list_projects`、`create_project`、`target_project`、`read_project`、`read_timeline` |
+| 媒体与剪辑 | `import_local_media`、`add_clip`、`split_clip`、`update_clip`、`remove_clip`、`ripple_delete_clip`、`add_marker` |
+| ASR 与语义粗剪 | `transcribe_asset_local`、`read_transcript`、`apply_transcript_cuts` |
+| 视觉与技能 | `view_timeline_frames`（Rust `wgpu` 渲染 PNG 供多模态看图验收）、`load_skill` |
+
+---
+
+## 仓库结构
+
+```text
+OpenCut/
+├── apps/
+│   ├── desktop/              # React 19 + Vite 前端与 Tauri 2 原生宿主 (src-tauri/)
+│   └── cli/                  # occ CLI（occ mcp / occ mcp-config / occ doctor）
+├── crates/
+│   ├── pal/                  # 平台抽象层（macOS 完整实现 + Windows Trait 预留）
+│   ├── core/                 # ProjectDoc V3 数据模型、SRT 双向编解码、二期扩展 Trait
+│   ├── storage/              # rusqlite (bundled + WAL + CAS 乐观锁) 工程与 KV 存储
+│   ├── media-io/             # FFmpeg 探针、帧解码、波形/缩略图/音视频代理 LRU 缓存
+│   ├── audio-engine/         # 48kHz / f32 / Stereo 帧级多轨混音与 KeptSegment 切片
+│   ├── gpu-engine/           # Rust wgpu (Metal) 多轨合成、调色、3D LUT 与字幕光栅化
+│   ├── inference/            # 本地 whisper.cpp 与云端 OpenAI 兼容双引擎 ASR 运行时
+│   ├── mcp-server/           # 内嵌 axum MCP + HTTP 206 流式媒体服务 + Codex/agy 调度桥
+│   └── export/               # 离线 GPU 逐帧渲染 + VideoToolbox / libx264 MP4 导出
+├── scripts/
+│   ├── sync-whisper-cli.mjs  # macOS Apple Silicon 一键编译 Metal 版 whisper-cli
+│   └── release-macos.sh      # macOS .app 打包脚本
+└── TODO.md                   # 二期演进路线图与待办
+```
+
+---
+
+## 快速开始
+
+### 环境要求（macOS Apple Silicon）
+- Rust `1.85+`（Edition 2024）
+- Node.js `20+`
+- `ffmpeg` / `ffprobe`（推荐 `brew install ffmpeg`）
+- （可选）本地已登录的 `codex` 或 `agy` CLI（用于内置 AI 剪辑 Agent）
+
+### 开发与测试命令
+
+```bash
+# 1. 安装前端依赖
+npm install
+
+# 2. 启动 Tauri 2 原生桌面开发窗口
+npm run tauri:dev
+
+# 3. 运行全量前后端自动化测试与构建检查
+npm test && npm run build && cargo test --workspace --offline
+
+# 4. 查看本机硬件画像 / 打印外部 MCP 配置 / 启动 stdio MCP 桥接
+cargo run -p opencut-cli -- doctor
+cargo run -p opencut-cli -- mcp-config
+cargo run -p opencut-cli -- mcp
+
+# 5. （可选）一键编译 macOS Metal 版 whisper-cli 供本地离线转写使用
+#    编译后将 GGML 模型（如 ggml-large-v3-turbo-q5_0.bin）放入 ~/.opencut/models/
+node scripts/sync-whisper-cli.mjs
+
+# 6. 打包 macOS 桌面应用 (OpenCut.app)
+bash scripts/release-macos.sh
+```
+
+---
+
+## 路线图与开源协议
+
+- 二期演进规划（多 Agent 并发、双向 MCP Client、更多本地视觉/音频模型、剪辑工作流模板、插件中心、编录一体、Windows 完整补齐等）见 [TODO.md](./TODO.md)。
+- 本项目采用 [AGPL-3.0-or-later](https://www.gnu.org/licenses/agpl-3.0.html) 开源协议。

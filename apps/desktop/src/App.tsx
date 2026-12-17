@@ -1,0 +1,1738 @@
+import { listen } from "@tauri-apps/api/event";
+import { getCurrentWebview } from "@tauri-apps/api/webview";
+import { useCallback, useEffect, useMemo, useReducer, useRef, useState } from "react";
+import type { DraftProposal } from "./agent/planner";
+import {
+  DEFAULT_ASR_SETTINGS,
+  desktopBridge,
+  isTauriRuntime,
+  type AsrSettings,
+  type CaptionCue,
+  type ExportProgress,
+  type ExportSummary,
+  type LocalAsrStatus,
+  type McpConnectionInfo,
+  type SystemDiagnostics,
+} from "./bridge";
+import { AgentPanel } from "./components/AgentPanel";
+import { InspectorPanel } from "./components/InspectorPanel";
+import { MediaPool } from "./components/MediaPool";
+import { PreviewStage } from "./components/PreviewStage";
+import {
+  TimelinePanel,
+  type AssetDropPreview,
+  type DraggingAssetState,
+} from "./components/TimelinePanel";
+import { buildClipFromAsset, buildTextClip } from "./editor/commands";
+import { createEditorHistory, historyReduce } from "./editor/reducer";
+import {
+  findAdjacentEditPoint,
+  JIANYING_SHORTCUTS,
+  type EditorToolMode,
+} from "./editor/shortcuts";
+import {
+  createLocalProjectDoc,
+  getActiveTimeline,
+  getTimelineEndFrame,
+  type MediaAsset,
+  type ProjectDoc,
+  type ProjectSummary,
+  type TimelineItem,
+} from "./editor/types";
+
+type SaveStatus = "idle" | "saving" | "saved" | "error";
+
+export function App() {
+  const [history, dispatch] = useReducer(
+    historyReduce,
+    undefined,
+    () => createEditorHistory(createLocalProjectDoc("正在加载…"))
+  );
+  const [projects, setProjects] = useState<ProjectSummary[]>([]);
+  const [ready, setReady] = useState(false);
+  const [saveStatus, setSaveStatus] = useState<SaveStatus>("idle");
+  const [statusMessage, setStatusMessage] = useState<string | null>(null);
+  const [importing, setImporting] = useState(false);
+  const [playheadFrame, setPlayheadFrame] = useState(0);
+  const playheadFrameRef = useRef(0);
+  playheadFrameRef.current = playheadFrame;
+  /** 硬件视频音频主时钟回调（有活跃视频出声时让时间轴跟随 CoreAudio 时钟，避免墙钟抢跑强行 seek 导致声音卡顿） */
+  const masterClockRef = useRef<(() => number | null) | null>(null);
+  const [isPlaying, setIsPlaying] = useState(false);
+  const [playbackSpeed, setPlaybackSpeed] = useState(1);
+  const [toolMode, setToolMode] = useState<EditorToolMode>("select");
+  const [snapEnabled, setSnapEnabled] = useState(true);
+  const [zoomCommand, setZoomCommand] = useState<{
+    seq: number;
+    kind: "in" | "out" | "fit";
+  } | null>(null);
+  const [showShortcutsModal, setShowShortcutsModal] = useState(false);
+  const [showSettingsModal, setShowSettingsModal] = useState(false);
+  const [settingsTab, setSettingsTab] = useState<"asr" | "mcp" | "system">("asr");
+  const [diag, setDiag] = useState<SystemDiagnostics | null>(null);
+  const [asrStatus, setAsrStatus] = useState<LocalAsrStatus | null>(null);
+  const [asrSettings, setAsrSettings] = useState<AsrSettings>(DEFAULT_ASR_SETTINGS);
+  const [asrDraft, setAsrDraft] = useState<AsrSettings>(DEFAULT_ASR_SETTINGS);
+  const [showAsrApiKey, setShowAsrApiKey] = useState(false);
+  const [savingAsr, setSavingAsr] = useState(false);
+  const [mcpInfo, setMcpInfo] = useState<McpConnectionInfo | null>(null);
+  const [showExportModal, setShowExportModal] = useState(false);
+  const [exportRes, setExportRes] = useState<"source" | "1080p" | "720p">("1080p");
+  const [exportUseHw, setExportUseHw] = useState(true);
+  const [exporting, setExporting] = useState(false);
+  const [exportProgress, setExportProgress] = useState<ExportProgress | null>(null);
+  const [exportSummary, setExportSummary] = useState<ExportSummary | null>(null);
+  const [rightTab, setRightTab] = useState<"inspector" | "agent">("agent");
+  const [pendingProposal, setPendingProposal] = useState<DraftProposal | null>(null);
+  const [previewingDraft, setPreviewingDraft] = useState(false);
+  const [transcribingAssetId, setTranscribingAssetId] = useState<string | null>(null);
+  const [waveforms, setWaveforms] = useState<Record<string, number[]>>({});
+  const [clipboardItems, setClipboardItems] = useState<TimelineItem[]>([]);
+  const [draggingAsset, setDraggingAsset] = useState<DraggingAssetState | null>(null);
+  const assetDropPreviewRef = useRef<AssetDropPreview | null>(null);
+  const floatingDragRef = useRef<HTMLDivElement | null>(null);
+  const docRef = useRef(history.present);
+  docRef.current = history.present;
+
+  const doc = history.present;
+  const previewDoc = previewingDraft && pendingProposal ? pendingProposal.resultDoc : doc;
+  const timeline = useMemo(() => getActiveTimeline(doc), [doc]);
+  const previewTimeline = useMemo(() => getActiveTimeline(previewDoc), [previewDoc]);
+  const selectedItem = useMemo(
+    () => timeline.items.find((i) => i.id === timeline.selectedId) ?? null,
+    [timeline]
+  );
+
+  const lastSavedSignatureRef = useRef<string>("");
+  const lastSavedRevisionRef = useRef<number>(1);
+  const requestedWaveformsRef = useRef<Set<string>>(new Set());
+
+  // 后台异步为音视频资产生成并缓存 FFmpeg 波形 Peaks
+  useEffect(() => {
+    if (!isTauriRuntime()) return;
+    for (const asset of doc.assets) {
+      if (asset.kind !== "audio" && asset.kind !== "video") continue;
+      const path = asset.originalFilePath || asset.src;
+      if (!path || requestedWaveformsRef.current.has(asset.id)) continue;
+      requestedWaveformsRef.current.add(asset.id);
+      desktopBridge
+        .getAssetWaveform(path, 64)
+        .then((peaks) => {
+          if (peaks.length > 0) {
+            setWaveforms((prev) => ({ ...prev, [asset.id]: peaks }));
+          }
+        })
+        .catch(() => {});
+    }
+  }, [doc.assets]);
+
+  const refreshProjectList = useCallback(async () => {
+    const list = await desktopBridge.listProjects();
+    setProjects(list);
+  }, []);
+
+  // 启动加载最近工程（或创建首支默认工程）
+  useEffect(() => {
+    let cancelled = false;
+    async function bootstrap() {
+      try {
+        const [list, lastId] = await Promise.all([
+          desktopBridge.listProjects(),
+          desktopBridge.getLastProjectId(),
+        ]);
+        let initial = lastId ? await desktopBridge.loadProject(lastId) : null;
+        if (!initial && list.length > 0) {
+          initial = await desktopBridge.loadProject(list[0].id);
+        }
+        if (!initial) {
+          initial = await desktopBridge.createProject("我的第一个剪辑工程");
+        }
+        if (cancelled) return;
+        lastSavedRevisionRef.current = initial.revision;
+        lastSavedSignatureRef.current = JSON.stringify({
+          ...initial,
+          revision: 0,
+          updatedAt: "",
+        });
+        dispatch({ type: "doc.load", doc: initial });
+        setReady(true);
+        setSaveStatus("saved");
+        desktopBridge
+          .getAsrSettings()
+          .then((s) => {
+            if (!cancelled) {
+              setAsrSettings(s);
+              setAsrDraft(s);
+            }
+          })
+          .catch(() => {});
+        await refreshProjectList();
+      } catch (err) {
+        if (!cancelled) {
+          setStatusMessage(`初始化工程失败: ${String(err)}`);
+          setReady(true);
+        }
+      }
+    }
+    bootstrap();
+    return () => {
+      cancelled = true;
+    };
+  }, [refreshProjectList]);
+
+  // 发送给外部 AI Agent 前强制将未落盘的防抖改动写入 SQLite，确保 MCP 读到最新时间轴
+  const flushSaveNow = useCallback(async (): Promise<ProjectDoc> => {
+    if (!ready) return doc;
+    const signature = JSON.stringify({ ...doc, revision: 0, updatedAt: "" });
+    if (signature === lastSavedSignatureRef.current) return doc;
+    setSaveStatus("saving");
+    try {
+      const saved = await desktopBridge.saveProject(doc, lastSavedRevisionRef.current);
+      lastSavedRevisionRef.current = saved.revision;
+      lastSavedSignatureRef.current = JSON.stringify({
+        ...saved,
+        revision: 0,
+        updatedAt: "",
+      });
+      dispatch({
+        type: "doc.syncRevision",
+        revision: saved.revision,
+        updatedAt: saved.updatedAt,
+      });
+      setSaveStatus("saved");
+      await refreshProjectList();
+      return saved;
+    } catch (err) {
+      setSaveStatus("error");
+      setStatusMessage(`保存失败: ${String(err)}`);
+      throw err;
+    }
+  }, [doc, ready, refreshProjectList]);
+
+  // 500ms 防抖自动持久化到 SQLite（带 revision CAS 校验）
+  useEffect(() => {
+    if (!ready) return;
+    const signature = JSON.stringify({ ...doc, revision: 0, updatedAt: "" });
+    if (signature === lastSavedSignatureRef.current) return;
+
+    setSaveStatus("saving");
+    const timer = window.setTimeout(async () => {
+      try {
+        const saved = await desktopBridge.saveProject(doc, lastSavedRevisionRef.current);
+        lastSavedRevisionRef.current = saved.revision;
+        lastSavedSignatureRef.current = JSON.stringify({
+          ...saved,
+          revision: 0,
+          updatedAt: "",
+        });
+        dispatch({
+          type: "doc.syncRevision",
+          revision: saved.revision,
+          updatedAt: saved.updatedAt,
+        });
+        setSaveStatus("saved");
+        await refreshProjectList();
+      } catch (err) {
+        setSaveStatus("error");
+        setStatusMessage(`保存失败: ${String(err)}`);
+      }
+    }, 500);
+
+    return () => window.clearTimeout(timer);
+  }, [doc, ready, refreshProjectList]);
+
+  // 监听 Tauri 2 原生系统文件拖放（零拷贝注册）
+  useEffect(() => {
+    if (!isTauriRuntime()) return;
+    let unlisten: (() => void) | null = null;
+    getCurrentWebview()
+      .onDragDropEvent(async (event) => {
+        if (event.payload.type !== "drop") return;
+        const paths = event.payload.paths;
+        if (!paths || paths.length === 0) return;
+        setImporting(true);
+        try {
+          const imported = await desktopBridge.importLocalMediaPaths(paths);
+          if (imported.length > 0) {
+            dispatch({ type: "asset.add", assets: imported });
+            setStatusMessage(`已零拷贝导入 ${imported.length} 个本地素材`);
+          }
+        } catch (err) {
+          setStatusMessage(`拖拽导入失败: ${String(err)}`);
+        } finally {
+          setImporting(false);
+        }
+      })
+      .then((fn) => {
+        unlisten = fn;
+      })
+      .catch(() => {});
+    return () => {
+      unlisten?.();
+    };
+  }, []);
+
+  // 监听外部 MCP Server 修改工程后的实时广播事件，自动同步桌面端时间轴
+  useEffect(() => {
+    if (!isTauriRuntime()) return;
+    let unlisten: (() => void) | null = null;
+    listen<string>("project-updated", async (event) => {
+      const changedId = event.payload;
+      await refreshProjectList();
+      if (changedId === doc.id) {
+        const latest = await desktopBridge.loadProject(changedId);
+        if (latest && latest.revision > lastSavedRevisionRef.current) {
+          lastSavedRevisionRef.current = latest.revision;
+          lastSavedSignatureRef.current = JSON.stringify({
+            ...latest,
+            revision: 0,
+            updatedAt: "",
+          });
+          dispatch({ type: "doc.applyExternal", doc: latest });
+          setStatusMessage(`已同步 AI 剪辑改动（r${latest.revision}，按 ⌘Z 可一键撤回）`);
+        }
+      }
+    })
+      .then((fn) => {
+        unlisten = fn;
+      })
+      .catch(() => {});
+    return () => {
+      unlisten?.();
+    };
+  }, [doc.id, refreshProjectList]);
+
+  // 监听导出进度事件
+  useEffect(() => {
+    if (!isTauriRuntime()) return;
+    let unlisten: (() => void) | null = null;
+    listen<ExportProgress>("export-progress", (event) => {
+      setExportProgress(event.payload);
+    })
+      .then((fn) => {
+        unlisten = fn;
+      })
+      .catch(() => {});
+    return () => {
+      unlisten?.();
+    };
+  }, []);
+
+  // 硬件音频主时钟优先 + 墙钟平滑续接（避免 JS 墙钟抢跑强拉 <video> 导致 CoreAudio 反复 seek/重采样卡音；
+  // 附带 50ms 定时器兜底，防止 macOS WKWebView 后台/非激活窗口暂停 requestAnimationFrame）
+  useEffect(() => {
+    if (!isPlaying) return;
+    let rafId = 0;
+    let stopped = false;
+    let anchorWallMs = performance.now();
+    let anchorFrame = playheadFrameRef.current;
+    let lastUiCommitMs = anchorWallMs;
+    let lastCommittedFrame = anchorFrame;
+    const fps = Math.max(1, timeline.fps);
+    const endFrame = Math.max(fps * 5, getTimelineEndFrame(timeline));
+    // 收集全部视觉/音频片段起止切点，跨切点时绕过 40ms UI 节流实现 0ms 零延迟翻槽
+    const cutBounds: number[] = Array.from(
+      new Set(
+        timeline.items
+          .filter((i) => !i.disabled && (i.kind === "video" || i.kind === "audio"))
+          .flatMap((i) => [i.startFrame, i.startFrame + i.durationInFrames])
+      )
+    ).sort((a, b) => a - b);
+
+    const crossedCut = (prevF: number, curF: number): boolean => {
+      if (curF === prevF) return false;
+      const lo = Math.min(prevF, curF);
+      const hi = Math.max(prevF, curF);
+      for (let i = 0; i < cutBounds.length; i += 1) {
+        const b = cutBounds[i];
+        if (b > lo && b <= hi) return true;
+        if (b > hi) break;
+      }
+      return false;
+    };
+
+    const advanceClock = (now: number) => {
+      if (stopped) return;
+      let exactFrame: number;
+      const masterFrame = playbackSpeed > 0 ? masterClockRef.current?.() ?? null : null;
+      if (masterFrame !== null && Number.isFinite(masterFrame)) {
+        exactFrame = masterFrame;
+        anchorWallMs = now;
+        anchorFrame = masterFrame;
+      } else {
+        const elapsedSec = (now - anchorWallMs) / 1000;
+        exactFrame = anchorFrame + elapsedSec * fps * playbackSpeed;
+      }
+      if (playbackSpeed < 0 && exactFrame <= 0) {
+        stopped = true;
+        playheadFrameRef.current = 0;
+        setPlayheadFrame(0);
+        setIsPlaying(false);
+        setPlaybackSpeed(1);
+        return;
+      }
+      if (playbackSpeed > 0 && exactFrame >= endFrame) {
+        stopped = true;
+        playheadFrameRef.current = endFrame;
+        setPlayheadFrame(endFrame);
+        setIsPlaying(false);
+        setPlaybackSpeed(1);
+        return;
+      }
+      const nextFrame = Math.max(0, Math.floor(exactFrame));
+      playheadFrameRef.current = nextFrame;
+      // 跨切点时 0ms 立即提交（绝不拖延到下一个 40ms 周期），其余时刻 25fps 节流以减轻重渲染负载
+      const hitCut = crossedCut(lastCommittedFrame, nextFrame);
+      if (nextFrame !== lastCommittedFrame && (hitCut || now - lastUiCommitMs >= 40)) {
+        lastUiCommitMs = now;
+        lastCommittedFrame = nextFrame;
+        setPlayheadFrame(nextFrame);
+      }
+    };
+
+    const tick = (now: number) => {
+      advanceClock(now);
+      if (!stopped) {
+        rafId = requestAnimationFrame(tick);
+      }
+    };
+    rafId = requestAnimationFrame(tick);
+    const fallbackTimer = window.setInterval(() => {
+      advanceClock(performance.now());
+    }, 50);
+    return () => {
+      stopped = true;
+      cancelAnimationFrame(rafId);
+      window.clearInterval(fallbackTimer);
+    };
+  }, [isPlaying, playbackSpeed, timeline]);
+
+  // 全局素材卡片指针拖拽：直接操纵浮窗 GPU transform，拖动全程 App 0 次重渲染
+  useEffect(() => {
+    if (!draggingAsset) return;
+    const onMove = (ev: PointerEvent) => {
+      if (floatingDragRef.current) {
+        floatingDragRef.current.style.transform = `translate3d(${ev.clientX + 12}px, ${ev.clientY + 12}px, 0)`;
+      }
+    };
+    const onUp = () => {
+      const preview = assetDropPreviewRef.current;
+      const currentDoc = docRef.current;
+      if (preview && preview.compatible) {
+        const currentTl = getActiveTimeline(currentDoc);
+        const snapAssetFps =
+          currentTl.items.length === 0 && draggingAsset.asset.kind === "video" && draggingAsset.asset.fps
+            ? [24, 25, 30, 50, 60].reduce((best, cand) =>
+                Math.abs(cand - (draggingAsset.asset.fps ?? 30)) <
+                Math.abs(best - (draggingAsset.asset.fps ?? 30))
+                  ? cand
+                  : best
+              )
+            : null;
+        if (snapAssetFps && snapAssetFps !== currentTl.fps) {
+          dispatch({ type: "tl.setFps", fps: snapAssetFps });
+        }
+        const effectiveDoc =
+          snapAssetFps && snapAssetFps !== currentTl.fps
+            ? {
+                ...currentDoc,
+                timelines: currentDoc.timelines.map((t) =>
+                  t.id === currentTl.id ? { ...t, fps: snapAssetFps } : t
+                ),
+              }
+            : currentDoc;
+
+        if (preview.newTrackKind) {
+          const clip = buildClipFromAsset(effectiveDoc, draggingAsset.asset, {
+            startFrame: preview.startFrame,
+          });
+          dispatch({
+            type: "item.addToNewTrack",
+            kind: preview.newTrackKind,
+            item: clip,
+          });
+          setStatusMessage(
+            `已新建 ${preview.newTrackKind.toUpperCase()} 轨并放入「${draggingAsset.asset.name}」`
+          );
+        } else if (preview.trackId) {
+          const clip = buildClipFromAsset(effectiveDoc, draggingAsset.asset, {
+            trackId: preview.trackId,
+            startFrame: preview.startFrame,
+          });
+          dispatch({ type: "item.add", item: clip });
+        }
+      }
+      assetDropPreviewRef.current = null;
+      setDraggingAsset(null);
+    };
+    window.addEventListener("pointermove", onMove, { passive: true });
+    window.addEventListener("pointerup", onUp);
+    window.addEventListener("pointercancel", onUp);
+    return () => {
+      window.removeEventListener("pointermove", onMove);
+      window.removeEventListener("pointerup", onUp);
+      window.removeEventListener("pointercancel", onUp);
+    };
+  }, [draggingAsset]);
+
+  const handleAssetDropPreviewChange = useCallback((p: AssetDropPreview | null) => {
+    assetDropPreviewRef.current = p;
+  }, []);
+
+  const handleImportClick = useCallback(async () => {
+    setImporting(true);
+    try {
+      const imported = await desktopBridge.pickAndImportLocalMedia();
+      if (imported.length > 0) {
+        dispatch({ type: "asset.add", assets: imported });
+        setStatusMessage(`已零拷贝导入 ${imported.length} 个本地素材`);
+      }
+    } catch (err) {
+      setStatusMessage(String(err));
+    } finally {
+      setImporting(false);
+    }
+  }, []);
+
+  const handleTrimLeftToPlayhead = useCallback(() => {
+    // 剪映 Q 左裁后，若目标片段波纹左移，播放头同步归位到该片段起始帧
+    const curFrame = playheadFrameRef.current;
+    const selectedSet = new Set(timeline.selectedIds);
+    const orderIdx = new Map(timeline.trackOrder.map((id, idx) => [id, idx]));
+    const target = timeline.items
+      .filter(
+        (i) =>
+          !timeline.tracks[i.trackId]?.locked &&
+          curFrame > i.startFrame &&
+          curFrame < i.startFrame + i.durationInFrames &&
+          (selectedSet.size === 0 || selectedSet.has(i.id))
+      )
+      .sort((a, b) => (orderIdx.get(a.trackId) ?? 999) - (orderIdx.get(b.trackId) ?? 999))[0];
+    if (!target) return;
+    dispatch({ type: "item.trimToPlayheadLeft", frame: curFrame, ripple: true });
+    setPlayheadFrame(target.startFrame);
+  }, [timeline]);
+
+  const handleCutSelected = useCallback(() => {
+    if (timeline.selectedIds.length === 0) return;
+    const set = new Set(timeline.selectedIds);
+    const picked = timeline.items.filter((i) => set.has(i.id));
+    setClipboardItems(picked);
+    dispatch({ type: "item.remove", itemIds: timeline.selectedIds });
+    setStatusMessage(`已剪切 ${picked.length} 个片段`);
+  }, [timeline.items, timeline.selectedIds]);
+
+  const loadSettingsTabData = useCallback(
+    async (tab: "asr" | "mcp" | "system") => {
+      try {
+        if (tab === "asr") {
+          const [settings, status] = await Promise.all([
+            desktopBridge.getAsrSettings(),
+            desktopBridge.getLocalAsrStatus(),
+          ]);
+          setAsrSettings(settings);
+          setAsrDraft(settings);
+          setAsrStatus(status);
+        } else if (tab === "mcp") {
+          const info = await desktopBridge.getMcpConnectionInfo();
+          setMcpInfo(info);
+        } else if (tab === "system") {
+          const [d, a] = await Promise.all([
+            diag ? Promise.resolve(diag) : desktopBridge.getSystemDiagnostics(),
+            desktopBridge.getLocalAsrStatus(),
+          ]);
+          if (d) setDiag(d);
+          setAsrStatus(a);
+        }
+      } catch (err) {
+        setStatusMessage(`读取设置信息失败: ${String(err)}`);
+      }
+    },
+    [diag]
+  );
+
+  const handleOpenSettingsModal = useCallback(
+    (tab: "asr" | "mcp" | "system" = "asr") => {
+      setSettingsTab(tab);
+      setShowSettingsModal(true);
+      void loadSettingsTabData(tab);
+    },
+    [loadSettingsTabData]
+  );
+
+  const handleSwitchSettingsTab = (tab: "asr" | "mcp" | "system") => {
+    setSettingsTab(tab);
+    void loadSettingsTabData(tab);
+  };
+
+  // 完整剪映专业版快捷键系统（Mac: ⌘ / Win: Ctrl）
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      const target = e.target as HTMLElement | null;
+      if (
+        target &&
+        (target.tagName === "INPUT" ||
+          target.tagName === "TEXTAREA" ||
+          target.tagName === "SELECT" ||
+          target.isContentEditable)
+      ) {
+        return;
+      }
+      const mod = e.metaKey || e.ctrlKey;
+      const key = e.key.toLowerCase();
+
+      // 撤销 / 重做 (⌘Z / ⇧⌘Z)
+      if (mod && key === "z") {
+        e.preventDefault();
+        dispatch({ type: e.shiftKey ? "redo" : "undo" });
+      }
+      // 打开设置中心 (⌘,)
+      else if (mod && e.key === ",") {
+        e.preventDefault();
+        handleOpenSettingsModal("asr");
+      }
+      // 一键缩放适配整屏 (⇧Z)
+      else if (!mod && e.shiftKey && key === "z") {
+        e.preventDefault();
+        setZoomCommand((prev) => ({ seq: (prev?.seq ?? 0) + 1, kind: "fit" }));
+      }
+      // 放大 / 缩小时间轴 (⌘+ / ⌘-)
+      else if (mod && (e.key === "=" || e.key === "+")) {
+        e.preventDefault();
+        setZoomCommand((prev) => ({ seq: (prev?.seq ?? 0) + 1, kind: "in" }));
+      } else if (mod && e.key === "-") {
+        e.preventDefault();
+        setZoomCommand((prev) => ({ seq: (prev?.seq ?? 0) + 1, kind: "out" }));
+      }
+      // 分割选中 (⌘B) / 批量全轨分割 (⇧⌘B)
+      else if (mod && key === "b") {
+        e.preventDefault();
+        dispatch({
+          type: "item.splitAtPlayhead",
+          frame: playheadFrameRef.current,
+          allTracks: e.shiftKey,
+        });
+      }
+      // 选择工具 (A) / 剃刀工具 (B)
+      else if (!mod && !e.shiftKey && key === "a") {
+        e.preventDefault();
+        setToolMode("select");
+      } else if (!mod && !e.shiftKey && key === "b") {
+        e.preventDefault();
+        setToolMode("blade");
+      }
+      // 向左快裁 (Q) / 向右快裁 (W)
+      else if (!mod && !e.shiftKey && key === "q") {
+        e.preventDefault();
+        handleTrimLeftToPlayhead();
+      } else if (!mod && !e.shiftKey && key === "w") {
+        e.preventDefault();
+        dispatch({
+          type: "item.trimToPlayheadRight",
+          frame: playheadFrameRef.current,
+          ripple: true,
+        });
+      }
+      // 启用 / 停用片段 (V)
+      else if (!mod && !e.shiftKey && key === "v") {
+        if (timeline.selectedIds.length > 0) {
+          e.preventDefault();
+          dispatch({ type: "item.toggleDisabled", itemIds: timeline.selectedIds });
+        }
+      }
+      // 磁性吸附开关 (N)
+      else if (!mod && !e.shiftKey && key === "n") {
+        e.preventDefault();
+        setSnapEnabled((prev) => {
+          setStatusMessage(`磁性吸附：${!prev ? "已开启" : "已关闭"}`);
+          return !prev;
+        });
+      }
+      // 添加标记 (M)
+      else if (!mod && !e.shiftKey && key === "m") {
+        e.preventDefault();
+        const curFrame = playheadFrameRef.current;
+        dispatch({ type: "marker.add", fromFrame: curFrame });
+        setStatusMessage(`已在第 ${curFrame} 帧添加时间轴标记`);
+      }
+      // 复制 / 剪切 / 粘贴 / 全选 / 快速副本 (⌘C / ⌘X / ⌘V / ⌘A / ⌘D)
+      else if (mod && key === "c") {
+        if (timeline.selectedIds.length > 0) {
+          e.preventDefault();
+          const set = new Set(timeline.selectedIds);
+          const picked = timeline.items.filter((i) => set.has(i.id));
+          setClipboardItems(picked);
+          setStatusMessage(`已复制 ${picked.length} 个片段`);
+        }
+      } else if (mod && key === "x") {
+        e.preventDefault();
+        handleCutSelected();
+      } else if (mod && key === "v") {
+        if (clipboardItems.length > 0) {
+          e.preventDefault();
+          dispatch({
+            type: "item.paste",
+            items: clipboardItems,
+            atFrame: playheadFrameRef.current,
+          });
+        }
+      } else if (mod && key === "a") {
+        e.preventDefault();
+        dispatch({ type: "selectAll" });
+      } else if (mod && key === "d") {
+        if (timeline.selectedId) {
+          e.preventDefault();
+          dispatch({ type: "item.duplicate", itemId: timeline.selectedId });
+        }
+      }
+      // 导入媒体 (⌘I) / 导出 MP4 (⌘E)
+      else if (mod && key === "i") {
+        e.preventDefault();
+        handleImportClick();
+      } else if (mod && key === "e") {
+        e.preventDefault();
+        setExportSummary(null);
+        setShowExportModal(true);
+      }
+      // 播放与变速导航 (Space / J / K / L)
+      else if (e.code === "Space") {
+        e.preventDefault();
+        setPlaybackSpeed(1);
+        setIsPlaying((p) => !p);
+      } else if (!mod && !e.shiftKey && key === "j") {
+        e.preventDefault();
+        setIsPlaying(true);
+        setPlaybackSpeed((s) => (s === -1 ? -2 : s === -2 ? -4 : -1));
+      } else if (!mod && !e.shiftKey && key === "k") {
+        e.preventDefault();
+        setIsPlaying(false);
+        setPlaybackSpeed(1);
+      } else if (!mod && !e.shiftKey && key === "l") {
+        e.preventDefault();
+        setIsPlaying(true);
+        setPlaybackSpeed((s) => (s === 1 ? 2 : s === 2 ? 4 : 1));
+      }
+      // 删除 / 波纹删除 (Delete / ⇧Delete)
+      else if (e.key === "Delete" || e.key === "Backspace") {
+        if (timeline.selectedIds.length > 0) {
+          e.preventDefault();
+          dispatch({
+            type: e.shiftKey ? "item.rippleDelete" : "item.remove",
+            itemIds: timeline.selectedIds,
+          });
+        }
+      }
+      // 逐帧 / 5 帧跳转 (← / → / ⇧← / ⇧→)
+      else if (e.key === "ArrowLeft") {
+        e.preventDefault();
+        setIsPlaying(false);
+        setPlaybackSpeed(1);
+        const step = e.shiftKey ? 5 : 1;
+        setPlayheadFrame((f) => Math.max(0, f - step));
+      } else if (e.key === "ArrowRight") {
+        e.preventDefault();
+        setIsPlaying(false);
+        setPlaybackSpeed(1);
+        const step = e.shiftKey ? 5 : 1;
+        setPlayheadFrame((f) => f + step);
+      }
+      // 跳上一个 / 下一个剪辑点 (↑ / ↓)
+      else if (e.key === "ArrowUp") {
+        e.preventDefault();
+        setIsPlaying(false);
+        setPlaybackSpeed(1);
+        setPlayheadFrame(findAdjacentEditPoint(timeline, playheadFrameRef.current, "prev"));
+      } else if (e.key === "ArrowDown") {
+        e.preventDefault();
+        setIsPlaying(false);
+        setPlaybackSpeed(1);
+        setPlayheadFrame(findAdjacentEditPoint(timeline, playheadFrameRef.current, "next"));
+      }
+      // 跳开头 / 跳结尾 (Home / End)
+      else if (e.key === "Home") {
+        e.preventDefault();
+        setIsPlaying(false);
+        setPlaybackSpeed(1);
+        setPlayheadFrame(0);
+      } else if (e.key === "End") {
+        e.preventDefault();
+        setIsPlaying(false);
+        setPlaybackSpeed(1);
+        setPlayheadFrame(getTimelineEndFrame(timeline));
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [
+    clipboardItems,
+    handleCutSelected,
+    handleImportClick,
+    handleOpenSettingsModal,
+    handleTrimLeftToPlayhead,
+    timeline,
+  ]);
+
+  const handleSwitchProject = async (id: string) => {
+    const loaded = await desktopBridge.loadProject(id);
+    if (!loaded) return;
+    setIsPlaying(false);
+    setPlayheadFrame(0);
+    lastSavedRevisionRef.current = loaded.revision;
+    lastSavedSignatureRef.current = JSON.stringify({ ...loaded, revision: 0, updatedAt: "" });
+    dispatch({ type: "doc.load", doc: loaded });
+    setSaveStatus("saved");
+  };
+
+  const handleCreateProject = async () => {
+    const name = window.prompt("新建工程名称", `新剪辑工程 ${projects.length + 1}`);
+    if (!name) return;
+    const created = await desktopBridge.createProject(name);
+    await refreshProjectList();
+    setIsPlaying(false);
+    setPlayheadFrame(0);
+    lastSavedRevisionRef.current = created.revision;
+    lastSavedSignatureRef.current = JSON.stringify({ ...created, revision: 0, updatedAt: "" });
+    dispatch({ type: "doc.load", doc: created });
+    setSaveStatus("saved");
+  };
+
+  const handleDeleteCurrentProject = async () => {
+    if (projects.length <= 1) {
+      setStatusMessage("至少保留 1 个工程");
+      return;
+    }
+    if (!window.confirm(`确定删除工程「${doc.name}」吗？`)) return;
+    await desktopBridge.deleteProject(doc.id);
+    const remaining = await desktopBridge.listProjects();
+    setProjects(remaining);
+    if (remaining[0]) {
+      await handleSwitchProject(remaining[0].id);
+    }
+  };
+
+  const handleAddToTimeline = (asset: MediaAsset) => {
+    const activeTl = getActiveTimeline(doc);
+    let targetDoc = doc;
+    if (activeTl.items.length === 0 && asset.kind === "video" && asset.fps) {
+      const snappedFps = [24, 25, 30, 50, 60].reduce((best, cand) =>
+        Math.abs(cand - asset.fps!) < Math.abs(best - asset.fps!) ? cand : best
+      );
+      if (snappedFps !== activeTl.fps) {
+        dispatch({ type: "tl.setFps", fps: snappedFps });
+        targetDoc = {
+          ...doc,
+          timelines: doc.timelines.map((t) =>
+            t.id === activeTl.id ? { ...t, fps: snappedFps } : t
+          ),
+        };
+      }
+    }
+    const clip = buildClipFromAsset(targetDoc, asset);
+    dispatch({ type: "item.add", item: clip });
+  };
+
+  const handleChangeTimelineFps = useCallback(
+    (nextFps: number) => {
+      if (nextFps === timeline.fps) return;
+      const ratio = nextFps / Math.max(1, timeline.fps);
+      dispatch({ type: "tl.setFps", fps: nextFps });
+      setPlayheadFrame((f) => Math.max(0, Math.round(f * ratio)));
+      setStatusMessage(`时间轴帧率已切换为 ${nextFps}fps（已自动保持各片段时长不变）`);
+    },
+    [timeline.fps]
+  );
+
+  const handleAddTextClip = () => {
+    const clip = buildTextClip(doc, "OpenCut 文字层", playheadFrame, timeline.fps * 3);
+    dispatch({ type: "item.add", item: clip });
+  };
+
+  const insertCuesAsCaptionTrack = useCallback(
+    (cues: CaptionCue[]) => {
+      if (cues.length === 0) return;
+      const actions = cues.map((cue) => {
+        const startFrame = Math.max(0, Math.round((cue.startMs / 1000) * timeline.fps));
+        const endFrame = Math.max(
+          startFrame + 1,
+          Math.round((cue.endMs / 1000) * timeline.fps)
+        );
+        const clip = buildTextClip(doc, cue.text, startFrame, endFrame - startFrame);
+        return { type: "item.add" as const, item: clip };
+      });
+      dispatch({ type: "batch", actions });
+    },
+    [doc, timeline.fps]
+  );
+
+  const handleTranscribeAsset = async (asset: MediaAsset) => {
+    const mediaPath = asset.originalFilePath || asset.src;
+    if (!mediaPath) return;
+    setTranscribingAssetId(asset.id);
+    setStatusMessage(
+      `正在通过${asrSettings.provider === "cloud" ? "云端 ASR" : "本地 Whisper"}转写「${asset.name}」…`
+    );
+    try {
+      const res = await desktopBridge.transcribeMediaLocal(
+        mediaPath,
+        asrSettings.language || "auto",
+        asset.id
+      );
+      insertCuesAsCaptionTrack(res.cues);
+      setStatusMessage(
+        `ASR 转写完成（${res.usedBackend}），已缓存逐字稿并写入 ${res.cues.length} 条字幕`
+      );
+    } catch (err) {
+      setStatusMessage(`ASR 转写未完成：${String(err)}`);
+    } finally {
+      setTranscribingAssetId(null);
+    }
+  };
+
+  const applyCloudAsrPreset = (preset: AsrSettings["cloudPreset"]) => {
+    const presets: Record<
+      AsrSettings["cloudPreset"],
+      { baseUrl: string; model: string }
+    > = {
+      siliconflow: {
+        baseUrl: "https://api.siliconflow.cn/v1",
+        model: "FunAudioLLM/SenseVoiceSmall",
+      },
+      groq: {
+        baseUrl: "https://api.groq.com/openai/v1",
+        model: "whisper-large-v3-turbo",
+      },
+      openai: {
+        baseUrl: "https://api.openai.com/v1",
+        model: "whisper-1",
+      },
+      custom: {
+        baseUrl: asrDraft.cloudBaseUrl,
+        model: asrDraft.cloudModel,
+      },
+    };
+    const p = presets[preset];
+    setAsrDraft((prev) => ({
+      ...prev,
+      provider: "cloud",
+      cloudPreset: preset,
+      cloudBaseUrl: p.baseUrl,
+      cloudModel: p.model,
+    }));
+  };
+
+  const handleSaveAsrSettings = async () => {
+    setSavingAsr(true);
+    try {
+      const saved = await desktopBridge.saveAsrSettings(asrDraft);
+      setAsrSettings(saved);
+      setAsrDraft(saved);
+      setShowSettingsModal(false);
+      setStatusMessage(
+        saved.provider === "cloud"
+          ? `已切换为云端 ASR（${saved.cloudModel}），素材转写与 AI Agent 均已生效`
+          : "已切换为本地离线 Whisper ASR 模型"
+      );
+    } catch (err) {
+      setStatusMessage(`保存 ASR 设置失败: ${String(err)}`);
+    } finally {
+      setSavingAsr(false);
+    }
+  };
+
+  const handleImportSrt = async () => {
+    try {
+      const cues = await desktopBridge.pickAndImportSrt();
+      if (cues.length > 0) {
+        insertCuesAsCaptionTrack(cues);
+        setStatusMessage(`已导入 ${cues.length} 条 SRT 字幕至时间轴`);
+      }
+    } catch (err) {
+      setStatusMessage(String(err));
+    }
+  };
+
+  const handleExportSrt = async () => {
+    const textItems = timeline.items.filter(
+      (i) => i.kind === "text" && (i.text || i.label)?.trim()
+    );
+    if (textItems.length === 0) {
+      setStatusMessage("当前时间轴没有可导出的文字/字幕片段");
+      return;
+    }
+    const cues: CaptionCue[] = textItems.map((item, idx) => ({
+      id: `cue_${idx + 1}`,
+      startMs: Math.round((item.startFrame / timeline.fps) * 1000),
+      endMs: Math.round(((item.startFrame + item.durationInFrames) / timeline.fps) * 1000),
+      text: (item.text || item.label || "").trim(),
+    }));
+    try {
+      const dest = await desktopBridge.saveAndExportSrt(cues, `${doc.name}.srt`);
+      if (dest) {
+        setStatusMessage(`已导出 ${cues.length} 条字幕至 ${dest}`);
+      }
+    } catch (err) {
+      setStatusMessage(String(err));
+    }
+  };
+
+  const handleOpenMcpModal = () => handleOpenSettingsModal("mcp");
+
+  const handleApproveProposal = (proposal: DraftProposal) => {
+    dispatch({ type: "batch", actions: proposal.actions });
+    setPendingProposal(null);
+    setPreviewingDraft(false);
+    setStatusMessage(`已批准并应用 Agent 提案（单步可撤销）：${proposal.title}`);
+  };
+
+  const handleStartExport = async () => {
+    try {
+      const dest = await desktopBridge.pickExportMp4Path(`${doc.name || "opencut"}.mp4`);
+      if (!dest) return;
+      const dims =
+        exportRes === "720p"
+          ? { width: 1280, height: 720 }
+          : exportRes === "1080p"
+          ? { width: 1920, height: 1080 }
+          : { width: timeline.width, height: timeline.height };
+
+      setExporting(true);
+      setExportProgress(null);
+      setExportSummary(null);
+      const summary = await desktopBridge.exportProjectMp4(doc, dest, {
+        ...dims,
+        useHardwareEncoder: exportUseHw,
+      });
+      setExportSummary(summary);
+      setStatusMessage(
+        `导出成功（${summary.usedEncoder} · ${(summary.fileSizeBytes / 1024 / 1024).toFixed(2)} MB）`
+      );
+    } catch (err) {
+      setStatusMessage(`导出未完成：${String(err)}`);
+    } finally {
+      setExporting(false);
+    }
+  };
+
+  return (
+    <div className="editor-shell">
+      <header className="topbar">
+        <div className="topbar-left">
+          <img src="/opencut-icon.png" alt="OpenCut" className="brand-logo" />
+          <strong className="brand-title">OpenCut</strong>
+          <select
+            className="project-select"
+            value={doc.id}
+            onChange={(e) => handleSwitchProject(e.target.value)}
+          >
+            {projects.map((p) => (
+              <option key={p.id} value={p.id}>
+                {p.name} (r{p.revision})
+              </option>
+            ))}
+          </select>
+          <button className="btn-xs" onClick={handleCreateProject}>
+            + 新工程
+          </button>
+          <button className="btn-xs danger" onClick={handleDeleteCurrentProject}>
+            删工程
+          </button>
+        </div>
+
+        <div className="topbar-center">
+          <button
+            className="btn-xs"
+            disabled={history.past.length === 0}
+            onClick={() => dispatch({ type: "undo" })}
+            title="撤销 (⌘Z)"
+          >
+            ↶ 撤销 ({history.past.length})
+          </button>
+          <button
+            className="btn-xs"
+            disabled={history.future.length === 0}
+            onClick={() => dispatch({ type: "redo" })}
+            title="重做 (⇧⌘Z)"
+          >
+            ↷ 重做 ({history.future.length})
+          </button>
+          <span className={`save-pill ${saveStatus}`}>
+            {saveStatus === "saving"
+              ? "保存中…"
+              : saveStatus === "saved"
+              ? `SQLite 已保存 · r${doc.revision}`
+              : saveStatus === "error"
+              ? "保存冲突/异常"
+              : "就绪"}
+          </span>
+        </div>
+
+        <div className="topbar-right">
+          {statusMessage && (
+            <span className="status-toast" onClick={() => setStatusMessage(null)}>
+              {statusMessage}
+            </span>
+          )}
+          <button className="btn-xs" onClick={() => setShowShortcutsModal(true)} title="查看剪映专业版快捷键表">
+            ⌨ 快捷键
+          </button>
+          <button
+            className="btn-xs"
+            onClick={() => handleOpenSettingsModal("asr")}
+            title="打开设置中心（ASR 语音转写 / MCP 连接 / 系统硬件诊断，快捷键 ⌘,）"
+          >
+            ⚙ 设置
+          </button>
+          <button
+            className="btn-xs primary"
+            onClick={() => {
+              setExportSummary(null);
+              setShowExportModal(true);
+            }}
+            title="导出 MP4 (⌘E)"
+          >
+            导出 MP4
+          </button>
+        </div>
+      </header>
+
+      <div className="workspace-upper">
+        <MediaPool
+          assets={doc.assets}
+          importing={importing}
+          transcribingAssetId={transcribingAssetId}
+          onImportClick={handleImportClick}
+          onAddToTimeline={handleAddToTimeline}
+          onStartDragAsset={(asset, clientX, clientY) =>
+            setDraggingAsset({ asset, startClientX: clientX, startClientY: clientY })
+          }
+          onTranscribeAsset={handleTranscribeAsset}
+          onAddTextClip={handleAddTextClip}
+          onRemoveAsset={(assetId) => dispatch({ type: "asset.remove", assetId })}
+          onRevealAsset={(asset) => {
+            if (asset.originalFilePath) {
+              desktopBridge.revealInFileManager(asset.originalFilePath).catch(() => {});
+            }
+          }}
+        />
+
+        <PreviewStage
+          doc={previewDoc}
+          timeline={previewTimeline}
+          assets={previewDoc.assets}
+          playheadFrame={playheadFrame}
+          isPlaying={isPlaying}
+          playbackSpeed={playbackSpeed}
+          previewingDraft={previewingDraft}
+          masterClockRef={masterClockRef}
+          onTogglePlay={() => {
+            setPlaybackSpeed(1);
+            setIsPlaying((p) => !p);
+          }}
+          onSeekFrame={(f) => {
+            setIsPlaying(false);
+            setPlaybackSpeed(1);
+            setPlayheadFrame(Math.max(0, f));
+          }}
+          onBeginGesture={() => dispatch({ type: "history.beginGesture" })}
+          onEndGesture={() => dispatch({ type: "history.endGesture" })}
+          onUpdateItem={(itemId, patch) => dispatch({ type: "item.update", itemId, patch })}
+          onChangeFps={handleChangeTimelineFps}
+        />
+
+        <aside className="panel right-dock">
+          <div className="dock-tabs">
+            <button
+              className={`dock-tab ${rightTab === "agent" ? "active" : ""}`}
+              onClick={() => setRightTab("agent")}
+            >
+              AI 剪辑 Agent {pendingProposal ? "●" : ""}
+            </button>
+            <button
+              className={`dock-tab ${rightTab === "inspector" ? "active" : ""}`}
+              onClick={() => setRightTab("inspector")}
+            >
+              属性检查器
+            </button>
+          </div>
+          {rightTab === "agent" ? (
+            <AgentPanel
+              doc={doc}
+              playheadFrame={playheadFrame}
+              pendingProposal={pendingProposal}
+              previewingDraft={previewingDraft}
+              onSetPendingProposal={(p) => {
+                setPendingProposal(p);
+                setPreviewingDraft(Boolean(p));
+              }}
+              onTogglePreviewDraft={() => setPreviewingDraft((v) => !v)}
+              onApproveProposal={handleApproveProposal}
+              onDiscardProposal={() => {
+                setPendingProposal(null);
+                setPreviewingDraft(false);
+              }}
+              onBeforeExternalTurn={flushSaveNow}
+              onOpenMcpModal={handleOpenMcpModal}
+            />
+          ) : (
+            <InspectorPanel
+              item={selectedItem}
+              fps={timeline.fps}
+              playheadFrame={playheadFrame}
+              onBeginGesture={() => dispatch({ type: "history.beginGesture" })}
+              onEndGesture={() => dispatch({ type: "history.endGesture" })}
+              onUpdateItem={(itemId: string, patch: Partial<TimelineItem>) =>
+                dispatch({ type: "item.update", itemId, patch })
+              }
+              onSplitItem={(itemId) =>
+                dispatch({ type: "item.split", itemId, splitFrame: playheadFrame })
+              }
+              onToggleDisabled={(itemId) =>
+                dispatch({ type: "item.toggleDisabled", itemIds: [itemId] })
+              }
+              onDuplicateItem={(itemId) => dispatch({ type: "item.duplicate", itemId })}
+              onDeleteItem={(itemId) => dispatch({ type: "item.remove", itemIds: [itemId] })}
+            />
+          )}
+        </aside>
+      </div>
+
+      <TimelinePanel
+        timeline={timeline}
+        waveforms={waveforms}
+        playheadFrame={playheadFrame}
+        toolMode={toolMode}
+        snapEnabled={snapEnabled}
+        hasClipboard={clipboardItems.length > 0}
+        zoomCommand={zoomCommand}
+        draggingAsset={draggingAsset}
+        onChangeToolMode={setToolMode}
+        onAssetDropPreviewChange={handleAssetDropPreviewChange}
+        onToggleSnap={() => setSnapEnabled((s) => !s)}
+        onSeekFrame={(f) => {
+          setIsPlaying(false);
+          setPlaybackSpeed(1);
+          setPlayheadFrame(Math.max(0, f));
+        }}
+        onSelectItems={(itemIds) => dispatch({ type: "select", itemIds })}
+        onBeginGesture={() => dispatch({ type: "history.beginGesture" })}
+        onEndGesture={() => dispatch({ type: "history.endGesture" })}
+        onMoveItem={(itemId, startFrame, trackId) =>
+          dispatch({ type: "item.move", itemId, startFrame, trackId })
+        }
+        onMoveBatch={(moves) => dispatch({ type: "item.moveBatch", moves })}
+        onMoveItemToNewTrack={(itemId, kind, startFrame) =>
+          dispatch({ type: "item.moveToNewTrack", itemId, kind, startFrame })
+        }
+        onTrimLeft={(itemId, newStartFrame) =>
+          dispatch({ type: "item.trimLeft", itemId, newStartFrame })
+        }
+        onTrimRight={(itemId, newEndFrame) =>
+          dispatch({ type: "item.trimRight", itemId, newEndFrame })
+        }
+        onUpdateItem={(itemId, patch) => dispatch({ type: "item.update", itemId, patch })}
+        onSplitClipAtFrame={(itemId, splitFrame) =>
+          dispatch({ type: "item.split", itemId, splitFrame })
+        }
+        onSplitAtPlayhead={(allTracks = false) =>
+          dispatch({ type: "item.splitAtPlayhead", frame: playheadFrame, allTracks })
+        }
+        onTrimToPlayheadLeft={handleTrimLeftToPlayhead}
+        onTrimToPlayheadRight={() =>
+          dispatch({ type: "item.trimToPlayheadRight", frame: playheadFrame, ripple: true })
+        }
+        onToggleDisabledSelected={() => {
+          if (timeline.selectedIds.length > 0) {
+            dispatch({ type: "item.toggleDisabled", itemIds: timeline.selectedIds });
+          }
+        }}
+        onAddMarkerAtPlayhead={() => dispatch({ type: "marker.add", fromFrame: playheadFrame })}
+        onRemoveMarker={(markerId) => dispatch({ type: "marker.remove", markerId })}
+        onDeleteSelected={() => {
+          if (timeline.selectedIds.length > 0) {
+            dispatch({ type: "item.remove", itemIds: timeline.selectedIds });
+          }
+        }}
+        onRippleDeleteSelected={() => {
+          if (timeline.selectedIds.length > 0) {
+            dispatch({ type: "item.rippleDelete", itemIds: timeline.selectedIds });
+          }
+        }}
+        onCopySelected={() => {
+          if (timeline.selectedIds.length > 0) {
+            const set = new Set(timeline.selectedIds);
+            const picked = timeline.items.filter((i) => set.has(i.id));
+            setClipboardItems(picked);
+            setStatusMessage(`已复制 ${picked.length} 个片段`);
+          }
+        }}
+        onCutSelected={handleCutSelected}
+        onPasteAtFrame={(frame) => {
+          if (clipboardItems.length > 0) {
+            dispatch({ type: "item.paste", items: clipboardItems, atFrame: frame });
+          }
+        }}
+        onDuplicateItem={(itemId) => dispatch({ type: "item.duplicate", itemId })}
+        onAddTextAtFrame={(frame) => {
+          const clip = buildTextClip(doc, "OpenCut 文字层", frame, timeline.fps * 3);
+          dispatch({ type: "item.add", item: clip });
+        }}
+        onAddTrack={(kind) => dispatch({ type: "track.add", kind })}
+        onRemoveTrack={(trackId) => dispatch({ type: "track.remove", trackId })}
+        onToggleTrackFlag={(trackId, flag) =>
+          dispatch({ type: "track.toggleFlag", trackId, flag })
+        }
+        onImportSrt={handleImportSrt}
+        onExportSrt={handleExportSrt}
+      />
+
+      {draggingAsset && (
+        <div
+          ref={floatingDragRef}
+          className="asset-drag-floating"
+          style={{
+            transform: `translate3d(${draggingAsset.startClientX + 12}px, ${draggingAsset.startClientY + 12}px, 0)`,
+          }}
+        >
+          <span className={`kind-tag ${draggingAsset.asset.kind}`}>
+            {draggingAsset.asset.kind.toUpperCase()}
+          </span>
+          <strong>{draggingAsset.asset.name}</strong>
+        </div>
+      )}
+
+      {showShortcutsModal && (
+        <div className="modal-backdrop" onClick={() => setShowShortcutsModal(false)}>
+          <div className="modal-card shortcuts-modal" onClick={(e) => e.stopPropagation()}>
+            <div className="panel-header">
+              <span>剪映专业版快捷键速查（Windows 对应 Ctrl）</span>
+              <button className="btn-xs" onClick={() => setShowShortcutsModal(false)}>
+                关闭
+              </button>
+            </div>
+            <div className="panel-body shortcuts-grid">
+              {(["工具模式", "核心剪辑", "播放与导航", "视图与辅助", "工程与导出"] as const).map(
+                (cat) => (
+                  <div key={cat} className="shortcut-cat">
+                    <h4>{cat}</h4>
+                    <ul>
+                      {JIANYING_SHORTCUTS.filter((s) => s.category === cat).map((s) => (
+                        <li key={`${cat}-${s.keys}`}>
+                          <kbd>{s.keys}</kbd>
+                          <span>{s.label}</span>
+                        </li>
+                      ))}
+                    </ul>
+                  </div>
+                )
+              )}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {showExportModal && (
+        <div className="modal-backdrop" onClick={() => !exporting && setShowExportModal(false)}>
+          <div className="modal-card" onClick={(e) => e.stopPropagation()}>
+            <div className="panel-header">
+              <span>Rust GPU 硬件编码导出（MP4）</span>
+              <button
+                className="btn-xs"
+                disabled={exporting}
+                onClick={() => setShowExportModal(false)}
+              >
+                关闭
+              </button>
+            </div>
+            <div className="panel-body mcp-modal-body">
+              <div className="field-group">
+                <label>输出分辨率</label>
+                <select
+                  className="project-select"
+                  value={exportRes}
+                  disabled={exporting}
+                  onChange={(e) => setExportRes(e.target.value as "source" | "1080p" | "720p")}
+                >
+                  <option value="1080p">1080p (1920×1080)</option>
+                  <option value="720p">720p (1280×720)</option>
+                  <option value="source">
+                    工程原始尺寸 ({timeline.width}×{timeline.height})
+                  </option>
+                </select>
+              </div>
+              <label className="field-row">
+                <span>优先启用硬件编码（macOS VideoToolbox，失败自动退 libx264）</span>
+                <input
+                  type="checkbox"
+                  checked={exportUseHw}
+                  disabled={exporting}
+                  onChange={(e) => setExportUseHw(e.target.checked)}
+                />
+              </label>
+
+              {exportProgress && (
+                <div className="export-progress-box">
+                  <div className="field-row">
+                    <span>编码器：{exportProgress.encoder}</span>
+                    <strong className="mono">
+                      {exportProgress.currentFrame} / {exportProgress.totalFrames} 帧 (
+                      {exportProgress.percent.toFixed(0)}%)
+                    </strong>
+                  </div>
+                  <div className="progress-track">
+                    <div
+                      className="progress-fill"
+                      style={{ width: `${exportProgress.percent}%` }}
+                    />
+                  </div>
+                </div>
+              )}
+
+              {exportSummary && (
+                <div className="draft-card">
+                  <strong>导出完成</strong>
+                  <div className="muted mono">{exportSummary.outputPath}</div>
+                  <div className="field-row">
+                    <span>编码器：{exportSummary.usedEncoder}</span>
+                    <span>
+                      {(exportSummary.fileSizeBytes / 1024 / 1024).toFixed(2)} MB ·{" "}
+                      {(exportSummary.elapsedMs / 1000).toFixed(1)}s
+                    </span>
+                  </div>
+                  <button
+                    className="btn-xs primary"
+                    onClick={() =>
+                      desktopBridge.revealInFileManager(exportSummary.outputPath).catch(() => {})
+                    }
+                  >
+                    在 Finder 中显示
+                  </button>
+                </div>
+              )}
+
+              <div className="header-actions">
+                <button
+                  className="btn-xs primary"
+                  disabled={exporting}
+                  onClick={handleStartExport}
+                >
+                  {exporting ? "正在 GPU 合成导出…" : "选择位置并开始导出"}
+                </button>
+                {exporting && (
+                  <button
+                    className="btn-xs danger"
+                    onClick={() => desktopBridge.cancelExport().catch(() => {})}
+                  >
+                    取消导出
+                  </button>
+                )}
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {showSettingsModal && (
+        <div className="modal-backdrop" onClick={() => setShowSettingsModal(false)}>
+          <div className="modal-card settings-modal" onClick={(e) => e.stopPropagation()}>
+            <div className="panel-header">
+              <span>⚙ 设置</span>
+              <button className="btn-xs" onClick={() => setShowSettingsModal(false)}>
+                关闭
+              </button>
+            </div>
+            <div className="settings-layout">
+              <nav className="settings-sidebar" aria-label="设置分类">
+                <button
+                  type="button"
+                  className={`settings-nav-item ${settingsTab === "asr" ? "active" : ""}`}
+                  onClick={() => handleSwitchSettingsTab("asr")}
+                >
+                  <span>🎙 ASR 语音转写</span>
+                  <span className="settings-nav-badge">
+                    {asrSettings.provider === "cloud" ? "云端" : "本地"}
+                  </span>
+                </button>
+                <button
+                  type="button"
+                  className={`settings-nav-item ${settingsTab === "mcp" ? "active" : ""}`}
+                  onClick={() => handleSwitchSettingsTab("mcp")}
+                >
+                  <span>🔌 MCP 连接</span>
+                </button>
+                <button
+                  type="button"
+                  className={`settings-nav-item ${settingsTab === "system" ? "active" : ""}`}
+                  onClick={() => handleSwitchSettingsTab("system")}
+                >
+                  <span>🖥 系统与硬件</span>
+                </button>
+              </nav>
+
+              <div className="settings-content">
+                {settingsTab === "asr" && (
+                  <div className="mcp-modal-body">
+                    <div className="settings-section-head">
+                      <strong>ASR 语音转写引擎</strong>
+                      <span className="muted">素材转写与 AI 语义粗剪共用此配置</span>
+                    </div>
+
+                    <div className="asr-mode-tabs">
+                      <button
+                        type="button"
+                        className={`asr-tab-btn ${asrDraft.provider === "local" ? "active" : ""}`}
+                        onClick={() => setAsrDraft((p) => ({ ...p, provider: "local" }))}
+                      >
+                        <strong>本地离线模型</strong>
+                        <span>whisper.cpp · Metal GPU · 零费用</span>
+                      </button>
+                      <button
+                        type="button"
+                        className={`asr-tab-btn ${asrDraft.provider === "cloud" ? "active" : ""}`}
+                        onClick={() => setAsrDraft((p) => ({ ...p, provider: "cloud" }))}
+                      >
+                        <strong>云端 ASR 模型</strong>
+                        <span>硅基流动 SenseVoice / Groq / OpenAI</span>
+                      </button>
+                    </div>
+
+                    <div className="field-group">
+                      <label>默认识别语言</label>
+                      <select
+                        className="project-select"
+                        value={asrDraft.language}
+                        onChange={(e) => setAsrDraft((p) => ({ ...p, language: e.target.value }))}
+                      >
+                        <option value="zh">中文（推荐口播）</option>
+                        <option value="auto">自动识别（多语种）</option>
+                        <option value="en">英文 (English)</option>
+                      </select>
+                    </div>
+
+                    {asrDraft.provider === "local" ? (
+                      <div className="asr-section-box">
+                        <dl className="diag-kv">
+                          <dt>whisper-cli 状态</dt>
+                          <dd className="mono">
+                            {asrStatus?.whisperBin ??
+                              "未安装（可运行 node scripts/sync-whisper-cli.mjs 构建）"}
+                          </dd>
+                          <dt>模型目录</dt>
+                          <dd className="mono">{asrStatus?.modelsDir ?? "~/.opencut/models"}</dd>
+                          <dt>就绪状态</dt>
+                          <dd>
+                            {asrStatus?.ready
+                              ? `已就绪（${asrStatus.backendHint}，检测到 ${asrStatus.availableModels.length} 个模型）`
+                              : asrStatus?.setupHint ?? "尚未检测到本地 GGML 模型"}
+                          </dd>
+                        </dl>
+                        {asrStatus && asrStatus.availableModels.length > 0 && (
+                          <div className="field-group">
+                            <label>选择本地 GGML 模型</label>
+                            <select
+                              className="project-select"
+                              value={asrDraft.localModelPath ?? asrStatus.availableModels[0] ?? ""}
+                              onChange={(e) =>
+                                setAsrDraft((p) => ({
+                                  ...p,
+                                  localModelPath: e.target.value || null,
+                                }))
+                              }
+                            >
+                              {asrStatus.availableModels.map((m) => (
+                                <option key={m} value={m}>
+                                  {m.split("/").pop()}
+                                </option>
+                              ))}
+                            </select>
+                          </div>
+                        )}
+                      </div>
+                    ) : (
+                      <div className="asr-section-box">
+                        <div className="field-group">
+                          <label>快捷服务商预设（OpenAI 兼容接口）</label>
+                          <div className="asr-preset-row">
+                            <button
+                              type="button"
+                              className={`btn-xs ${
+                                asrDraft.cloudPreset === "siliconflow" ? "active" : ""
+                              }`}
+                              onClick={() => applyCloudAsrPreset("siliconflow")}
+                            >
+                              硅基流动 SenseVoice（国内直连·语音段对齐）
+                            </button>
+                            <button
+                              type="button"
+                              className={`btn-xs ${asrDraft.cloudPreset === "groq" ? "active" : ""}`}
+                              onClick={() => applyCloudAsrPreset("groq")}
+                            >
+                              Groq Whisper Turbo（推荐·原生词级时间戳）
+                            </button>
+                            <button
+                              type="button"
+                              className={`btn-xs ${
+                                asrDraft.cloudPreset === "openai" ? "active" : ""
+                              }`}
+                              onClick={() => applyCloudAsrPreset("openai")}
+                            >
+                              OpenAI Whisper
+                            </button>
+                            <button
+                              type="button"
+                              className={`btn-xs ${
+                                asrDraft.cloudPreset === "custom" ? "active" : ""
+                              }`}
+                              onClick={() => applyCloudAsrPreset("custom")}
+                            >
+                              自定义
+                            </button>
+                          </div>
+                        </div>
+                        <div className="field-group">
+                          <label>API Base URL</label>
+                          <input
+                            className="text-input mono"
+                            value={asrDraft.cloudBaseUrl}
+                            onChange={(e) =>
+                              setAsrDraft((p) => ({ ...p, cloudBaseUrl: e.target.value }))
+                            }
+                            placeholder="https://api.groq.com/openai/v1"
+                          />
+                        </div>
+                        <div className="field-group">
+                          <label>ASR 模型名</label>
+                          <input
+                            className="text-input mono"
+                            value={asrDraft.cloudModel}
+                            onChange={(e) =>
+                              setAsrDraft((p) => ({ ...p, cloudModel: e.target.value }))
+                            }
+                            placeholder="whisper-large-v3-turbo / FunAudioLLM/SenseVoiceSmall"
+                          />
+                        </div>
+                        <div className="field-group">
+                          <label>API Key（仅保存在本机 SQLite）</label>
+                          <div className="asr-key-row">
+                            <input
+                              className="text-input mono"
+                              type={showAsrApiKey ? "text" : "password"}
+                              value={asrDraft.cloudApiKey}
+                              onChange={(e) =>
+                                setAsrDraft((p) => ({ ...p, cloudApiKey: e.target.value }))
+                              }
+                              placeholder="sk-..."
+                            />
+                            <button
+                              type="button"
+                              className="btn-xs"
+                              onClick={() => setShowAsrApiKey((v) => !v)}
+                            >
+                              {showAsrApiKey ? "隐藏" : "显示"}
+                            </button>
+                          </div>
+                        </div>
+                      </div>
+                    )}
+
+                    <div className="asr-modal-actions">
+                      <button
+                        type="button"
+                        className="btn-xs primary"
+                        disabled={savingAsr}
+                        onClick={handleSaveAsrSettings}
+                      >
+                        {savingAsr ? "保存中…" : "保存并立即生效"}
+                      </button>
+                    </div>
+                  </div>
+                )}
+
+                {settingsTab === "mcp" && (
+                  <div className="mcp-modal-body">
+                    <div className="settings-section-head">
+                      <strong>本地 MCP Server 连接信息</strong>
+                      <span className="muted">支持 Codex / Antigravity 自动链接与外部客户端接入</span>
+                    </div>
+                    {mcpInfo ? (
+                      <>
+                        <dl className="diag-kv">
+                          <dt>Streamable HTTP</dt>
+                          <dd className="mono">{mcpInfo.endpoint}</dd>
+                          <dt>Bearer Token</dt>
+                          <dd className="mono">{mcpInfo.token}</dd>
+                          <dt>Stdio 桥接</dt>
+                          <dd className="mono">cargo run -p opencut-cli -- mcp</dd>
+                        </dl>
+                        <pre className="mcp-code mono">{mcpInfo.claudeCodeSnippet}</pre>
+                        <div className="asr-modal-actions">
+                          <button
+                            className="btn-xs primary"
+                            onClick={() => {
+                              navigator.clipboard?.writeText(mcpInfo.claudeCodeSnippet);
+                              setStatusMessage("已复制 MCP 配置 JSON");
+                            }}
+                          >
+                            复制 MCP 配置 JSON
+                          </button>
+                        </div>
+                      </>
+                    ) : (
+                      <p className="muted">
+                        {isTauriRuntime()
+                          ? "正在获取本地 MCP 服务信息…"
+                          : "浏览器模式下未启动内嵌 MCP Server"}
+                      </p>
+                    )}
+                  </div>
+                )}
+
+                {settingsTab === "system" && (
+                  <div className="mcp-modal-body">
+                    <div className="settings-section-head">
+                      <strong>Rust / PAL / wgpu 硬件与运行环境诊断</strong>
+                      <span className="muted">本地 GPU 合成、硬件编解码与数据目录状态</span>
+                    </div>
+                    {diag ? (
+                      <dl className="diag-kv">
+                        <dt>GPU 适配器</dt>
+                        <dd>
+                          {diag.gpu ? `${diag.gpu.name} (${diag.gpu.backend})` : diag.gpuError}
+                        </dd>
+                        <dt>最大 2D 纹理</dt>
+                        <dd>{diag.gpu?.maxTextureDimension2d ?? "--"} px</dd>
+                        <dt>平台与核心</dt>
+                        <dd>
+                          {diag.hardware.os}/{diag.hardware.arch} · {diag.hardware.cpuCores} 核
+                        </dd>
+                        <dt>硬件编解码</dt>
+                        <dd>
+                          {diag.preferredH264Encoder} / {diag.preferredHevcEncoder}
+                        </dd>
+                        <dt>FFmpeg</dt>
+                        <dd>{diag.ffmpegVersion ?? "未检测"}</dd>
+                        <dt>SQLite 数据目录</dt>
+                        <dd className="mono">{diag.paths.dataDir}</dd>
+                        <dt>本地 Whisper ASR</dt>
+                        <dd>
+                          {asrStatus
+                            ? asrStatus.ready
+                              ? `已就绪 (${asrStatus.backendHint}) · ${asrStatus.availableModels.length} 个模型`
+                              : asrStatus.setupHint ?? "未配置"
+                            : "检测中…"}
+                        </dd>
+                      </dl>
+                    ) : (
+                      <p className="muted">
+                        {isTauriRuntime() ? "正在探测本机硬件…" : "浏览器预览模式无法探测原生硬件"}
+                      </p>
+                    )}
+                  </div>
+                )}
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}

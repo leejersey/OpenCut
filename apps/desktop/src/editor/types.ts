@@ -1,0 +1,198 @@
+export const PROJECT_DOC_VERSION = 3;
+
+export type TrackKind = "video" | "audio" | "caption";
+export type MediaKind = "video" | "audio" | "image" | "motion-graphic" | "subtitle";
+export type ClipKind =
+  | "video"
+  | "audio"
+  | "image"
+  | "text"
+  | "solid"
+  | "motion-graphic"
+  | "sequence";
+
+export interface ProjectSummary {
+  id: string;
+  name: string;
+  revision: number;
+  updatedAt: string;
+  timelineCount: number;
+  assetCount: number;
+}
+
+export interface TrackFlags {
+  kind: TrackKind;
+  hidden: boolean;
+  muted: boolean;
+  locked: boolean;
+  collapsed: boolean;
+}
+
+export interface MediaAsset {
+  id: string;
+  kind: MediaKind;
+  name: string;
+  src: string;
+  originalFilePath?: string | null;
+  durationSec?: number | null;
+  width?: number | null;
+  height?: number | null;
+  fps?: number | null;
+  sourceContentHash?: string | null;
+}
+
+export interface ClipTransform {
+  x: number;
+  y: number;
+  scaleX: number;
+  scaleY: number;
+  rotation: number;
+  opacity: number;
+}
+
+export interface ClipFilters {
+  brightness: number;
+  contrast: number;
+  saturation: number;
+  blur: number;
+}
+
+export interface TimelineItem {
+  id: string;
+  kind: ClipKind;
+  trackId: string;
+  startFrame: number;
+  durationInFrames: number;
+  srcInFrame: number;
+  playbackRate: number;
+  sourceAssetId?: string | null;
+  text?: string | null;
+  transform: ClipTransform;
+  filters: ClipFilters;
+  volume: number;
+  fadeInFrames: number;
+  fadeOutFrames: number;
+  disabled?: boolean;
+  label?: string | null;
+}
+
+export interface TransitionItem {
+  id: string;
+  type: string;
+  durationInFrames: number;
+  outgoingItemId: string;
+  incomingItemId: string;
+  trackId: string;
+  enabled: boolean;
+}
+
+export interface MarkerItem {
+  id: string;
+  fromFrame: number;
+  durationFrames: number;
+  label: string;
+  color?: string | null;
+}
+
+export interface Timeline {
+  id: string;
+  name: string;
+  order: number;
+  fps: number;
+  width: number;
+  height: number;
+  trackOrder: string[];
+  tracks: Record<string, TrackFlags>;
+  items: TimelineItem[];
+  transitions: TransitionItem[];
+  markers: MarkerItem[];
+  captionsHidden: boolean;
+  selectedId?: string | null;
+  selectedIds: string[];
+}
+
+export interface ProjectDoc {
+  version: number;
+  id: string;
+  name: string;
+  revision: number;
+  createdAt: string;
+  updatedAt: string;
+  activeTimelineId: string;
+  assets: MediaAsset[];
+  timelines: Timeline[];
+}
+
+export function defaultClipTransform(): ClipTransform {
+  return { x: 0, y: 0, scaleX: 1, scaleY: 1, rotation: 0, opacity: 1 };
+}
+
+export function defaultClipFilters(): ClipFilters {
+  return { brightness: 1, contrast: 1, saturation: 1, blur: 0 };
+}
+
+export function getActiveTimeline(doc: ProjectDoc): Timeline {
+  return (
+    doc.timelines.find((t) => t.id === doc.activeTimelineId) ?? doc.timelines[0]
+  );
+}
+
+export function getTimelineEndFrame(tl: Timeline): number {
+  let end = 0;
+  for (const item of tl.items) {
+    end = Math.max(end, item.startFrame + item.durationInFrames);
+  }
+  return end;
+}
+
+export function formatTimecode(frame: number, fps: number): string {
+  const safeFps = Math.max(1, Math.round(fps));
+  const clamped = Math.max(0, Math.floor(frame));
+  const ff = clamped % safeFps;
+  const totalSec = Math.floor(clamped / safeFps);
+  const ss = totalSec % 60;
+  const mm = Math.floor(totalSec / 60) % 60;
+  const hh = Math.floor(totalSec / 3600);
+  const pad = (n: number) => String(n).padStart(2, "0");
+  return `${pad(hh)}:${pad(mm)}:${pad(ss)}:${pad(ff)}`;
+}
+
+export function createLocalProjectDoc(name = "未命名工程"): ProjectDoc {
+  const now = new Date().toISOString();
+  const id = `proj_${crypto.randomUUID().replace(/-/g, "")}`;
+  const tlId = `tl_${crypto.randomUUID().replace(/-/g, "")}`;
+  return {
+    version: PROJECT_DOC_VERSION,
+    id,
+    name,
+    revision: 1,
+    createdAt: now,
+    updatedAt: now,
+    activeTimelineId: tlId,
+    assets: [],
+    timelines: [
+      {
+        id: tlId,
+        name: "主时间轴",
+        order: 0,
+        fps: 30,
+        width: 1920,
+        height: 1080,
+        trackOrder: ["C1", "V2", "V1", "A1", "A2"],
+        tracks: {
+          C1: { kind: "caption", hidden: false, muted: false, locked: false, collapsed: false },
+          V2: { kind: "video", hidden: false, muted: false, locked: false, collapsed: false },
+          V1: { kind: "video", hidden: false, muted: false, locked: false, collapsed: false },
+          A1: { kind: "audio", hidden: false, muted: false, locked: false, collapsed: false },
+          A2: { kind: "audio", hidden: false, muted: false, locked: false, collapsed: false },
+        },
+        items: [],
+        transitions: [],
+        markers: [],
+        captionsHidden: false,
+        selectedId: null,
+        selectedIds: [],
+      },
+    ],
+  };
+}

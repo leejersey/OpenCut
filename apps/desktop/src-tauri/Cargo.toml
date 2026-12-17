@@ -1,0 +1,35 @@
+[package]
+name = "opencut-desktop"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+name = "opencut_desktop_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+axum.workspace = true
+base64.workspace = true
+chrono.workspace = true
+opencut-core.workspace = true
+opencut-export.workspace = true
+opencut-gpu-engine.workspace = true
+opencut-inference.workspace = true
+opencut-mcp-server.workspace = true
+opencut-media-io.workspace = true
+opencut-pal.workspace = true
+opencut-storage.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tauri.workspace = true
+tauri-plugin-dialog.workspace = true
+tauri-plugin-opener.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+uuid.workspace = true

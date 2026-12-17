@@ -1,0 +1,283 @@
+//! 媒体 I/O 层（FFmpeg 探针、帧解码、PCM 提取、波形与缩略图 LRU 衍生缓存）
+
+pub mod cache;
+pub mod decode;
+
+pub use cache::DerivativeCache;
+pub use decode::{
+    compute_waveform_peaks, decode_frame_rgba, detect_audio_silences, encode_rgba_to_png,
+    extract_pcm_f32, parse_silencedetect_output, RgbaFrame, SilenceDetectionReport, TimeRangeSec,
+};
+
+use opencut_core::{MediaAsset, MediaKind};
+use serde::{Deserialize, Serialize};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use thiserror::Error;
+
+#[derive(Debug, Error)]
+pub enum MediaIoError {
+    #[error("FFmpeg / FFprobe 执行失败: {0}")]
+    Process(String),
+    #[error("IO 错误: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("解析媒体元数据失败: {0}")]
+    Parse(String),
+}
+
+pub type MediaIoResult<T> = Result<T, MediaIoError>;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MediaProbeInfo {
+    pub duration_sec: Option<f64>,
+    pub width: Option<u32>,
+    pub height: Option<u32>,
+    pub fps: Option<f64>,
+    pub has_video: bool,
+    pub has_audio: bool,
+    pub video_codec: Option<String>,
+    pub audio_codec: Option<String>,
+}
+
+/// 解析本机 ffmpeg / ffprobe 可执行文件路径（兼容 macOS 打包 .app 受限 PATH）
+pub fn resolve_media_binary(name: &str, env_var: &str) -> PathBuf {
+    if let Ok(explicit) = std::env::var(env_var) {
+        let p = PathBuf::from(explicit.trim());
+        if p.is_file() {
+            return p;
+        }
+    }
+    let candidates = [
+        PathBuf::from(format!("/opt/homebrew/bin/{name}")),
+        PathBuf::from(format!("/usr/local/bin/{name}")),
+        PathBuf::from(format!("/usr/bin/{name}")),
+    ];
+    for c in candidates {
+        if c.is_file() {
+            return c;
+        }
+    }
+    PathBuf::from(name)
+}
+
+pub fn resolve_ffmpeg_bin() -> PathBuf {
+    resolve_media_binary("ffmpeg", "OPENCUT_FFMPEG_BIN")
+}
+
+pub fn resolve_ffprobe_bin() -> PathBuf {
+    resolve_media_binary("ffprobe", "OPENCUT_FFPROBE_BIN")
+}
+
+/// 检查本机 ffmpeg 可用性与版本首行
+pub fn detect_ffmpeg_version() -> MediaIoResult<String> {
+    let output = Command::new(resolve_ffmpeg_bin()).arg("-version").output()?;
+    if !output.status.success() {
+        return Err(MediaIoError::Process("ffmpeg 返回非零退出码".into()));
+    }
+    let text = String::from_utf8_lossy(&output.stdout);
+    Ok(text.lines().next().unwrap_or("ffmpeg").to_string())
+}
+
+/// 探测媒体文件基础元数据（一期 Phase 2 扩展至完整帧率/时码/流解析）
+pub fn probe_media_file(path: &Path) -> MediaIoResult<MediaProbeInfo> {
+    let output = Command::new(resolve_ffprobe_bin())
+        .args([
+            "-v",
+            "error",
+            "-print_format",
+            "json",
+            "-show_format",
+            "-show_streams",
+        ])
+        .arg(path)
+        .output()?;
+
+    if !output.status.success() {
+        return Err(MediaIoError::Process(
+            String::from_utf8_lossy(&output.stderr).to_string(),
+        ));
+    }
+
+    let v: serde_json::Value =
+        serde_json::from_slice(&output.stdout).map_err(|e| MediaIoError::Parse(e.to_string()))?;
+
+    let duration_sec = v["format"]["duration"]
+        .as_str()
+        .and_then(|s| s.parse::<f64>().ok());
+
+    let mut info = MediaProbeInfo {
+        duration_sec,
+        width: None,
+        height: None,
+        fps: None,
+        has_video: false,
+        has_audio: false,
+        video_codec: None,
+        audio_codec: None,
+    };
+
+    if let Some(streams) = v["streams"].as_array() {
+        for s in streams {
+            match s["codec_type"].as_str() {
+                Some("video") if !info.has_video => {
+                    info.has_video = true;
+                    info.width = s["width"].as_u64().map(|n| n as u32);
+                    info.height = s["height"].as_u64().map(|n| n as u32);
+                    info.video_codec = s["codec_name"].as_str().map(str::to_string);
+                    info.fps = parse_rational_fps(s["avg_frame_rate"].as_str());
+                }
+                Some("audio") if !info.has_audio => {
+                    info.has_audio = true;
+                    info.audio_codec = s["codec_name"].as_str().map(str::to_string);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    Ok(info)
+}
+
+fn parse_rational_fps(raw: Option<&str>) -> Option<f64> {
+    let raw = raw?;
+    let (num, den) = raw.split_once('/')?;
+    let n: f64 = num.parse().ok()?;
+    let d: f64 = den.parse().ok()?;
+    if d > 0.0 && n > 0.0 {
+        Some(n / d)
+    } else {
+        None
+    }
+}
+
+/// 根据文件扩展名推断基础媒体类型
+pub fn infer_media_kind(path: &Path) -> Option<MediaKind> {
+    let ext = path.extension()?.to_str()?.to_ascii_lowercase();
+    match ext.as_str() {
+        "mp4" | "mov" | "mkv" | "webm" | "m4v" | "avi" => Some(MediaKind::Video),
+        "mp3" | "wav" | "aac" | "m4a" | "flac" | "ogg" => Some(MediaKind::Audio),
+        "png" | "jpg" | "jpeg" | "webp" | "gif" | "bmp" => Some(MediaKind::Image),
+        "srt" | "vtt" | "ass" => Some(MediaKind::Subtitle),
+        _ => None,
+    }
+}
+
+/// 零拷贝注册本地媒体文件：仅探针读取元数据，不复制原始大文件
+pub fn register_local_media(path: &Path) -> MediaIoResult<MediaAsset> {
+    if !path.exists() {
+        return Err(MediaIoError::Io(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            format!("媒体文件不存在: {}", path.display()),
+        )));
+    }
+    let canonical = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    let name = canonical
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("未命名素材")
+        .to_string();
+
+    let inferred = infer_media_kind(&canonical);
+    let probe = probe_media_file(&canonical).ok();
+
+    let kind = inferred.unwrap_or_else(|| {
+        if let Some(ref p) = probe {
+            if p.has_video {
+                MediaKind::Video
+            } else if p.has_audio {
+                MediaKind::Audio
+            } else {
+                MediaKind::Image
+            }
+        } else {
+            MediaKind::Video
+        }
+    });
+
+    let abs_str = canonical.to_string_lossy().to_string();
+    Ok(MediaAsset {
+        id: format!("asset_{}", uuid::Uuid::new_v4().simple()),
+        kind,
+        name,
+        src: abs_str.clone(),
+        original_file_path: Some(abs_str),
+        duration_sec: match kind {
+            MediaKind::Image => Some(5.0),
+            _ => probe.as_ref().and_then(|p| p.duration_sec),
+        },
+        width: probe.as_ref().and_then(|p| p.width),
+        height: probe.as_ref().and_then(|p| p.height),
+        fps: match kind {
+            MediaKind::Video => probe.as_ref().and_then(|p| p.fps),
+            _ => None,
+        },
+        source_content_hash: None,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn register_local_media_probes_generated_mp4() {
+        let tmp = std::env::temp_dir().join(format!(
+            "opencut_probe_test_{}.mp4",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let status = Command::new("ffmpeg")
+            .args([
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=c=blue:s=320x180:d=1.5:r=30",
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=frequency=440:duration=1.5",
+                "-c:v",
+                "libx264",
+                "-pix_fmt",
+                "yuv420p",
+                "-c:a",
+                "aac",
+                "-shortest",
+            ])
+            .arg(&tmp)
+            .output()
+            .expect("spawn ffmpeg");
+        assert!(status.status.success(), "ffmpeg failed to synthesize sample mp4");
+
+        let asset = register_local_media(&tmp).expect("register local media");
+        let frame = decode_frame_rgba(&tmp, 0.2, 160, 90).expect("decode rgba frame");
+        let png_bytes = encode_rgba_to_png(&frame).expect("encode png");
+        let peaks = compute_waveform_peaks(&tmp, 32).expect("waveform peaks");
+
+        let cache_dir = std::env::temp_dir().join(format!(
+            "opencut_cache_test_{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let cache = DerivativeCache::new(cache_dir.clone()).expect("init cache");
+        let thumb_path = cache
+            .get_or_build_thumbnail(&tmp, 0.2, 160, 90)
+            .expect("thumbnail cache");
+        assert!(thumb_path.exists());
+        let cached_peaks = cache.get_or_build_waveform(&tmp, 32).expect("waveform cache");
+        assert_eq!(cached_peaks.len(), 32);
+
+        let _ = std::fs::remove_file(&tmp);
+        let _ = std::fs::remove_dir_all(&cache_dir);
+
+        assert_eq!(asset.kind, MediaKind::Video);
+        assert_eq!(asset.width, Some(320));
+        assert_eq!(asset.height, Some(180));
+        assert_eq!(frame.data.len(), 160 * 90 * 4);
+        assert!(png_bytes.starts_with(&[137, 80, 78, 71]));
+        assert_eq!(peaks.len(), 32);
+        assert!(peaks.iter().any(|&p| p > 0.5));
+        assert!(asset.duration_sec.unwrap_or(0.0) >= 1.3);
+        assert!(asset.fps.unwrap_or(0.0) >= 29.0);
+    }
+}

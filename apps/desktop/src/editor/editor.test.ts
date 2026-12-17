@@ -1,0 +1,248 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import { makeDraft } from "./commands.ts";
+import { createEditorHistory, historyReduce } from "./reducer.ts";
+import { findAdjacentEditPoint } from "./shortcuts.ts";
+import { collectTimelineSnapPoints, snapMoveRange } from "./snap.ts";
+import {
+  createLocalProjectDoc,
+  formatTimecode,
+  getActiveTimeline,
+  type MediaAsset,
+} from "./types.ts";
+
+const sampleVideo: MediaAsset = {
+  id: "asset_v1",
+  kind: "video",
+  name: "talking_head.mp4",
+  src: "/tmp/talking_head.mp4",
+  originalFilePath: "/tmp/talking_head.mp4",
+  durationSec: 10,
+  width: 1920,
+  height: 1080,
+  fps: 30,
+};
+
+test("split preserves srcInFrame and duration across playbackRate", () => {
+  const base = createLocalProjectDoc("测试切分");
+  const draft = makeDraft(base);
+  const clip = draft.addAssetToTimeline(sampleVideo, { trackId: "V1", startFrame: 0 });
+  draft.dispatch({ type: "item.update", itemId: clip.id, patch: { playbackRate: 2 } });
+  draft.dispatch({
+    type: "item.split",
+    itemId: clip.id,
+    splitFrame: 90,
+    rightItemId: "clip_right",
+  });
+
+  const tl = getActiveTimeline(draft.doc);
+  assert.equal(tl.items.length, 2);
+  assert.equal(tl.items[0].durationInFrames, 90);
+  assert.equal(tl.items[1].id, "clip_right");
+  assert.equal(tl.items[1].startFrame, 90);
+  assert.equal(tl.items[1].durationInFrames, 210);
+  assert.equal(tl.items[1].srcInFrame, 180);
+});
+
+test("trimLeft updates srcInFrame and refuses negative source frame", () => {
+  const base = createLocalProjectDoc("测试修剪");
+  const draft = makeDraft(base);
+  const clip = draft.addAssetToTimeline(sampleVideo, { trackId: "V1", startFrame: 30 });
+  draft.dispatch({ type: "item.trimLeft", itemId: clip.id, newStartFrame: 60 });
+
+  let tl = getActiveTimeline(draft.doc);
+  assert.equal(tl.items[0].startFrame, 60);
+  assert.equal(tl.items[0].srcInFrame, 30);
+  assert.equal(tl.items[0].durationInFrames, 270);
+
+  // 向左拖过初始入点 30 帧，应自动停在 30（srcInFrame = 0）
+  draft.dispatch({ type: "item.trimLeft", itemId: clip.id, newStartFrame: 5 });
+  tl = getActiveTimeline(draft.doc);
+  assert.equal(tl.items[0].startFrame, 30);
+  assert.equal(tl.items[0].srcInFrame, 0);
+});
+
+test("history gesture merges continuous drag into a single undo step", () => {
+  const base = createLocalProjectDoc("测试手势历史");
+  const draft = makeDraft(base);
+  const clip = draft.addAssetToTimeline(sampleVideo, { trackId: "V1", startFrame: 0 });
+  const initialDoc = draft.doc;
+
+  let h = createEditorHistory(initialDoc);
+  h = historyReduce(h, { type: "history.beginGesture" });
+  h = historyReduce(h, { type: "item.move", itemId: clip.id, startFrame: 15 });
+  h = historyReduce(h, { type: "item.move", itemId: clip.id, startFrame: 42 });
+  h = historyReduce(h, { type: "item.move", itemId: clip.id, startFrame: 120 });
+  h = historyReduce(h, { type: "history.endGesture" });
+
+  assert.equal(h.past.length, 1);
+  assert.equal(getActiveTimeline(h.present).items[0].startFrame, 120);
+
+  h = historyReduce(h, { type: "undo" });
+  assert.equal(getActiveTimeline(h.present).items[0].startFrame, 0);
+  assert.equal(h.future.length, 1);
+
+  h = historyReduce(h, { type: "redo" });
+  assert.equal(getActiveTimeline(h.present).items[0].startFrame, 120);
+});
+
+test("snap prefers playhead and snaps clip edges cleanly", () => {
+  const base = createLocalProjectDoc("测试吸附");
+  const draft = makeDraft(base);
+  draft.addAssetToTimeline(sampleVideo, { trackId: "V1", startFrame: 0 });
+  const tl = getActiveTimeline(draft.doc);
+
+  const points = collectTimelineSnapPoints(tl, { playheadFrame: 150 });
+  const hitPlayhead = snapMoveRange(points, 146, 60, 8);
+  assert.equal(hitPlayhead.frame, 150);
+  assert.equal(hitPlayhead.snappedTo?.type, "playhead");
+
+  // 片段右边缘吸附到现有片段末端 300 帧
+  const hitEnd = snapMoveRange(points, 243, 60, 8);
+  assert.equal(hitEnd.frame, 240);
+  assert.equal(hitEnd.guideFrame, 300);
+});
+
+test("draft commit replays atomically as single undoable batch", () => {
+  const base = createLocalProjectDoc("测试 Draft 原子回放");
+  const draft = makeDraft(base);
+  const clip = draft.addAssetToTimeline(sampleVideo, { trackId: "V1", startFrame: 0 });
+  draft.splitAt(clip.id, 120);
+  const committed = draft.commit();
+
+  let h = createEditorHistory(base);
+  h = historyReduce(h, { type: "batch", actions: committed.actions });
+  assert.equal(h.past.length, 1);
+  assert.equal(getActiveTimeline(h.present).items.length, 2);
+
+  h = historyReduce(h, { type: "undo" });
+  assert.equal(getActiveTimeline(h.present).items.length, 0);
+  assert.equal(formatTimecode(95, 30), "00:00:03:05");
+});
+
+test("cross-track move, moveBatch, rippleDelete and paste work like a pro NLE", () => {
+  const base = createLocalProjectDoc("自由剪辑交互测试");
+  const draft = makeDraft(base);
+  const c1 = draft.addAssetToTimeline(sampleVideo, { trackId: "V1", startFrame: 0 });
+  const c2 = draft.addAssetToTimeline(sampleVideo, { trackId: "V1", startFrame: 300 });
+
+  let h = createEditorHistory(draft.doc);
+
+  // 1. 跨轨拖动到 V2（合法）与拖到 A1（非法应自动拒绝）
+  h = historyReduce(h, { type: "item.move", itemId: c1.id, startFrame: 30, trackId: "V2" });
+  assert.equal(getActiveTimeline(h.present).items.find((i) => i.id === c1.id)?.trackId, "V2");
+  h = historyReduce(h, { type: "item.move", itemId: c1.id, startFrame: 30, trackId: "A1" });
+  assert.equal(getActiveTimeline(h.present).items.find((i) => i.id === c1.id)?.trackId, "V2");
+
+  // 2. 批量移动 c1 + c2 保持相对偏移
+  h = historyReduce(h, {
+    type: "item.moveBatch",
+    moves: [
+      { itemId: c1.id, startFrame: 60, trackId: "V1" },
+      { itemId: c2.id, startFrame: 360, trackId: "V1" },
+    ],
+  });
+  let tl = getActiveTimeline(h.present);
+  assert.equal(tl.items.find((i) => i.id === c1.id)?.startFrame, 60);
+  assert.equal(tl.items.find((i) => i.id === c2.id)?.startFrame, 360);
+
+  // 3. 波纹删除 c1 后，同轨右侧 c2 自动左移 300 帧填补空隙
+  h = historyReduce(h, { type: "item.rippleDelete", itemIds: [c1.id] });
+  tl = getActiveTimeline(h.present);
+  assert.equal(tl.items.length, 1);
+  assert.equal(tl.items[0].id, c2.id);
+  assert.equal(tl.items[0].startFrame, 60);
+
+  // 4. 复制并粘贴到第 500 帧
+  h = historyReduce(h, { type: "item.paste", items: [tl.items[0]], atFrame: 500 });
+  tl = getActiveTimeline(h.present);
+  assert.equal(tl.items.length, 2);
+  assert.equal(tl.items[1].startFrame, 500);
+
+  // 5. 未选中片段时在播放头（550 帧）执行批量全轨切分（⇧⌘B）
+  h = historyReduce(h, { type: "select", itemIds: [] });
+  h = historyReduce(h, { type: "item.splitAtPlayhead", frame: 550, allTracks: true });
+  tl = getActiveTimeline(h.present);
+  assert.equal(tl.items.length, 3);
+});
+
+test("Jianying shortcuts actions: Q/W ripple trim, V toggle disabled, M markers and edit point jump", () => {
+  const base = createLocalProjectDoc("剪映功能测试");
+  const draft = makeDraft(base);
+  const c1 = draft.addAssetToTimeline(sampleVideo, { trackId: "V1", startFrame: 0 }); // 0..300
+  const c2 = draft.addAssetToTimeline(sampleVideo, { trackId: "V1", startFrame: 300 }); // 300..600
+
+  let h = createEditorHistory(draft.doc);
+
+  // Q 向左快裁（在 90 帧裁掉左侧 0..90，并波纹贴齐 c1 回 0、c2 前移到 210）
+  h = historyReduce(h, { type: "select", itemIds: [c1.id] });
+  h = historyReduce(h, { type: "item.trimToPlayheadLeft", frame: 90, ripple: true });
+  let tl = getActiveTimeline(h.present);
+  assert.equal(tl.items[0].startFrame, 0);
+  assert.equal(tl.items[0].durationInFrames, 210);
+  assert.equal(tl.items[0].srcInFrame, 90);
+  assert.equal(tl.items[1].startFrame, 210);
+
+  // W 向右快裁（在 150 帧裁掉 c1 右侧 150..210，并波纹拉近 c2 至 150）
+  h = historyReduce(h, { type: "item.trimToPlayheadRight", frame: 150, ripple: true });
+  tl = getActiveTimeline(h.present);
+  assert.equal(tl.items[0].durationInFrames, 150);
+  assert.equal(tl.items[1].startFrame, 150);
+
+  // V 启用/停用片段
+  h = historyReduce(h, { type: "item.toggleDisabled", itemIds: [c1.id] });
+  assert.equal(getActiveTimeline(h.present).items[0].disabled, true);
+  h = historyReduce(h, { type: "item.toggleDisabled", itemIds: [c1.id] });
+  assert.equal(getActiveTimeline(h.present).items[0].disabled, false);
+
+  // M 添加标记 + ↑ / ↓ 剪辑点导航
+  h = historyReduce(h, { type: "marker.add", fromFrame: 75, label: "卡点" });
+  tl = getActiveTimeline(h.present);
+  assert.equal(tl.markers.length, 1);
+  assert.equal(findAdjacentEditPoint(tl, 0, "next"), 75);
+  assert.equal(findAdjacentEditPoint(tl, 75, "next"), 150);
+  assert.equal(findAdjacentEditPoint(tl, 150, "prev"), 75);
+
+  // ⌘A 全选
+  h = historyReduce(h, { type: "selectAll" });
+  assert.equal(getActiveTimeline(h.present).selectedIds.length, 2);
+});
+
+test("external MCP edits push into undo history and revert cleanly with Cmd+Z", () => {
+  const base = createLocalProjectDoc("外部 AI 撤销测试");
+  const draft = makeDraft(base);
+  const c1 = draft.addAssetToTimeline(sampleVideo, { trackId: "V1", startFrame: 0 });
+  const beforeAi = draft.doc;
+
+  const aiDraft = makeDraft(beforeAi);
+  aiDraft.dispatch({ type: "item.split", itemId: c1.id, splitFrame: 120 });
+  const afterAi = { ...aiDraft.doc, revision: beforeAi.revision + 1 };
+
+  let h = createEditorHistory(beforeAi);
+  h = historyReduce(h, { type: "doc.applyExternal", doc: afterAi });
+  assert.equal(h.past.length, 1);
+  assert.equal(getActiveTimeline(h.present).items.length, 2);
+
+  h = historyReduce(h, { type: "undo" });
+  assert.equal(getActiveTimeline(h.present).items.length, 1);
+  assert.equal(h.future.length, 1);
+
+  h = historyReduce(h, { type: "redo" });
+  assert.equal(getActiveTimeline(h.present).items.length, 2);
+});
+
+test("tl.setFps rescales clip frames and markers proportionally from 30fps to 60fps", () => {
+  const base = createLocalProjectDoc("帧率切换测试");
+  const draft = makeDraft(base);
+  const clip = draft.addAssetToTimeline(sampleVideo, { trackId: "V1", startFrame: 30 });
+  draft.dispatch({ type: "marker.add", fromFrame: 90, label: "节点" });
+
+  let h = createEditorHistory(draft.doc);
+  h = historyReduce(h, { type: "tl.setFps", fps: 60 });
+  const tl = getActiveTimeline(h.present);
+  assert.equal(tl.fps, 60);
+  const moved = tl.items.find((i) => i.id === clip.id);
+  assert.equal(moved?.startFrame, 60);
+  assert.equal(moved?.durationInFrames, 600);
+  assert.equal(tl.markers[0].fromFrame, 180);
+});

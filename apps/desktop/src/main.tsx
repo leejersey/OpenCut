@@ -1,0 +1,79 @@
+import { Component, StrictMode, type ErrorInfo, type ReactNode } from "react";
+import { createRoot } from "react-dom/client";
+import { App } from "./App";
+import "./styles.css";
+
+interface ErrorBoundaryState {
+  error: string | null;
+}
+
+class AppErrorBoundary extends Component<{ children: ReactNode }, ErrorBoundaryState> {
+  state: ErrorBoundaryState = { error: null };
+
+  static getDerivedStateFromError(err: unknown): ErrorBoundaryState {
+    return { error: err instanceof Error ? `${err.name}: ${err.message}` : String(err) };
+  }
+
+  componentDidCatch(err: Error, info: ErrorInfo) {
+    console.error("[OpenCut ErrorBoundary]", err, info.componentStack);
+  }
+
+  render() {
+    if (this.state.error) {
+      return (
+        <div
+          style={{
+            height: "100vh",
+            background: "#0b0e14",
+            color: "#eef2ff",
+            display: "flex",
+            flexDirection: "column",
+            alignItems: "center",
+            justifyContent: "center",
+            gap: 12,
+            padding: 24,
+            fontFamily: "-apple-system, BlinkMacSystemFont, sans-serif",
+          }}
+        >
+          <h2 style={{ margin: 0, fontSize: 16 }}>OpenCut 界面发生异常</h2>
+          <pre
+            style={{
+              maxWidth: 720,
+              whiteSpace: "pre-wrap",
+              background: "#121722",
+              border: "1px solid #334155",
+              borderRadius: 8,
+              padding: 12,
+              fontSize: 12,
+              color: "#fca5a5",
+            }}
+          >
+            {this.state.error}
+          </pre>
+          <button
+            onClick={() => window.location.reload()}
+            style={{
+              background: "#6366f1",
+              color: "#fff",
+              border: 0,
+              borderRadius: 6,
+              padding: "6px 14px",
+              cursor: "pointer",
+            }}
+          >
+            重新加载界面
+          </button>
+        </div>
+      );
+    }
+    return this.props.children;
+  }
+}
+
+createRoot(document.getElementById("root")!).render(
+  <StrictMode>
+    <AppErrorBoundary>
+      <App />
+    </AppErrorBoundary>
+  </StrictMode>
+);

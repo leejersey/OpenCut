@@ -1,0 +1,24 @@
+# Rust / Cargo
+/target
+Cargo.lock
+
+# Node / Frontend
+node_modules/
+dist/
+apps/desktop/dist/
+apps/desktop/src-tauri/target/
+apps/desktop/src-tauri/gen/
+
+# Local data & secrets
+.env
+.env.local
+*.sqlite3
+*.sqlite3-wal
+*.sqlite3-shm
+.opencut/
+
+# OS & Editors
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

@@ -1,0 +1,293 @@
+//! 衍生缓存管理（缩略图、波形 JSON 与代理文件 + LRU 容量清理）
+
+use crate::decode::{compute_waveform_peaks, decode_frame_rgba, encode_rgba_to_png};
+use crate::{probe_media_file, resolve_ffmpeg_bin, MediaIoError, MediaIoResult};
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::time::UNIX_EPOCH;
+
+pub const DEFAULT_CACHE_BUDGET_BYTES: u64 = 512 * 1024 * 1024; // 512 MiB
+
+#[derive(Debug, Clone)]
+pub struct DerivativeCache {
+    root_dir: PathBuf,
+    budget_bytes: u64,
+}
+
+impl DerivativeCache {
+    pub fn new(root_dir: PathBuf) -> MediaIoResult<Self> {
+        std::fs::create_dir_all(&root_dir)?;
+        Ok(Self {
+            root_dir,
+            budget_bytes: DEFAULT_CACHE_BUDGET_BYTES,
+        })
+    }
+
+    pub fn with_budget(mut self, budget_bytes: u64) -> Self {
+        self.budget_bytes = budget_bytes;
+        self
+    }
+
+    fn cache_key(&self, path: &Path, salt: &str) -> String {
+        let mut hasher = DefaultHasher::new();
+        path.to_string_lossy().hash(&mut hasher);
+        salt.hash(&mut hasher);
+        if let Ok(meta) = std::fs::metadata(path) {
+            meta.len().hash(&mut hasher);
+            if let Ok(mtime) = meta.modified() {
+                if let Ok(dur) = mtime.duration_since(UNIX_EPOCH) {
+                    dur.as_secs().hash(&mut hasher);
+                }
+            }
+        }
+        format!("{:016x}", hasher.finish())
+    }
+
+    /// 获取或生成缓存的音频波形 Peaks
+    pub fn get_or_build_waveform(&self, path: &Path, buckets: usize) -> MediaIoResult<Vec<f32>> {
+        let key = self.cache_key(path, &format!("waveform_{buckets}"));
+        let file = self.root_dir.join(format!("{key}.json"));
+        if let Ok(raw) = std::fs::read_to_string(&file) {
+            if let Ok(peaks) = serde_json::from_str::<Vec<f32>>(&raw) {
+                return Ok(peaks);
+            }
+        }
+        let peaks = compute_waveform_peaks(path, buckets)?;
+        if let Ok(json) = serde_json::to_string(&peaks) {
+            let tmp = self.root_dir.join(format!("{key}.json.tmp"));
+            let _ = std::fs::write(&tmp, json);
+            let _ = std::fs::rename(&tmp, &file);
+        }
+        let _ = self.enforce_lru_budget();
+        Ok(peaks)
+    }
+
+    /// 获取或生成缓存的缩略图 PNG 路径
+    pub fn get_or_build_thumbnail(
+        &self,
+        path: &Path,
+        time_sec: f64,
+        width: u32,
+        height: u32,
+    ) -> MediaIoResult<PathBuf> {
+        let key = self.cache_key(path, &format!("thumb_{width}x{height}_{:.1}", time_sec));
+        let file = self.root_dir.join(format!("{key}.png"));
+        if file.exists() {
+            return Ok(file);
+        }
+        let frame = decode_frame_rgba(path, time_sec, width, height)?;
+        let png_bytes = encode_rgba_to_png(&frame)?;
+        let tmp = self.root_dir.join(format!("{key}.png.tmp"));
+        std::fs::write(&tmp, png_bytes)?;
+        std::fs::rename(&tmp, &file)?;
+        let _ = self.enforce_lru_budget();
+        Ok(file)
+    }
+
+    /// 获取或生成供 WebView 实时多轨回放的轻量 48kHz AAC 音频代理文件（.m4a, faststart）
+    pub fn get_or_build_playable_audio(&self, path: &Path) -> MediaIoResult<PathBuf> {
+        let key = self.cache_key(path, "playable_audio_aac_48k");
+        let file = self.root_dir.join(format!("{key}_audio.m4a"));
+        if file.exists() {
+            return Ok(file);
+        }
+        let tmp = self.root_dir.join(format!("{key}_audio.tmp.m4a"));
+        let file_url = format!("file:{}", path.display());
+        let output = Command::new(resolve_ffmpeg_bin())
+            .args([
+                "-v",
+                "error",
+                "-nostdin",
+                "-protocol_whitelist",
+                "file",
+                "-i",
+                &file_url,
+                "-map",
+                "0:a:0",
+                "-vn",
+                "-ac",
+                "2",
+                "-ar",
+                "48000",
+                "-c:a",
+                "aac",
+                "-b:a",
+                "192k",
+                "-movflags",
+                "+faststart",
+                "-f",
+                "mp4",
+                "-y",
+            ])
+            .arg(&tmp)
+            .output()?;
+
+        if !output.status.success() {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(MediaIoError::Process(
+                String::from_utf8_lossy(&output.stderr).to_string(),
+            ));
+        }
+
+        std::fs::rename(&tmp, &file)?;
+        let _ = self.enforce_lru_budget();
+        Ok(file)
+    }
+
+    /// 获取或生成供 macOS WKWebView (VideoToolbox) 原生硬解的 faststart MP4 播放代理（保留完整音轨）
+    ///
+    /// 优先执行 0.2s 级无损重封装（H.264 直接 copy，HEVC 补 hvc1 标签，AAC 直接 copy 否则转 AAC 192k），
+    /// 若编码不被原生硬解支持（如 VP9/AV1）则回退 VideoToolbox 硬件编码（再退 libx264 ultrafast）。
+    pub fn get_or_build_playable_video(&self, path: &Path) -> MediaIoResult<PathBuf> {
+        let key = self.cache_key(path, "playable_video_av_faststart_v2");
+        let file = self.root_dir.join(format!("{key}_video.mp4"));
+        if file.exists() {
+            return Ok(file);
+        }
+        let tmp = self.root_dir.join(format!("{key}_video.tmp.mp4"));
+        let file_url = format!("file:{}", path.display());
+        let ffmpeg = resolve_ffmpeg_bin();
+
+        let probe = probe_media_file(path).ok();
+        let video_codec = probe
+            .as_ref()
+            .and_then(|p| p.video_codec.as_deref())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let audio_codec = probe
+            .as_ref()
+            .and_then(|p| p.audio_codec.as_deref())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let has_audio = probe.as_ref().map(|p| p.has_audio).unwrap_or(false);
+
+        // 1. 若原视频已是 H.264 或 HEVC，优先无损重封装 + faststart（保留完整音轨）
+        if video_codec == "h264" || video_codec == "hevc" {
+            let mut remux = Command::new(&ffmpeg);
+            remux.args([
+                "-v",
+                "error",
+                "-nostdin",
+                "-protocol_whitelist",
+                "file",
+                "-i",
+                &file_url,
+                "-map",
+                "0:v:0",
+                "-c:v",
+                "copy",
+            ]);
+            if video_codec == "hevc" {
+                remux.args(["-tag:v", "hvc1"]);
+            }
+            if has_audio {
+                remux.args(["-map", "0:a:0?"]);
+                if audio_codec == "aac" {
+                    remux.args(["-c:a", "copy"]);
+                } else {
+                    remux.args(["-c:a", "aac", "-b:a", "192k", "-ac", "2", "-ar", "48000"]);
+                }
+            } else {
+                remux.arg("-an");
+            }
+            remux
+                .args(["-movflags", "+faststart", "-f", "mp4", "-y"])
+                .arg(&tmp);
+            if let Ok(out) = remux.output() {
+                if out.status.success() && tmp.is_file() {
+                    std::fs::rename(&tmp, &file)?;
+                    let _ = self.enforce_lru_budget();
+                    return Ok(file);
+                }
+            }
+            let _ = std::fs::remove_file(&tmp);
+        }
+
+        // 2. 硬件编码兜底（Apple VideoToolbox 极速硬编，保留原帧率、最高 1080p 与完整音轨）
+        let run_transcode = |encoder: &str| -> std::io::Result<std::process::Output> {
+            let mut cmd = Command::new(&ffmpeg);
+            cmd.args([
+                "-v",
+                "error",
+                "-nostdin",
+                "-protocol_whitelist",
+                "file",
+                "-i",
+                &file_url,
+                "-map",
+                "0:v:0",
+                "-vf",
+                "scale='min(1920,iw)':'min(1080,ih)':force_original_aspect_ratio=decrease:force_divisible_by=2",
+                "-c:v",
+                encoder,
+                "-pix_fmt",
+                "yuv420p",
+            ]);
+            if encoder == "h264_videotoolbox" {
+                cmd.args(["-b:v", "8000k"]);
+            } else {
+                cmd.args(["-preset", "ultrafast", "-crf", "22"]);
+            }
+            if has_audio {
+                cmd.args([
+                    "-map", "0:a:0?", "-c:a", "aac", "-b:a", "192k", "-ac", "2", "-ar", "48000",
+                ]);
+            } else {
+                cmd.arg("-an");
+            }
+            cmd.args(["-movflags", "+faststart", "-f", "mp4", "-y"])
+                .arg(&tmp)
+                .output()
+        };
+
+        let mut output = run_transcode("h264_videotoolbox")?;
+        if !output.status.success() {
+            let _ = std::fs::remove_file(&tmp);
+            output = run_transcode("libx264")?;
+        }
+        if !output.status.success() {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(MediaIoError::Process(
+                String::from_utf8_lossy(&output.stderr).to_string(),
+            ));
+        }
+
+        std::fs::rename(&tmp, &file)?;
+        let _ = self.enforce_lru_budget();
+        Ok(file)
+    }
+
+    /// 按最近修改时间执行 LRU 容量驱逐
+    pub fn enforce_lru_budget(&self) -> MediaIoResult<u64> {
+        let mut entries: Vec<(PathBuf, u64, std::time::SystemTime)> = Vec::new();
+        let mut total = 0_u64;
+        for entry in std::fs::read_dir(&self.root_dir)? {
+            let entry = entry?;
+            let meta = entry.metadata()?;
+            if !meta.is_file() {
+                continue;
+            }
+            let len = meta.len();
+            let modified = meta.modified().unwrap_or(UNIX_EPOCH);
+            total += len;
+            entries.push((entry.path(), len, modified));
+        }
+        if total <= self.budget_bytes {
+            return Ok(0);
+        }
+        entries.sort_by_key(|(_, _, modified)| *modified);
+        let mut evicted = 0_u64;
+        for (path, len, _) in entries {
+            if total <= self.budget_bytes {
+                break;
+            }
+            if std::fs::remove_file(&path).is_ok() {
+                total = total.saturating_sub(len);
+                evicted += len;
+            }
+        }
+        Ok(evicted)
+    }
+}

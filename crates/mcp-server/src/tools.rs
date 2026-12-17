@@ -1,0 +1,1425 @@
+//! MCP JSON-RPC 2.0 协议分发与 12 个一期核心剪辑/视觉工具实现
+
+use crate::script_editor::{
+    apply_timeline_script, build_timeline_script, clean_timeline_script, edit_captions_on_timeline,
+    find_in_transcript, read_captions_summary, validate_active_timeline,
+};
+use crate::skills::{list_skills, load_skill};
+use crate::McpServerState;
+use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
+use opencut_core::{
+    ClipFilters, ClipKind, ClipTransform, MarkerItem, MediaKind, ProjectDoc, TimelineItem,
+};
+use opencut_gpu_engine::GpuCompositor;
+use opencut_inference::{
+    transcribe_with_settings, AsrSettings, LocalTranscribeRequest, LocalTranscribeResponse,
+};
+use opencut_media_io::{encode_rgba_to_png, register_local_media};
+use serde_json::{json, Value};
+use std::path::PathBuf;
+
+pub fn tool_definitions() -> Value {
+    json!([
+        {
+            "name": "opencut_status",
+            "description": "获取 OpenCut MCP 服务状态、当前绑定的工程 ID 与本地监听端口。",
+            "inputSchema": { "type": "object", "properties": {} },
+            "annotations": { "readOnlyHint": true, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false }
+        },
+        {
+            "name": "list_projects",
+            "description": "列出本地 SQLite 中的全部 OpenCut 剪辑工程。",
+            "inputSchema": { "type": "object", "properties": {} },
+            "annotations": { "readOnlyHint": true, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false }
+        },
+        {
+            "name": "create_project",
+            "description": "创建一个新剪辑工程并设为当前 MCP 目标工程。",
+            "inputSchema": {
+                "type": "object",
+                "properties": { "name": { "type": "string" } },
+                "required": ["name"]
+            }
+        },
+        {
+            "name": "target_project",
+            "description": "切换当前 MCP 会话操作的目标工程 ID。",
+            "inputSchema": {
+                "type": "object",
+                "properties": { "projectId": { "type": "string" } },
+                "required": ["projectId"]
+            }
+        },
+        {
+            "name": "read_project",
+            "description": "读取当前目标工程的完整素材池、时间轴列表与片段状态。",
+            "inputSchema": { "type": "object", "properties": {} },
+            "annotations": { "readOnlyHint": true, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false }
+        },
+        {
+            "name": "read_timeline",
+            "description": "读取当前目标工程主时间轴的轨道、片段与转场明细。",
+            "inputSchema": { "type": "object", "properties": {} },
+            "annotations": { "readOnlyHint": true, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false }
+        },
+        {
+            "name": "import_local_media",
+            "description": "零拷贝探针注册本地视频/音频/图片文件到当前工程素材池。",
+            "inputSchema": {
+                "type": "object",
+                "properties": { "path": { "type": "string" } },
+                "required": ["path"]
+            }
+        },
+        {
+            "name": "add_clip",
+            "description": "在当前时间轴添加媒体片段或文字/字幕片段。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "kind": { "type": "string", "enum": ["video", "audio", "image", "text", "solid"] },
+                    "trackId": { "type": "string" },
+                    "startFrame": { "type": "integer" },
+                    "durationInFrames": { "type": "integer" },
+                    "sourceAssetId": { "type": "string" },
+                    "text": { "type": "string" },
+                    "label": { "type": "string" }
+                },
+                "required": ["kind", "startFrame", "durationInFrames"]
+            }
+        },
+        {
+            "name": "split_clip",
+            "description": "在指定帧切分时间轴片段（自动维护源入点 srcInFrame 与倍速）。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "itemId": { "type": "string" },
+                    "splitFrame": { "type": "integer" }
+                },
+                "required": ["itemId", "splitFrame"]
+            }
+        },
+        {
+            "name": "update_clip",
+            "description": "更新指定片段的位置、时长、文字、变换（transform）、调色（filters）、音量或淡入淡出。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "itemId": { "type": "string" },
+                    "startFrame": { "type": "integer" },
+                    "durationInFrames": { "type": "integer" },
+                    "text": { "type": "string" },
+                    "label": { "type": "string" },
+                    "volume": { "type": "number" },
+                    "fadeInFrames": { "type": "integer" },
+                    "fadeOutFrames": { "type": "integer" },
+                    "brightness": { "type": "number" },
+                    "contrast": { "type": "number" },
+                    "saturation": { "type": "number" },
+                    "x": { "type": "number" },
+                    "y": { "type": "number" },
+                    "scale": { "type": "number" },
+                    "rotation": { "type": "number" },
+                    "opacity": { "type": "number" }
+                },
+                "required": ["itemId"]
+            }
+        },
+        {
+            "name": "remove_clip",
+            "description": "从当前时间轴删除指定片段（保留原空隙）。",
+            "inputSchema": {
+                "type": "object",
+                "properties": { "itemId": { "type": "string" } },
+                "required": ["itemId"]
+            }
+        },
+        {
+            "name": "ripple_delete_clip",
+            "description": "波纹删除指定片段，并自动将同轨右侧后续片段向左前移填补空隙。",
+            "inputSchema": {
+                "type": "object",
+                "properties": { "itemId": { "type": "string" } },
+                "required": ["itemId"]
+            }
+        },
+        {
+            "name": "add_marker",
+            "description": "在指定帧添加时间轴标记（Marker），用于节奏卡点或剪辑注释。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "frame": { "type": "integer" },
+                    "label": { "type": "string" }
+                },
+                "required": ["frame"]
+            }
+        },
+        {
+            "name": "transcribe_asset_local",
+            "description": "使用用户配置的本地 GGML 模型或云端 ASR API 对工程音视频进行语音转写，将带毫秒级时间戳的逐字稿持久化缓存并写入 C1 字幕轨。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "assetId": { "type": "string", "description": "素材 ID；不传则自动取主时间轴第一个音视频素材" },
+                    "language": { "type": "string", "description": "语言代码（如 zh / en / auto），默认遵循 ASR 设置" },
+                    "force": { "type": "boolean", "description": "是否忽略缓存强制重新转写，默认 false" },
+                    "writeCaptions": { "type": "boolean", "description": "是否同步写入 C1 字幕轨，默认 true" }
+                }
+            }
+        },
+        {
+            "name": "read_transcript",
+            "description": "读取素材已缓存的 ASR 逐字稿（包含每句编号、起止秒、段间停顿 gapBeforeSec 与词级时间戳），供 AI 分析主流程、口误、重拍与气口。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "assetId": { "type": "string", "description": "素材 ID；不传则自动取主时间轴第一个音视频素材" }
+                }
+            },
+            "annotations": { "readOnlyHint": true, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false }
+        },
+        {
+            "name": "apply_transcript_cuts",
+            "description": "基于 ASR 逐字稿语义分析结果执行批量精准粗剪：传入要删除的区间 removeRangesSec 或要保留的区间 keepRangesSec（单位：源素材秒），一步完成波纹切分拼接并同步重排 C1 字幕轨（支持 ⌘Z 一键撤回）。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "itemId": { "type": "string", "description": "要粗剪的主片段 ID；不传则自动取主时间轴第一个音视频片段" },
+                    "keepRangesSec": {
+                        "type": "array",
+                        "description": "要保留的源素材时间区间列表（与 removeRangesSec 二选一）",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "startSec": { "type": "number" },
+                                "endSec": { "type": "number" },
+                                "label": { "type": "string" }
+                            },
+                            "required": ["startSec", "endSec"]
+                        }
+                    },
+                    "removeRangesSec": {
+                        "type": "array",
+                        "description": "要删掉的废话/口误/重拍/停顿时间区间列表（与 keepRangesSec 二选一）",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "startSec": { "type": "number" },
+                                "endSec": { "type": "number" }
+                            },
+                            "required": ["startSec", "endSec"]
+                        }
+                    },
+                    "padSec": { "type": "number", "description": "保留段前后缓冲余量（秒），默认 0.05" },
+                    "syncCaptions": { "type": "boolean", "description": "是否按缓存 ASR 逐字稿同步重生成与新画面严丝合缝的 C1 字幕，默认 true" }
+                }
+            }
+        },
+        {
+            "name": "read_script",
+            "description": "【推荐口播剪辑入口】将当前时间轴的活跃口播内容序列化为带段落编号（[s1]/[s2]...）和校验戳（<!-- script-stamp:... -->）的 timeline.md 脚本。支持已剪成多段的时间轴与二次精剪；编辑文本（行内 ~~删词~~、删整行、调换 [sN] 行序、修改 [silence=Ns→Ms]）后再传给 apply_script。不要手算秒数切视频。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "track": { "type": "string", "description": "可选轨道 ID（如 V1/V2/A1）；省略则自动选择含已转写口播的主轨道" },
+                    "showSilence": { "type": "boolean", "description": "是否显示可编辑的 [silence=Ns] 停顿标记，默认 false" }
+                }
+            },
+            "annotations": { "readOnlyHint": true, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false }
+        },
+        {
+            "name": "apply_script",
+            "description": "将修改后的 timeline.md 原子写回时间轴（对齐 OpenChatCut 文档式剪辑）：行内 ~~删词~~ 剪掉对应口播、删行/整行删除线删掉整段、调换 [sN] 行顺序重组结构/提 Hook、[silence=1.2s→0.3s] 压气口，自动重建多段片段并同步精准 C1 字幕（禁止改写/编造原台词）。preview=true 可干跑校验并返回 diff。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "timelineMd": { "type": "string", "description": "基于 read_script 输出修改后的完整 timeline.md 文本（保留顶部 <!-- script-stamp:... --> 注释）" },
+                    "track": { "type": "string", "description": "可选轨道 ID，与 read_script 保持一致" },
+                    "preview": { "type": "boolean", "description": "true = 仅校验并预览改动 diff，不修改工程，默认 false" },
+                    "syncCaptions": { "type": "boolean", "description": "是否同步重生成精准对齐的 C1 字幕，默认 true" },
+                    "cutPadMs": { "type": "integer", "description": "切口呼吸余量（毫秒，0~200），默认 60" }
+                },
+                "required": ["timelineMd"]
+            }
+        },
+        {
+            "name": "clean_script",
+            "description": "机械第一遍口播清理（对齐 OpenChatCut clean_script）：批量删除确定无意义语气词（呃/额/um/uh/er/ah，绝不误删「然后/所以/但是」等语义连接词）并按规则压缩长停顿气口（如 silence=\"compress:300\" 或 maxPauseSeconds=0.35），单步原子生效并同步 C1 字幕。复杂口误与重拍请在清理后重新 read_script 再用 apply_script 处理。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "track": { "type": "string", "description": "可选轨道 ID，默认自动选择主口播轨" },
+                    "only": { "type": "string", "description": "可选 \"fillers\" | \"silence\" | \"fillers,silence\"，默认 \"fillers,silence\"" },
+                    "silence": { "type": "string", "description": "停顿压缩规则：\"compress:300\" / \"range:300-800\" / \"normalize:400\" 等" },
+                    "maxPauseSeconds": { "type": "number", "description": "最大保留停顿秒数（如 0.35），与 silence 二选一" },
+                    "removeFillers": { "type": "boolean", "description": "是否删除固定无意义口癖词，默认随 only 决定" },
+                    "cutPadMs": { "type": "integer", "description": "切口呼吸余量（毫秒，0~200），默认 60" },
+                    "syncCaptions": { "type": "boolean", "description": "是否同步重生成 C1 字幕，默认 true" }
+                }
+            }
+        },
+        {
+            "name": "find_transcript",
+            "description": "按关键词在当前已剪辑时间轴中定位某句话何时说出，返回精确的时间轴帧区间（fromFrame..toFrame）与秒数，用于锚定 B-Roll、文字卡或标记。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "query": { "type": "string", "description": "要查找的台词片段" },
+                    "track": { "type": "string", "description": "可选限定轨道 ID" },
+                    "limit": { "type": "integer", "description": "最多返回命中条数，默认 10" }
+                },
+                "required": ["query"]
+            },
+            "annotations": { "readOnlyHint": true, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false }
+        },
+        {
+            "name": "read_captions",
+            "description": "读取当前时间轴 C1 字幕轨的全部字幕条目（含 itemId、时间码、字数与是否超长提示），用于字幕校对与审片。",
+            "inputSchema": { "type": "object", "properties": {} },
+            "annotations": { "readOnlyHint": true, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false }
+        },
+        {
+            "name": "edit_captions",
+            "description": "批量同步或修改 C1 字幕轨：action=\"sync_from_transcript\" 按当前已剪辑时间轴自动重生成精准对齐的字幕；action=\"update\" 批量修改指定 itemId 的错字/文案；action=\"show\"/\"hide\" 控制字幕显隐。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "action": { "type": "string", "enum": ["sync_from_transcript", "update", "show", "hide"] },
+                    "track": { "type": "string", "description": "sync_from_transcript 时可选指定口播轨道" },
+                    "updates": {
+                        "type": "array",
+                        "description": "action=update 时的批量改动列表",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "itemId": { "type": "string" },
+                                "text": { "type": "string" },
+                                "disabled": { "type": "boolean" }
+                            },
+                            "required": ["itemId"]
+                        }
+                    }
+                },
+                "required": ["action"]
+            }
+        },
+        {
+            "name": "validate_timeline",
+            "description": "【改完必调自查工具】确定性成片技术质检：检测主视频轨意外黑缝、同轨重叠、媒体文件缺失、字幕越界/超长行、残留超长气口，并返回所有跳剪切点帧号列表 jumpCutFrames 供 view_timeline_frames 视觉抽检。",
+            "inputSchema": { "type": "object", "properties": {} },
+            "annotations": { "readOnlyHint": true, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false }
+        },
+        {
+            "name": "view_timeline_frames",
+            "description": "使用 Rust wgpu GPU 合成器渲染成片画面并返回 PNG 图像，供多模态 Agent 改完自查画面、切点与字幕安全区。支持单帧 frame、批量 frames 数组（最多 6 帧）或 cuts=true 自动抽检首尾及跳剪切点两侧画面。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "frame": { "type": "integer", "description": "单帧帧号" },
+                    "frames": {
+                        "type": "array",
+                        "items": { "type": "integer" },
+                        "description": "批量帧号列表（最多 6 帧）"
+                    },
+                    "cuts": { "type": "boolean", "description": "true = 自动抽检首帧、关键跳剪切点两侧与尾帧（最多 6 帧）" },
+                    "width": { "type": "integer", "description": "渲染宽度（160~1280），默认 640" },
+                    "height": { "type": "integer", "description": "渲染高度（90~720），默认 360" }
+                }
+            },
+            "annotations": { "readOnlyHint": true, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false }
+        },
+        {
+            "name": "load_skill",
+            "description": "按 slug 加载内置或用户自定义 SKILL.md 剪辑指南；不传 slug 时列出所有可用技能。",
+            "inputSchema": {
+                "type": "object",
+                "properties": { "slug": { "type": "string" } }
+            },
+            "annotations": { "readOnlyHint": true, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false }
+        }
+    ])
+}
+
+fn format_transcript_segments_for_agent(resp: &LocalTranscribeResponse) -> Vec<Value> {
+    let mut out = Vec::with_capacity(resp.segments.len().max(resp.cues.len()));
+    let mut prev_end_ms = 0_u64;
+
+    if !resp.segments.is_empty() {
+        for (idx, seg) in resp.segments.iter().enumerate() {
+            let gap_before_sec = if seg.start_ms > prev_end_ms {
+                ((seg.start_ms - prev_end_ms) as f64 / 1000.0 * 100.0).round() / 100.0
+            } else {
+                0.0
+            };
+            prev_end_ms = prev_end_ms.max(seg.end_ms);
+            out.push(json!({
+                "index": idx + 1,
+                "startSec": ((seg.start_ms as f64) / 1000.0 * 100.0).round() / 100.0,
+                "endSec": ((seg.end_ms as f64) / 1000.0 * 100.0).round() / 100.0,
+                "gapBeforeSec": gap_before_sec,
+                "text": seg.text,
+            }));
+        }
+    } else {
+        for (idx, cue) in resp.cues.iter().enumerate() {
+            let gap_before_sec = if cue.start_ms > prev_end_ms {
+                ((cue.start_ms - prev_end_ms) as f64 / 1000.0 * 100.0).round() / 100.0
+            } else {
+                0.0
+            };
+            prev_end_ms = prev_end_ms.max(cue.end_ms);
+            out.push(json!({
+                "index": idx + 1,
+                "startSec": ((cue.start_ms as f64) / 1000.0 * 100.0).round() / 100.0,
+                "endSec": ((cue.end_ms as f64) / 1000.0 * 100.0).round() / 100.0,
+                "gapBeforeSec": gap_before_sec,
+                "text": cue.text,
+            }));
+        }
+    }
+    out
+}
+
+fn resolve_target_project_id(state: &McpServerState) -> Result<String, String> {
+    if let Some(id) = state
+        .active_project_id
+        .lock()
+        .expect("active_project_id lock")
+        .clone()
+    {
+        return Ok(id);
+    }
+    if let Ok(Some(last)) = state.store.get_kv("lastProjectId") {
+        return Ok(last);
+    }
+    let list = state.store.list_projects().map_err(|e| e.to_string())?;
+    list.first()
+        .map(|p| p.id.clone())
+        .ok_or_else(|| "当前没有可用工程，请先调用 create_project 创建工程".to_string())
+}
+
+fn load_target_doc(state: &McpServerState) -> Result<ProjectDoc, String> {
+    let id = resolve_target_project_id(state)?;
+    state
+        .store
+        .load_project(&id)
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| format!("目标工程不存在: {id}"))
+}
+
+fn save_and_notify(state: &McpServerState, doc: ProjectDoc, expected_rev: u64) -> Result<ProjectDoc, String> {
+    let saved = state
+        .store
+        .save_project(doc, Some(expected_rev))
+        .map_err(|e| e.to_string())?;
+    let _ = state.change_tx.send(saved.id.clone());
+    Ok(saved)
+}
+
+fn text_result(val: Value) -> Value {
+    json!({
+        "content": [{
+            "type": "text",
+            "text": serde_json::to_string_pretty(&val).unwrap_or_else(|_| val.to_string())
+        }]
+    })
+}
+
+fn error_result(msg: impl Into<String>) -> Value {
+    json!({
+        "isError": true,
+        "content": [{ "type": "text", "text": msg.into() }]
+    })
+}
+
+pub fn handle_tool_call(state: &McpServerState, name: &str, args: &Value) -> Value {
+    match dispatch_tool(state, name, args) {
+        Ok(res) => res,
+        Err(err) => error_result(err),
+    }
+}
+
+fn dispatch_tool(state: &McpServerState, name: &str, args: &Value) -> Result<Value, String> {
+    match name {
+        "opencut_status" => {
+            let active = resolve_target_project_id(state).ok();
+            let port = *state.bound_port.lock().expect("port lock");
+            Ok(text_result(json!({
+                "service": "opencut-mcp-server",
+                "version": env!("CARGO_PKG_VERSION"),
+                "port": port,
+                "activeProjectId": active,
+            })))
+        }
+
+        "list_projects" => {
+            let list = state.store.list_projects().map_err(|e| e.to_string())?;
+            Ok(text_result(json!({ "projects": list })))
+        }
+
+        "create_project" => {
+            let project_name = args["name"].as_str().unwrap_or("未命名工程");
+            let doc = state
+                .store
+                .create_project(project_name)
+                .map_err(|e| e.to_string())?;
+            *state.active_project_id.lock().expect("active lock") = Some(doc.id.clone());
+            let _ = state.store.set_kv("lastProjectId", &doc.id);
+            let _ = state.change_tx.send(doc.id.clone());
+            Ok(text_result(json!({ "created": doc })))
+        }
+
+        "target_project" => {
+            let id = args["projectId"]
+                .as_str()
+                .ok_or_else(|| "缺少 projectId 参数".to_string())?;
+            let exists = state
+                .store
+                .load_project(id)
+                .map_err(|e| e.to_string())?
+                .is_some();
+            if !exists {
+                return Err(format!("工程不存在: {id}"));
+            }
+            *state.active_project_id.lock().expect("active lock") = Some(id.to_string());
+            Ok(text_result(json!({ "activeProjectId": id })))
+        }
+
+        "read_project" => {
+            let doc = load_target_doc(state)?;
+            Ok(text_result(serde_json::to_value(doc).map_err(|e| e.to_string())?))
+        }
+
+        "read_timeline" => {
+            let doc = load_target_doc(state)?;
+            let tl = doc
+                .timelines
+                .iter()
+                .find(|t| t.id == doc.active_timeline_id)
+                .or_else(|| doc.timelines.first())
+                .ok_or_else(|| "工程中不存在时间轴".to_string())?;
+            Ok(text_result(serde_json::to_value(tl).map_err(|e| e.to_string())?))
+        }
+
+        "import_local_media" => {
+            let path = args["path"]
+                .as_str()
+                .ok_or_else(|| "缺少 path 参数".to_string())?;
+            let asset = register_local_media(&PathBuf::from(path)).map_err(|e| e.to_string())?;
+            let mut doc = load_target_doc(state)?;
+            let expected = doc.revision;
+            doc.assets.push(asset.clone());
+            let saved = save_and_notify(state, doc, expected)?;
+            Ok(text_result(json!({
+                "asset": asset,
+                "projectRevision": saved.revision,
+            })))
+        }
+
+        "add_clip" => {
+            let kind_str = args["kind"].as_str().unwrap_or("text");
+            let kind = match kind_str {
+                "video" => ClipKind::Video,
+                "audio" => ClipKind::Audio,
+                "image" => ClipKind::Image,
+                "solid" => ClipKind::Solid,
+                _ => ClipKind::Text,
+            };
+            let start_frame = args["startFrame"].as_i64().unwrap_or(0).max(0);
+            let duration = args["durationInFrames"].as_i64().unwrap_or(90).max(1);
+            let default_track = match kind {
+                ClipKind::Audio => "A1",
+                ClipKind::Text => "C1",
+                _ => "V1",
+            };
+            let track_id = args["trackId"].as_str().unwrap_or(default_track).to_string();
+
+            let mut doc = load_target_doc(state)?;
+            let expected = doc.revision;
+            let active_id = doc.active_timeline_id.clone();
+            let tl = doc
+                .timelines
+                .iter_mut()
+                .find(|t| t.id == active_id)
+                .ok_or_else(|| "未找到活跃时间轴".to_string())?;
+
+            let item = TimelineItem {
+                id: format!("clip_{}", uuid::Uuid::new_v4().simple()),
+                kind,
+                track_id,
+                start_frame,
+                duration_in_frames: duration,
+                src_in_frame: 0,
+                playback_rate: 1.0,
+                source_asset_id: args["sourceAssetId"].as_str().map(str::to_string),
+                text: args["text"].as_str().map(str::to_string),
+                transform: ClipTransform::default(),
+                filters: ClipFilters::default(),
+                volume: 1.0,
+                fade_in_frames: 0,
+                fade_out_frames: 0,
+                disabled: false,
+                label: args["label"]
+                    .as_str()
+                    .or_else(|| args["text"].as_str())
+                    .map(str::to_string),
+            };
+            let created_id = item.id.clone();
+            tl.items.push(item.clone());
+            tl.selected_id = Some(created_id.clone());
+            tl.selected_ids = vec![created_id];
+
+            let saved = save_and_notify(state, doc, expected)?;
+            Ok(text_result(json!({
+                "clip": item,
+                "projectRevision": saved.revision,
+            })))
+        }
+
+        "split_clip" => {
+            let item_id = args["itemId"]
+                .as_str()
+                .ok_or_else(|| "缺少 itemId 参数".to_string())?;
+            let split_frame = args["splitFrame"]
+                .as_i64()
+                .ok_or_else(|| "缺少 splitFrame 参数".to_string())?;
+
+            let mut doc = load_target_doc(state)?;
+            let expected = doc.revision;
+            let active_id = doc.active_timeline_id.clone();
+            let tl = doc
+                .timelines
+                .iter_mut()
+                .find(|t| t.id == active_id)
+                .ok_or_else(|| "未找到活跃时间轴".to_string())?;
+
+            let idx = tl
+                .items
+                .iter()
+                .position(|i| i.id == item_id)
+                .ok_or_else(|| format!("未找到片段: {item_id}"))?;
+            let item = tl.items[idx].clone();
+            let offset = split_frame - item.start_frame;
+            if offset <= 0 || offset >= item.duration_in_frames {
+                return Err(format!(
+                    "切分帧 {split_frame} 不在片段区间 ({}, {}) 内",
+                    item.start_frame,
+                    item.start_frame + item.duration_in_frames
+                ));
+            }
+
+            let right_src_in = if item.kind == ClipKind::Video || item.kind == ClipKind::Audio {
+                item.src_in_frame + ((offset as f64) * item.playback_rate).round() as i64
+            } else {
+                item.src_in_frame
+            };
+            let mut left = item.clone();
+            left.duration_in_frames = offset;
+            left.fade_out_frames = 0;
+
+            let mut right = item;
+            right.id = format!("clip_{}", uuid::Uuid::new_v4().simple());
+            right.start_frame = split_frame;
+            right.duration_in_frames -= offset;
+            right.src_in_frame = right_src_in;
+            right.fade_in_frames = 0;
+
+            let right_id = right.id.clone();
+            tl.items[idx] = left;
+            tl.items.insert(idx + 1, right);
+            let saved = save_and_notify(state, doc, expected)?;
+            Ok(text_result(json!({
+                "leftId": item_id,
+                "rightId": right_id,
+                "splitFrame": split_frame,
+                "projectRevision": saved.revision,
+            })))
+        }
+
+        "update_clip" => {
+            let item_id = args["itemId"]
+                .as_str()
+                .ok_or_else(|| "缺少 itemId 参数".to_string())?;
+            let mut doc = load_target_doc(state)?;
+            let expected = doc.revision;
+            let active_id = doc.active_timeline_id.clone();
+            let tl = doc
+                .timelines
+                .iter_mut()
+                .find(|t| t.id == active_id)
+                .ok_or_else(|| "未找到活跃时间轴".to_string())?;
+
+            let item = tl
+                .items
+                .iter_mut()
+                .find(|i| i.id == item_id)
+                .ok_or_else(|| format!("未找到片段: {item_id}"))?;
+
+            if let Some(v) = args["startFrame"].as_i64() {
+                item.start_frame = v.max(0);
+            }
+            if let Some(v) = args["durationInFrames"].as_i64() {
+                item.duration_in_frames = v.max(1);
+            }
+            if let Some(s) = args["text"].as_str() {
+                item.text = Some(s.to_string());
+            }
+            if let Some(s) = args["label"].as_str() {
+                item.label = Some(s.to_string());
+            }
+            if let Some(v) = args["volume"].as_f64() {
+                item.volume = (v as f32).clamp(0.0, 2.0);
+            }
+            if let Some(v) = args["fadeInFrames"].as_i64() {
+                item.fade_in_frames = v.max(0);
+            }
+            if let Some(v) = args["fadeOutFrames"].as_i64() {
+                item.fade_out_frames = v.max(0);
+            }
+            if let Some(v) = args["brightness"].as_f64() {
+                item.filters.brightness = v as f32;
+            }
+            if let Some(v) = args["contrast"].as_f64() {
+                item.filters.contrast = v as f32;
+            }
+            if let Some(v) = args["saturation"].as_f64() {
+                item.filters.saturation = v as f32;
+            }
+            if let Some(v) = args["x"].as_f64() {
+                item.transform.x = v as f32;
+            }
+            if let Some(v) = args["y"].as_f64() {
+                item.transform.y = v as f32;
+            }
+            if let Some(v) = args["scale"].as_f64() {
+                item.transform.scale_x = v as f32;
+                item.transform.scale_y = v as f32;
+            }
+            if let Some(v) = args["rotation"].as_f64() {
+                item.transform.rotation = v as f32;
+            }
+            if let Some(v) = args["opacity"].as_f64() {
+                item.transform.opacity = (v as f32).clamp(0.0, 1.0);
+            }
+            if let Some(v) = args["disabled"].as_bool() {
+                item.disabled = v;
+            }
+
+            let updated = item.clone();
+            let saved = save_and_notify(state, doc, expected)?;
+            Ok(text_result(json!({
+                "clip": updated,
+                "projectRevision": saved.revision,
+            })))
+        }
+
+        "remove_clip" => {
+            let item_id = args["itemId"]
+                .as_str()
+                .ok_or_else(|| "缺少 itemId 参数".to_string())?;
+            let mut doc = load_target_doc(state)?;
+            let expected = doc.revision;
+            let active_id = doc.active_timeline_id.clone();
+            let tl = doc
+                .timelines
+                .iter_mut()
+                .find(|t| t.id == active_id)
+                .ok_or_else(|| "未找到活跃时间轴".to_string())?;
+            let before = tl.items.len();
+            tl.items.retain(|i| i.id != item_id);
+            if tl.items.len() == before {
+                return Err(format!("未找到片段: {item_id}"));
+            }
+            let saved = save_and_notify(state, doc, expected)?;
+            Ok(text_result(json!({
+                "removedId": item_id,
+                "projectRevision": saved.revision,
+            })))
+        }
+
+        "ripple_delete_clip" => {
+            let item_id = args["itemId"]
+                .as_str()
+                .ok_or_else(|| "缺少 itemId 参数".to_string())?;
+            let mut doc = load_target_doc(state)?;
+            let expected = doc.revision;
+            let active_id = doc.active_timeline_id.clone();
+            let tl = doc
+                .timelines
+                .iter_mut()
+                .find(|t| t.id == active_id)
+                .ok_or_else(|| "未找到活跃时间轴".to_string())?;
+            let idx = tl
+                .items
+                .iter()
+                .position(|i| i.id == item_id)
+                .ok_or_else(|| format!("未找到片段: {item_id}"))?;
+            let removed = tl.items.remove(idx);
+            let cut_end = removed.start_frame + removed.duration_in_frames;
+            for item in &mut tl.items {
+                if item.track_id == removed.track_id && item.start_frame >= cut_end {
+                    item.start_frame = (item.start_frame - removed.duration_in_frames).max(0);
+                }
+            }
+            let saved = save_and_notify(state, doc, expected)?;
+            Ok(text_result(json!({
+                "rippleDeletedId": item_id,
+                "shiftedFrames": removed.duration_in_frames,
+                "projectRevision": saved.revision,
+            })))
+        }
+
+        "add_marker" => {
+            let frame = args["frame"].as_i64().unwrap_or(0).max(0);
+            let label = args["label"].as_str().unwrap_or("AI 标记").to_string();
+            let mut doc = load_target_doc(state)?;
+            let expected = doc.revision;
+            let active_id = doc.active_timeline_id.clone();
+            let tl = doc
+                .timelines
+                .iter_mut()
+                .find(|t| t.id == active_id)
+                .ok_or_else(|| "未找到活跃时间轴".to_string())?;
+            let marker = MarkerItem {
+                id: format!("mk_{}", uuid::Uuid::new_v4().simple()),
+                from_frame: frame,
+                duration_frames: 0,
+                label,
+                color: Some("#38bdf8".into()),
+            };
+            tl.markers.push(marker.clone());
+            tl.markers.sort_by_key(|m| m.from_frame);
+            let saved = save_and_notify(state, doc, expected)?;
+            Ok(text_result(json!({
+                "marker": marker,
+                "projectRevision": saved.revision,
+            })))
+        }
+
+        "transcribe_asset_local" => {
+            let mut doc = load_target_doc(state)?;
+            let expected = doc.revision;
+            let language = args["language"].as_str().map(str::to_string);
+            let force = args["force"].as_bool().unwrap_or(false);
+            let write_captions = args["writeCaptions"].as_bool().unwrap_or(true);
+
+            let active_id = doc.active_timeline_id.clone();
+            let active_tl = doc
+                .timelines
+                .iter()
+                .find(|t| t.id == active_id)
+                .ok_or_else(|| "未找到活跃时间轴".to_string())?;
+
+            let asset = if let Some(aid) = args["assetId"].as_str().filter(|s| !s.trim().is_empty()) {
+                doc.assets
+                    .iter()
+                    .find(|a| a.id == aid)
+                    .cloned()
+                    .ok_or_else(|| format!("素材池中未找到资产: {aid}"))?
+            } else {
+                let first_aid = active_tl
+                    .items
+                    .iter()
+                    .find(|i| matches!(i.kind, ClipKind::Video | ClipKind::Audio) && i.source_asset_id.is_some())
+                    .and_then(|i| i.source_asset_id.as_deref());
+                doc.assets
+                    .iter()
+                    .find(|a| Some(a.id.as_str()) == first_aid)
+                    .or_else(|| doc.assets.iter().find(|a| matches!(a.kind, MediaKind::Video | MediaKind::Audio)))
+                    .cloned()
+                    .ok_or_else(|| "当前工程中没有可转写的音视频素材".to_string())?
+            };
+
+            let cache_key = format!("transcript:v2:{}", asset.id);
+            let cached_resp: Option<LocalTranscribeResponse> = if !force {
+                state
+                    .store
+                    .get_kv(&cache_key)
+                    .ok()
+                    .flatten()
+                    .and_then(|raw| serde_json::from_str(&raw).ok())
+            } else {
+                None
+            };
+
+            let (resp, from_cache) = if let Some(hit) = cached_resp {
+                (hit, true)
+            } else {
+                let settings: AsrSettings = state
+                    .store
+                    .get_kv("asr_settings")
+                    .ok()
+                    .flatten()
+                    .and_then(|raw| serde_json::from_str(&raw).ok())
+                    .unwrap_or_default();
+                let media_path = asset.original_file_path.clone().unwrap_or(asset.src.clone());
+                let fresh = transcribe_with_settings(
+                    &LocalTranscribeRequest {
+                        media_path,
+                        language,
+                        model_path: None,
+                        max_chars_per_cue: Some(22),
+                    },
+                    &settings,
+                )
+                .map_err(|e| e.to_string())?;
+                if let Ok(json_str) = serde_json::to_string(&fresh) {
+                    let _ = state.store.set_kv(&cache_key, &json_str);
+                }
+                (fresh, false)
+            };
+
+            let mut project_rev = doc.revision;
+            if write_captions {
+                let tl = doc
+                    .timelines
+                    .iter_mut()
+                    .find(|t| t.id == active_id)
+                    .ok_or_else(|| "未找到活跃时间轴".to_string())?;
+                let fps = tl.fps.max(1);
+                // 替换既有 C1 字幕，避免重复叠加
+                tl.items.retain(|i| !(i.track_id == "C1" && i.kind == ClipKind::Text));
+                for cue in &resp.cues {
+                    tl.items.push(TimelineItem {
+                        id: format!("clip_{}", uuid::Uuid::new_v4().simple()),
+                        kind: ClipKind::Text,
+                        track_id: "C1".into(),
+                        start_frame: cue.start_frame(fps),
+                        duration_in_frames: cue.duration_frames(fps),
+                        src_in_frame: 0,
+                        playback_rate: 1.0,
+                        source_asset_id: None,
+                        text: Some(cue.text.clone()),
+                        transform: ClipTransform::default(),
+                        filters: ClipFilters::default(),
+                        volume: 1.0,
+                        fade_in_frames: 0,
+                        fade_out_frames: 0,
+                        disabled: false,
+                        label: Some(cue.text.chars().take(18).collect()),
+                    });
+                }
+                let saved = save_and_notify(state, doc, expected)?;
+                project_rev = saved.revision;
+            }
+
+            let formatted_segments = format_transcript_segments_for_agent(&resp);
+            Ok(text_result(json!({
+                "assetId": asset.id,
+                "assetName": asset.name,
+                "fromCache": from_cache,
+                "usedBackend": resp.used_backend,
+                "model": resp.model_path,
+                "segmentCount": formatted_segments.len(),
+                "segments": formatted_segments,
+                "projectRevision": project_rev,
+            })))
+        }
+
+        "read_transcript" => {
+            let doc = load_target_doc(state)?;
+            let active_tl = doc
+                .timelines
+                .iter()
+                .find(|t| t.id == doc.active_timeline_id)
+                .ok_or_else(|| "未找到活跃时间轴".to_string())?;
+
+            let asset = if let Some(aid) = args["assetId"].as_str().filter(|s| !s.trim().is_empty()) {
+                doc.assets
+                    .iter()
+                    .find(|a| a.id == aid)
+                    .cloned()
+                    .ok_or_else(|| format!("素材池中未找到资产: {aid}"))?
+            } else {
+                let first_aid = active_tl
+                    .items
+                    .iter()
+                    .find(|i| matches!(i.kind, ClipKind::Video | ClipKind::Audio) && i.source_asset_id.is_some())
+                    .and_then(|i| i.source_asset_id.as_deref());
+                doc.assets
+                    .iter()
+                    .find(|a| Some(a.id.as_str()) == first_aid)
+                    .or_else(|| doc.assets.iter().find(|a| matches!(a.kind, MediaKind::Video | MediaKind::Audio)))
+                    .cloned()
+                    .ok_or_else(|| "当前工程中没有音视频素材".to_string())?
+            };
+
+            let cache_key = format!("transcript:v2:{}", asset.id);
+            let cached: Option<LocalTranscribeResponse> = state
+                .store
+                .get_kv(&cache_key)
+                .ok()
+                .flatten()
+                .and_then(|raw| serde_json::from_str(&raw).ok());
+
+            let Some(resp) = cached else {
+                return Ok(text_result(json!({
+                    "hasTranscript": false,
+                    "assetId": asset.id,
+                    "assetName": asset.name,
+                    "message": "该素材尚未完成 ASR 语音转写，请先调用 transcribe_asset_local 执行转写。"
+                })));
+            };
+
+            let formatted_segments = format_transcript_segments_for_agent(&resp);
+            Ok(text_result(json!({
+                "hasTranscript": true,
+                "assetId": asset.id,
+                "assetName": asset.name,
+                "usedBackend": resp.used_backend,
+                "model": resp.model_path,
+                "segmentCount": formatted_segments.len(),
+                "segments": formatted_segments,
+            })))
+        }
+
+        "apply_transcript_cuts" => {
+            let mut doc = load_target_doc(state)?;
+            let expected = doc.revision;
+            let pad_sec = args["padSec"].as_f64().unwrap_or(0.05).clamp(0.0, 0.4);
+            let sync_captions = args["syncCaptions"].as_bool().unwrap_or(true);
+
+            let active_id = doc.active_timeline_id.clone();
+            let tl_ref = doc
+                .timelines
+                .iter()
+                .find(|t| t.id == active_id)
+                .ok_or_else(|| "未找到活跃时间轴".to_string())?;
+            let fps = tl_ref.fps.max(1) as f64;
+
+            let target_item = if let Some(iid) = args["itemId"].as_str().filter(|s| !s.trim().is_empty()) {
+                tl_ref
+                    .items
+                    .iter()
+                    .find(|i| i.id == iid)
+                    .cloned()
+                    .ok_or_else(|| format!("未找到片段: {iid}"))?
+            } else {
+                tl_ref
+                    .items
+                    .iter()
+                    .find(|i| matches!(i.kind, ClipKind::Video | ClipKind::Audio) && i.source_asset_id.is_some())
+                    .cloned()
+                    .ok_or_else(|| "主时间轴上没有可粗剪的音视频片段".to_string())?
+            };
+
+            let rate = target_item.playback_rate.max(0.05);
+            let clip_src_start = (target_item.src_in_frame as f64) / fps;
+            let clip_src_end =
+                clip_src_start + ((target_item.duration_in_frames as f64) * rate) / fps;
+
+            let keep_ranges: Vec<(f64, f64, Option<String>)> =
+                if let Some(arr) = args["keepRangesSec"].as_array() {
+                    let mut out = Vec::new();
+                    for item in arr {
+                        let s = item["startSec"].as_f64().unwrap_or(0.0);
+                        let e = item["endSec"].as_f64().unwrap_or(0.0);
+                        let label = item["label"].as_str().map(str::to_string);
+                        let cs = (s - pad_sec).max(clip_src_start);
+                        let ce = (e + pad_sec).min(clip_src_end);
+                        if ce > cs + 0.04 {
+                            out.push((cs, ce, label));
+                        }
+                    }
+                    out.sort_by(|a, b| a.0.total_cmp(&b.0));
+                    let mut merged: Vec<(f64, f64, Option<String>)> = Vec::new();
+                    for (s, e, lbl) in out {
+                        if let Some(last) = merged.last_mut() {
+                            if s <= last.1 + 0.05 {
+                                last.1 = last.1.max(e);
+                                continue;
+                            }
+                        }
+                        merged.push((s, e, lbl));
+                    }
+                    merged
+                } else if let Some(arr) = args["removeRangesSec"].as_array() {
+                    let mut removes: Vec<(f64, f64)> = arr
+                        .iter()
+                        .filter_map(|item| {
+                            let s = item["startSec"].as_f64()?;
+                            let e = item["endSec"].as_f64()?;
+                            if e > s { Some((s, e)) } else { None }
+                        })
+                        .collect();
+                    removes.sort_by(|a, b| a.0.total_cmp(&b.0));
+                    let mut kept: Vec<(f64, f64, Option<String>)> = Vec::new();
+                    let mut cursor = clip_src_start;
+                    for (rs, re) in removes {
+                        let cut_s = (rs + pad_sec).clamp(clip_src_start, clip_src_end);
+                        let cut_e = (re - pad_sec).clamp(clip_src_start, clip_src_end);
+                        if cut_e <= cut_s {
+                            continue;
+                        }
+                        if cut_s > cursor + 0.05 {
+                            kept.push((cursor, cut_s, None));
+                        }
+                        cursor = cursor.max(cut_e);
+                    }
+                    if clip_src_end > cursor + 0.05 {
+                        kept.push((cursor, clip_src_end, None));
+                    }
+                    kept
+                } else {
+                    return Err("请传入 keepRangesSec 或 removeRangesSec 参数".into());
+                };
+
+            if keep_ranges.is_empty() {
+                return Err("计算后的保留区间为空，未执行剪辑".into());
+            }
+
+            let mut new_clips: Vec<TimelineItem> = Vec::with_capacity(keep_ranges.len());
+            let mut cursor_frame = target_item.start_frame;
+            let base_label = target_item.label.clone().unwrap_or_else(|| "粗剪片段".into());
+
+            // 记录源时间段到新时间轴起始帧的映射，用于同步重排 C1 字幕
+            let mut timeline_mapping: Vec<(f64, f64, i64)> = Vec::with_capacity(keep_ranges.len());
+
+            for (idx, (s_sec, e_sec, seg_label)) in keep_ranges.iter().enumerate() {
+                let src_in = (*s_sec * fps).round().max(0.0) as i64;
+                let dur_frames = (((*e_sec - *s_sec) / rate) * fps).round().max(1.0) as i64;
+                let mut piece = target_item.clone();
+                piece.id = format!("clip_{}", uuid::Uuid::new_v4().simple());
+                piece.start_frame = cursor_frame;
+                piece.duration_in_frames = dur_frames;
+                piece.src_in_frame = src_in;
+                piece.fade_in_frames = if idx == 0 { target_item.fade_in_frames } else { 0 };
+                piece.fade_out_frames = if idx + 1 == keep_ranges.len() {
+                    target_item.fade_out_frames
+                } else {
+                    0
+                };
+                piece.label = Some(
+                    seg_label
+                        .clone()
+                        .unwrap_or_else(|| format!("{base_label} #{}", idx + 1)),
+                );
+                timeline_mapping.push((*s_sec, *e_sec, cursor_frame));
+                cursor_frame += dur_frames;
+                new_clips.push(piece);
+            }
+
+            let new_total_frames = cursor_frame - target_item.start_frame;
+            let saved_frames = (target_item.duration_in_frames - new_total_frames).max(0);
+            let orig_end = target_item.start_frame + target_item.duration_in_frames;
+            let track_id = target_item.track_id.clone();
+
+            let cached_transcript: Option<LocalTranscribeResponse> = if sync_captions {
+                target_item
+                    .source_asset_id
+                    .as_deref()
+                    .and_then(|aid| state.store.get_kv(&format!("transcript:v2:{aid}")).ok().flatten())
+                    .and_then(|raw| serde_json::from_str(&raw).ok())
+            } else {
+                None
+            };
+
+            let tl = doc
+                .timelines
+                .iter_mut()
+                .find(|t| t.id == active_id)
+                .ok_or_else(|| "未找到活跃时间轴".to_string())?;
+            tl.items.retain(|i| i.id != target_item.id);
+            if saved_frames > 0 {
+                for item in &mut tl.items {
+                    if item.track_id == track_id && item.start_frame >= orig_end {
+                        item.start_frame = (item.start_frame - saved_frames).max(0);
+                    }
+                }
+            }
+            let first_new_id = new_clips.first().map(|c| c.id.clone());
+            tl.items.extend(new_clips.iter().cloned());
+            tl.selected_id = first_new_id.clone();
+            tl.selected_ids = first_new_id.into_iter().collect();
+
+            // 若有缓存 ASR 逐字稿，自动按新保留段映射重写同步后的 C1 字幕
+            let mut synced_caption_count = 0_usize;
+            if let Some(tr) = cached_transcript {
+                tl.items.retain(|i| !(i.track_id == "C1" && i.kind == ClipKind::Text));
+                for cue in &tr.cues {
+                    let cs = (cue.start_ms as f64) / 1000.0;
+                    let ce = (cue.end_ms as f64) / 1000.0;
+                    for &(ks, ke, dst_start_frame) in &timeline_mapping {
+                        let ov_s = cs.max(ks);
+                        let ov_e = ce.min(ke);
+                        if ov_e > ov_s + 0.08 {
+                            let new_start =
+                                dst_start_frame + (((ov_s - ks) / rate) * fps).round() as i64;
+                            let new_dur =
+                                ((((ov_e - ov_s) / rate) * fps).round() as i64).max(1);
+                            tl.items.push(TimelineItem {
+                                id: format!("clip_{}", uuid::Uuid::new_v4().simple()),
+                                kind: ClipKind::Text,
+                                track_id: "C1".into(),
+                                start_frame: new_start,
+                                duration_in_frames: new_dur,
+                                src_in_frame: 0,
+                                playback_rate: 1.0,
+                                source_asset_id: None,
+                                text: Some(cue.text.clone()),
+                                transform: ClipTransform::default(),
+                                filters: ClipFilters::default(),
+                                volume: 1.0,
+                                fade_in_frames: 0,
+                                fade_out_frames: 0,
+                                disabled: false,
+                                label: Some(cue.text.chars().take(18).collect()),
+                            });
+                            synced_caption_count += 1;
+                            break;
+                        }
+                    }
+                }
+            }
+
+            let saved = save_and_notify(state, doc, expected)?;
+            Ok(text_result(json!({
+                "changed": true,
+                "originalItemId": target_item.id,
+                "keptSegmentCount": new_clips.len(),
+                "syncedCaptionCount": synced_caption_count,
+                "originalDurationSec": ((target_item.duration_in_frames as f64) / fps * 100.0).round() / 100.0,
+                "newDurationSec": ((new_total_frames as f64) / fps * 100.0).round() / 100.0,
+                "savedSec": ((saved_frames as f64) / fps * 100.0).round() / 100.0,
+                "projectRevision": saved.revision,
+            })))
+        }
+
+        "read_script" => {
+            let doc = load_target_doc(state)?;
+            let tl = doc
+                .timelines
+                .iter()
+                .find(|t| t.id == doc.active_timeline_id)
+                .ok_or_else(|| "未找到活跃时间轴".to_string())?;
+            let track = args["track"].as_str();
+            let show_silence = args["showSilence"].as_bool().unwrap_or(false);
+            let built = build_timeline_script(&doc, tl, &state.store, track, show_silence)?;
+            let long_pauses = built.rows.iter().filter(|r| r.pause_before_ms >= 800).count();
+            Ok(text_result(json!({
+                "trackId": built.track_id,
+                "stamp": built.stamp,
+                "segmentCount": built.rows.len(),
+                "totalDurationSec": built.total_duration_sec,
+                "longPauseCount": long_pauses,
+                "timelineMd": built.markdown,
+            })))
+        }
+
+        "apply_script" => {
+            let timeline_md = args["timelineMd"]
+                .as_str()
+                .filter(|s| !s.trim().is_empty())
+                .ok_or_else(|| "apply_script 需要提供非空 timelineMd".to_string())?;
+            let track = args["track"].as_str();
+            let preview = args["preview"].as_bool().unwrap_or(false);
+            let sync_captions = args["syncCaptions"].as_bool().unwrap_or(true);
+            let cut_pad_ms = args["cutPadMs"].as_u64().unwrap_or(60).min(200);
+
+            let mut doc = load_target_doc(state)?;
+            let expected = doc.revision;
+            let mut res = apply_timeline_script(
+                &mut doc,
+                &state.store,
+                timeline_md,
+                track,
+                preview,
+                sync_captions,
+                cut_pad_ms,
+            )?;
+            if !preview {
+                let saved = save_and_notify(state, doc, expected)?;
+                if let Some(obj) = res.as_object_mut() {
+                    obj.insert("projectRevision".into(), json!(saved.revision));
+                }
+            }
+            Ok(text_result(res))
+        }
+
+        "clean_script" => {
+            let track = args["track"].as_str();
+            let only = args["only"].as_str();
+            let silence = args["silence"].as_str();
+            let max_pause_sec = args["maxPauseSeconds"].as_f64();
+            let remove_fillers = args["removeFillers"].as_bool();
+            let cut_pad_ms = args["cutPadMs"].as_u64().unwrap_or(60).min(200);
+            let sync_captions = args["syncCaptions"].as_bool().unwrap_or(true);
+
+            let mut doc = load_target_doc(state)?;
+            let expected = doc.revision;
+            let mut res = clean_timeline_script(
+                &mut doc,
+                &state.store,
+                track,
+                only,
+                silence,
+                max_pause_sec,
+                remove_fillers,
+                cut_pad_ms,
+                sync_captions,
+            )?;
+            let saved = save_and_notify(state, doc, expected)?;
+            if let Some(obj) = res.as_object_mut() {
+                obj.insert("projectRevision".into(), json!(saved.revision));
+            }
+            Ok(text_result(res))
+        }
+
+        "find_transcript" => {
+            let query = args["query"]
+                .as_str()
+                .ok_or_else(|| "find_transcript 需要 query 参数".to_string())?;
+            let track = args["track"].as_str();
+            let limit = args["limit"].as_u64().unwrap_or(10).clamp(1, 50) as usize;
+            let doc = load_target_doc(state)?;
+            let tl = doc
+                .timelines
+                .iter()
+                .find(|t| t.id == doc.active_timeline_id)
+                .ok_or_else(|| "未找到活跃时间轴".to_string())?;
+            let res = find_in_transcript(&doc, tl, &state.store, query, track, limit)?;
+            Ok(text_result(res))
+        }
+
+        "read_captions" => {
+            let doc = load_target_doc(state)?;
+            let tl = doc
+                .timelines
+                .iter()
+                .find(|t| t.id == doc.active_timeline_id)
+                .ok_or_else(|| "未找到活跃时间轴".to_string())?;
+            Ok(text_result(read_captions_summary(tl)))
+        }
+
+        "edit_captions" => {
+            let action = args["action"]
+                .as_str()
+                .ok_or_else(|| "edit_captions 需要 action 参数".to_string())?;
+            let track = args["track"].as_str();
+            let updates = args["updates"].as_array().map(|v| v.as_slice());
+
+            let mut doc = load_target_doc(state)?;
+            let expected = doc.revision;
+            let mut res = edit_captions_on_timeline(&mut doc, &state.store, action, updates, track)?;
+            let saved = save_and_notify(state, doc, expected)?;
+            if let Some(obj) = res.as_object_mut() {
+                obj.insert("projectRevision".into(), json!(saved.revision));
+            }
+            Ok(text_result(res))
+        }
+
+        "validate_timeline" => {
+            let doc = load_target_doc(state)?;
+            let tl = doc
+                .timelines
+                .iter()
+                .find(|t| t.id == doc.active_timeline_id)
+                .ok_or_else(|| "未找到活跃时间轴".to_string())?;
+            Ok(text_result(validate_active_timeline(&doc, tl, &state.store)))
+        }
+
+        "view_timeline_frames" => {
+            let width = args["width"].as_u64().unwrap_or(640).clamp(160, 1280) as u32;
+            let height = args["height"].as_u64().unwrap_or(360).clamp(90, 720) as u32;
+            let doc = load_target_doc(state)?;
+            let tl = doc
+                .timelines
+                .iter()
+                .find(|t| t.id == doc.active_timeline_id)
+                .ok_or_else(|| "未找到活跃时间轴".to_string())?;
+
+            let mut target_frames: Vec<i64> = Vec::new();
+            if let Some(arr) = args["frames"].as_array() {
+                for v in arr.iter().take(6) {
+                    if let Some(f) = v.as_i64() {
+                        target_frames.push(f.max(0));
+                    }
+                }
+            } else if args["cuts"].as_bool().unwrap_or(false) {
+                let report = validate_active_timeline(&doc, tl, &state.store);
+                let fps = tl.fps.max(1) as i64;
+                let max_end = tl
+                    .items
+                    .iter()
+                    .filter(|i| !i.disabled)
+                    .map(|i| i.start_frame + i.duration_in_frames)
+                    .max()
+                    .unwrap_or(0);
+                target_frames.push((fps / 2).min(max_end.saturating_sub(1).max(0)));
+                if let Some(cuts) = report["jumpCutFrames"].as_array() {
+                    for c in cuts.iter().take(2) {
+                        if let Some(cf) = c.as_i64() {
+                            target_frames.push((cf - 2).max(0));
+                            target_frames.push((cf + 2).min(max_end.saturating_sub(1).max(0)));
+                        }
+                    }
+                }
+                if max_end > fps {
+                    target_frames.push((max_end - fps / 2).max(0));
+                }
+                target_frames.sort_unstable();
+                target_frames.dedup();
+                target_frames.truncate(6);
+            }
+            if target_frames.is_empty() {
+                target_frames.push(args["frame"].as_i64().unwrap_or(0).max(0));
+            }
+
+            let mut guard = state
+                .compositor
+                .lock()
+                .map_err(|_| "GPU 合成器锁异常".to_string())?;
+            if guard.is_none() {
+                *guard = Some(GpuCompositor::new().map_err(|e| e.to_string())?);
+            }
+            let compositor = guard.as_mut().expect("compositor initialized");
+
+            let mut content: Vec<Value> = Vec::with_capacity(target_frames.len() * 2);
+            let fps_f = tl.fps.max(1) as f64;
+            for frame in target_frames {
+                let rendered = compositor
+                    .render_timeline_frame(&doc, frame, width, height)
+                    .map_err(|e| e.to_string())?;
+                let png = encode_rgba_to_png(&rendered.frame).map_err(|e| e.to_string())?;
+                content.push(json!({
+                    "type": "text",
+                    "text": format!(
+                        "已使用 Rust wgpu ({}) 渲染第 {} 帧 ({:.2}s, {}x{}, 活跃层={}, 耗时={:.1}ms)",
+                        rendered.backend,
+                        frame,
+                        (frame as f64) / fps_f,
+                        width,
+                        height,
+                        rendered.active_layers,
+                        rendered.render_ms
+                    )
+                }));
+                content.push(json!({
+                    "type": "image",
+                    "mimeType": "image/png",
+                    "data": BASE64.encode(png)
+                }));
+            }
+
+            Ok(json!({ "content": content }))
+        }
+
+        "load_skill" => {
+            if let Some(slug) = args["slug"].as_str().filter(|s| !s.trim().is_empty()) {
+                let loaded = load_skill(&state.skills_dir, slug)
+                    .ok_or_else(|| format!("未找到技能: {slug}"))?;
+                Ok(text_result(serde_json::to_value(loaded).map_err(|e| e.to_string())?))
+            } else {
+                let skills = list_skills(&state.skills_dir);
+                Ok(text_result(json!({ "skills": skills })))
+            }
+        }
+
+        _ => {
+            let _ = MediaKind::Video;
+            Err(format!("未知的 MCP 工具: {name}"))
+        }
+    }
+}

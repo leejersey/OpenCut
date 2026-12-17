@@ -1,0 +1,649 @@
+import { convertFileSrc, invoke } from "@tauri-apps/api/core";
+import { open, save } from "@tauri-apps/plugin-dialog";
+import {
+  createLocalProjectDoc,
+  type MediaAsset,
+  type ProjectDoc,
+  type ProjectSummary,
+} from "../editor/types";
+
+export interface CaptionCue {
+  id: string;
+  startMs: number;
+  endMs: number;
+  text: string;
+}
+
+export interface LocalAsrStatus {
+  ready: boolean;
+  whisperBin: string | null;
+  modelPath: string | null;
+  vadModelPath: string | null;
+  modelsDir: string;
+  availableModels: string[];
+  backendHint: string;
+  setupHint: string | null;
+}
+
+export interface LocalTranscribeResponse {
+  usedBackend: string;
+  modelPath: string;
+  cues: CaptionCue[];
+}
+
+export interface AsrSettings {
+  provider: "local" | "cloud";
+  language: string;
+  localModelPath: string | null;
+  cloudPreset: "groq" | "siliconflow" | "openai" | "custom";
+  cloudBaseUrl: string;
+  cloudApiKey: string;
+  cloudModel: string;
+}
+
+export const DEFAULT_ASR_SETTINGS: AsrSettings = {
+  provider: "local",
+  language: "zh",
+  localModelPath: null,
+  cloudPreset: "groq",
+  cloudBaseUrl: "https://api.groq.com/openai/v1",
+  cloudApiKey: "",
+  cloudModel: "whisper-large-v3-turbo",
+};
+
+export interface McpConnectionInfo {
+  endpoint: string;
+  port: number;
+  token: string;
+  claudeCodeSnippet: string;
+}
+
+export interface SkillSummary {
+  slug: string;
+  title: string;
+  description: string;
+  source: string;
+}
+
+export interface LoadedSkill {
+  slug: string;
+  title: string;
+  source: string;
+  content: string;
+}
+
+export interface AgentModelOption {
+  id: string;
+  label: string;
+  isNew: boolean;
+  defaultEffort?: string;
+  efforts?: string[];
+  effortSlugs?: Record<string, string>;
+}
+
+export interface AgentProviderInfo {
+  id: string;
+  name: string;
+  detected: boolean;
+  binaryPath: string | null;
+  mcpConnected: boolean;
+  defaultModel: string;
+  defaultEffort: string;
+  models: AgentModelOption[];
+  efforts: string[];
+}
+
+export interface AutoConnectResult {
+  agentId: string;
+  connected: boolean;
+  configPath: string | null;
+  message: string;
+}
+
+export interface ExternalAgentTurnRequest {
+  agentId: string;
+  model: string;
+  effort: string;
+  prompt: string;
+  projectId: string;
+  playheadFrame: number;
+  skillContent?: string | null;
+}
+
+export interface ExternalAgentTurnResponse {
+  agentId: string;
+  model: string;
+  reply: string;
+  autoConnected: boolean;
+}
+
+export interface ExportProgress {
+  currentFrame: number;
+  totalFrames: number;
+  percent: number;
+  encoder: string;
+  elapsedMs: number;
+}
+
+export interface ExportSummary {
+  outputPath: string;
+  width: number;
+  height: number;
+  fps: number;
+  totalFrames: number;
+  usedEncoder: string;
+  elapsedMs: number;
+  fileSizeBytes: number;
+}
+
+export interface HardwareProfile {
+  os: string;
+  arch: string;
+  cpuCores: number;
+  totalMemoryBytes: number;
+  preferredGpuBackend: string;
+  preferredHwEncoder: string;
+  preferredInferenceBackend: string;
+}
+
+export interface AppPaths {
+  dataDir: string;
+  projectsDir: string;
+  cacheDir: string;
+  modelsDir: string;
+  skillsDir: string;
+  mcpTokenFile: string;
+  mcpPortFile: string;
+}
+
+export interface GpuAdapterSummary {
+  name: string;
+  backend: string;
+  deviceType: string;
+  vendorId: number;
+  maxTextureDimension2d: number;
+}
+
+export interface RenderedPreviewResponse {
+  dataUrl: string;
+  width: number;
+  height: number;
+  activeLayers: number;
+  renderMs: number;
+  backend: string;
+}
+
+export interface SystemDiagnostics {
+  appVersion: string;
+  hardware: HardwareProfile;
+  paths: AppPaths;
+  preferredH264Encoder: string;
+  preferredHevcEncoder: string;
+  preferredHwaccelDecoder: string;
+  ffmpegVersion: string | null;
+  gpu: GpuAdapterSummary | null;
+  gpuError: string | null;
+}
+
+const LOCAL_STORAGE_KEY = "opencut:fallback-projects:v1";
+
+export function isTauriRuntime(): boolean {
+  return typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
+}
+
+export function resolveLocalFileUrl(raw: string): string {
+  if (!raw) return "";
+  if (raw.startsWith("http://") || raw.startsWith("https://") || raw.startsWith("blob:")) {
+    return raw;
+  }
+  return isTauriRuntime() ? convertFileSrc(raw) : raw;
+}
+
+export function resolvePlayableMediaUrl(asset: MediaAsset): string {
+  const raw = asset.originalFilePath || asset.src;
+  return resolveLocalFileUrl(raw);
+}
+
+function readBrowserStore(): Record<string, ProjectDoc> {
+  try {
+    const raw = localStorage.getItem(LOCAL_STORAGE_KEY);
+    return raw ? (JSON.parse(raw) as Record<string, ProjectDoc>) : {};
+  } catch {
+    return {};
+  }
+}
+
+function writeBrowserStore(map: Record<string, ProjectDoc>): void {
+  localStorage.setItem(LOCAL_STORAGE_KEY, JSON.stringify(map));
+}
+
+export const desktopBridge = {
+  async getSystemDiagnostics(): Promise<SystemDiagnostics | null> {
+    if (!isTauriRuntime()) return null;
+    return invoke<SystemDiagnostics>("get_system_diagnostics");
+  },
+
+  async listProjects(): Promise<ProjectSummary[]> {
+    if (isTauriRuntime()) {
+      return invoke<ProjectSummary[]>("list_projects");
+    }
+    const map = readBrowserStore();
+    return Object.values(map)
+      .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))
+      .map((doc) => ({
+        id: doc.id,
+        name: doc.name,
+        revision: doc.revision,
+        updatedAt: doc.updatedAt,
+        timelineCount: doc.timelines.length,
+        assetCount: doc.assets.length,
+      }));
+  },
+
+  async getLastProjectId(): Promise<string | null> {
+    if (isTauriRuntime()) {
+      return invoke<string | null>("get_last_project_id");
+    }
+    return localStorage.getItem("opencut:lastProjectId");
+  },
+
+  async createProject(name: string): Promise<ProjectDoc> {
+    if (isTauriRuntime()) {
+      return invoke<ProjectDoc>("create_project", { name });
+    }
+    const doc = createLocalProjectDoc(name || "未命名工程");
+    const map = readBrowserStore();
+    map[doc.id] = doc;
+    writeBrowserStore(map);
+    localStorage.setItem("opencut:lastProjectId", doc.id);
+    return doc;
+  },
+
+  async loadProject(id: string): Promise<ProjectDoc | null> {
+    if (isTauriRuntime()) {
+      return invoke<ProjectDoc | null>("load_project", { id });
+    }
+    const map = readBrowserStore();
+    const doc = map[id] ?? null;
+    if (doc) localStorage.setItem("opencut:lastProjectId", doc.id);
+    return doc;
+  },
+
+  async saveProject(doc: ProjectDoc, expectedRevision?: number): Promise<ProjectDoc> {
+    if (isTauriRuntime()) {
+      return invoke<ProjectDoc>("save_project", {
+        doc,
+        expectedRevision: expectedRevision ?? null,
+      });
+    }
+    const map = readBrowserStore();
+    const next: ProjectDoc = {
+      ...doc,
+      revision: (map[doc.id]?.revision ?? doc.revision) + 1,
+      updatedAt: new Date().toISOString(),
+    };
+    map[next.id] = next;
+    writeBrowserStore(map);
+    return next;
+  },
+
+  async renameProject(id: string, name: string): Promise<ProjectDoc> {
+    if (isTauriRuntime()) {
+      return invoke<ProjectDoc>("rename_project", { id, name });
+    }
+    const map = readBrowserStore();
+    const doc = map[id];
+    if (!doc) throw new Error("工程不存在");
+    const next = { ...doc, name, revision: doc.revision + 1, updatedAt: new Date().toISOString() };
+    map[id] = next;
+    writeBrowserStore(map);
+    return next;
+  },
+
+  async duplicateProject(id: string): Promise<ProjectDoc> {
+    if (isTauriRuntime()) {
+      return invoke<ProjectDoc>("duplicate_project", { id });
+    }
+    const map = readBrowserStore();
+    const src = map[id];
+    if (!src) throw new Error("工程不存在");
+    const copy: ProjectDoc = {
+      ...structuredClone(src),
+      id: `proj_${crypto.randomUUID().replace(/-/g, "")}`,
+      name: `${src.name} (副本)`,
+      revision: 1,
+      updatedAt: new Date().toISOString(),
+    };
+    map[copy.id] = copy;
+    writeBrowserStore(map);
+    return copy;
+  },
+
+  async deleteProject(id: string): Promise<boolean> {
+    if (isTauriRuntime()) {
+      return invoke<boolean>("delete_project", { id });
+    }
+    const map = readBrowserStore();
+    const existed = Boolean(map[id]);
+    delete map[id];
+    writeBrowserStore(map);
+    return existed;
+  },
+
+  async pickAndImportLocalMedia(): Promise<MediaAsset[]> {
+    if (!isTauriRuntime()) {
+      throw new Error("请在 Tauri 桌面应用中选择本地视频/音频文件");
+    }
+    const selected = await open({
+      multiple: true,
+      title: "选择要导入的本地媒体文件（零拷贝注册）",
+      filters: [
+        {
+          name: "音视频与图片素材",
+          extensions: ["mp4", "mov", "mkv", "webm", "mp3", "wav", "aac", "m4a", "png", "jpg", "jpeg", "webp"],
+        },
+      ],
+    });
+    if (!selected) return [];
+    const paths = Array.isArray(selected) ? selected : [selected];
+    return this.importLocalMediaPaths(paths);
+  },
+
+  async importLocalMediaPaths(paths: string[]): Promise<MediaAsset[]> {
+    if (paths.length === 0) return [];
+    if (!isTauriRuntime()) return [];
+    return invoke<MediaAsset[]>("import_local_media", { paths });
+  },
+
+  async revealInFileManager(path: string): Promise<void> {
+    if (!isTauriRuntime()) return;
+    await invoke<void>("reveal_in_file_manager", { path });
+  },
+
+  async renderPreviewFrame(
+    doc: ProjectDoc,
+    frame: number,
+    width = 640,
+    height = 360
+  ): Promise<RenderedPreviewResponse | null> {
+    if (!isTauriRuntime()) return null;
+    return invoke<RenderedPreviewResponse>("render_preview_frame", {
+      doc,
+      frame: Math.max(0, Math.round(frame)),
+      width,
+      height,
+    });
+  },
+
+  async getAssetWaveform(path: string, buckets = 96): Promise<number[]> {
+    if (!isTauriRuntime()) return [];
+    return invoke<number[]>("get_asset_waveform", { path, buckets });
+  },
+
+  async getAssetThumbnail(path: string): Promise<string | null> {
+    if (!isTauriRuntime()) return null;
+    return invoke<string>("get_asset_thumbnail", { path });
+  },
+
+  async getAssetPlayableAudio(path: string): Promise<string | null> {
+    if (!isTauriRuntime()) return null;
+    return invoke<string>("get_asset_playable_audio", { path });
+  },
+
+  async getAssetPlayableVideo(path: string): Promise<string | null> {
+    if (!isTauriRuntime()) return null;
+    return invoke<string>("get_asset_playable_video", { path });
+  },
+
+  async getLocalAsrStatus(): Promise<LocalAsrStatus | null> {
+    if (!isTauriRuntime()) return null;
+    return invoke<LocalAsrStatus>("get_local_asr_status");
+  },
+
+  async getAsrSettings(): Promise<AsrSettings> {
+    if (!isTauriRuntime()) {
+      try {
+        const raw = localStorage.getItem("opencut:asr-settings:v1");
+        if (raw) return { ...DEFAULT_ASR_SETTINGS, ...(JSON.parse(raw) as Partial<AsrSettings>) };
+      } catch {
+        // ignore
+      }
+      return { ...DEFAULT_ASR_SETTINGS };
+    }
+    return invoke<AsrSettings>("get_asr_settings");
+  },
+
+  async saveAsrSettings(settings: AsrSettings): Promise<AsrSettings> {
+    if (!isTauriRuntime()) {
+      localStorage.setItem("opencut:asr-settings:v1", JSON.stringify(settings));
+      return settings;
+    }
+    return invoke<AsrSettings>("save_asr_settings", { settings });
+  },
+
+  async transcribeMediaLocal(
+    mediaPath: string,
+    language = "auto",
+    assetId?: string
+  ): Promise<LocalTranscribeResponse> {
+    if (!isTauriRuntime()) {
+      throw new Error("请在 Tauri 桌面应用中执行 ASR 语音转写");
+    }
+    return invoke<LocalTranscribeResponse>("transcribe_media_local", {
+      req: { mediaPath, language, maxCharsPerCue: 22 },
+      assetId: assetId ?? null,
+    });
+  },
+
+  async pickAndImportSrt(): Promise<CaptionCue[]> {
+    if (!isTauriRuntime()) {
+      throw new Error("请在 Tauri 桌面应用中导入 SRT 字幕文件");
+    }
+    const selected = await open({
+      multiple: false,
+      title: "选择 SRT 字幕文件",
+      filters: [{ name: "SRT 字幕", extensions: ["srt"] }],
+    });
+    if (!selected || Array.isArray(selected)) return [];
+    return invoke<CaptionCue[]>("import_srt_from_path", { path: selected });
+  },
+
+  async saveAndExportSrt(cues: CaptionCue[], defaultName = "captions.srt"): Promise<string | null> {
+    if (!isTauriRuntime()) {
+      throw new Error("请在 Tauri 桌面应用中导出 SRT 字幕文件");
+    }
+    const dest = await save({
+      title: "导出 SRT 字幕",
+      defaultPath: defaultName,
+      filters: [{ name: "SRT 字幕", extensions: ["srt"] }],
+    });
+    if (!dest) return null;
+    await invoke<number>("export_srt_to_path", { path: dest, cues });
+    return dest;
+  },
+
+  async getMcpConnectionInfo(): Promise<McpConnectionInfo | null> {
+    if (!isTauriRuntime()) return null;
+    return invoke<McpConnectionInfo>("get_mcp_connection_info");
+  },
+
+  async discoverAgents(forceRefresh = false): Promise<AgentProviderInfo[]> {
+    if (!isTauriRuntime()) {
+      return [
+        {
+          id: "codex",
+          name: "Codex",
+          detected: true,
+          binaryPath: null,
+          mcpConnected: false,
+          defaultModel: "gpt-6.2-sol",
+          defaultEffort: "Medium",
+          models: [
+            {
+              id: "gpt-6.3-astra",
+              label: "GPT-6.3-Astra",
+              isNew: true,
+              defaultEffort: "Low",
+              efforts: ["Low", "Medium", "High", "XHigh", "Max"],
+            },
+            {
+              id: "gpt-6.2-astra",
+              label: "GPT-6.2-Astra",
+              isNew: true,
+              defaultEffort: "Low",
+              efforts: ["Low", "Medium", "High", "XHigh", "Max"],
+            },
+            {
+              id: "gpt-6.2-sol",
+              label: "GPT-6.2-Sol",
+              isNew: false,
+              defaultEffort: "Medium",
+              efforts: ["Low", "Medium", "High", "XHigh", "Max"],
+            },
+          ],
+          efforts: ["Low", "Medium", "High", "XHigh", "Max"],
+        },
+        {
+          id: "antigravity",
+          name: "Antigravity",
+          detected: true,
+          binaryPath: null,
+          mcpConnected: true,
+          defaultModel: "Gemini 4 Neon",
+          defaultEffort: "High",
+          models: [
+            {
+              id: "Gemini 4 Neon",
+              label: "Gemini 4 Neon",
+              isNew: true,
+              defaultEffort: "High",
+              efforts: ["Low", "Medium", "High", "XHigh"],
+            },
+            {
+              id: "Gemini 4 Carbon",
+              label: "Gemini 4 Carbon",
+              isNew: false,
+              defaultEffort: "High",
+              efforts: ["Low", "Medium", "High"],
+            },
+            {
+              id: "Gemini 4 Hydrogen",
+              label: "Gemini 4 Hydrogen",
+              isNew: false,
+              defaultEffort: "High",
+              efforts: ["Low", "Medium", "High", "XHigh"],
+            },
+            {
+              id: "Orchestrator",
+              label: "Orchestrator",
+              isNew: true,
+              defaultEffort: "Neon",
+              efforts: ["Neon", "Carbon", "Argon"],
+            },
+            {
+              id: "Claude Opus 5.5",
+              label: "Claude Opus 5.5",
+              isNew: false,
+              defaultEffort: "High",
+              efforts: ["Low", "Medium", "High"],
+            },
+            {
+              id: "Claude Sonnet 5.5",
+              label: "Claude Sonnet 5.5",
+              isNew: false,
+              defaultEffort: "High",
+              efforts: ["Low", "Medium", "High"],
+            },
+          ],
+          efforts: ["Low", "Medium", "High", "XHigh"],
+        },
+      ];
+    }
+    return invoke<AgentProviderInfo[]>("discover_agents", { forceRefresh });
+  },
+
+  async autoConnectAgent(agentId: string): Promise<AutoConnectResult> {
+    if (!isTauriRuntime()) {
+      return {
+        agentId,
+        connected: true,
+        configPath: null,
+        message: "浏览器预览模式：已模拟自动链接",
+      };
+    }
+    return invoke<AutoConnectResult>("auto_connect_agent", { agentId });
+  },
+
+  async runExternalAgentTurn(
+    req: ExternalAgentTurnRequest
+  ): Promise<ExternalAgentTurnResponse> {
+    if (!isTauriRuntime()) {
+      throw new Error("浏览器预览模式无法调用本机 CLI，请在 Tauri 桌面端中使用");
+    }
+    return invoke<ExternalAgentTurnResponse>("run_external_agent_turn", { req });
+  },
+
+  async cancelExternalAgentTurn(): Promise<boolean> {
+    if (!isTauriRuntime()) return false;
+    return invoke<boolean>("cancel_external_agent_turn");
+  },
+
+  async listSkills(): Promise<SkillSummary[]> {
+    if (!isTauriRuntime()) {
+      return [
+        {
+          slug: "talking-head-rough-cut",
+          title: "口播精剪与节奏收紧",
+          description: "去除气口并添加字幕与淡入淡出",
+          source: "builtin",
+        },
+        {
+          slug: "color-quick-grade",
+          title: "快速通透调色",
+          description: "基于 Rust wgpu 微调亮度、对比度与饱和度",
+          source: "builtin",
+        },
+      ];
+    }
+    return invoke<SkillSummary[]>("list_skills");
+  },
+
+  async loadSkill(slug: string): Promise<LoadedSkill | null> {
+    if (!isTauriRuntime()) return null;
+    return invoke<LoadedSkill>("load_skill", { slug });
+  },
+
+  async pickExportMp4Path(defaultName = "export.mp4"): Promise<string | null> {
+    if (!isTauriRuntime()) {
+      throw new Error("请在 Tauri 桌面应用中执行硬件编码导出");
+    }
+    const dest = await save({
+      title: "选择导出 MP4 保存路径",
+      defaultPath: defaultName,
+      filters: [{ name: "MP4 视频", extensions: ["mp4"] }],
+    });
+    return dest ?? null;
+  },
+
+  async exportProjectMp4(
+    doc: ProjectDoc,
+    outputPath: string,
+    options: { width?: number; height?: number; useHardwareEncoder: boolean }
+  ): Promise<ExportSummary> {
+    if (!isTauriRuntime()) {
+      throw new Error("请在 Tauri 桌面应用中执行硬件编码导出");
+    }
+    return invoke<ExportSummary>("export_project_mp4", {
+      doc,
+      outputPath,
+      width: options.width ?? null,
+      height: options.height ?? null,
+      useHardwareEncoder: options.useHardwareEncoder,
+    });
+  },
+
+  async cancelExport(): Promise<void> {
+    if (!isTauriRuntime()) return;
+    await invoke<void>("cancel_export");
+  },
+};

@@ -1,0 +1,29 @@
+[package]
+name = "opencut-mcp-server"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+axum.workspace = true
+base64.workspace = true
+dirs.workspace = true
+opencut-core.workspace = true
+opencut-gpu-engine.workspace = true
+opencut-inference.workspace = true
+opencut-media-io.workspace = true
+opencut-pal.workspace = true
+opencut-storage.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tokio-util = { version = "0.7", features = ["io"] }
+tracing.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+http-body-util.workspace = true
+tower.workspace = true

@@ -1,0 +1,554 @@
+//! Tauri 2 桌面宿主入口：共享 SQLite / GPU / 本地推理状态 + 后台常驻 axum MCP Server + 实时同步广播
+
+use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
+use opencut_core::{format_srt, parse_srt, CaptionCue, MediaAsset, ProjectDoc, ProjectSummary};
+use opencut_export::{export_project_to_mp4, ExportRequest, ExportSummary};
+use opencut_gpu_engine::{probe_gpu_adapter, GpuAdapterSummary, GpuCompositor};
+use opencut_inference::{
+    transcribe_with_settings, AsrSettings, InferenceScheduler, LocalAsrStatus,
+    LocalTranscribeRequest, LocalTranscribeResponse, WhisperAsrRuntime,
+};
+use opencut_mcp_server::{
+    auto_connect_agent as auto_connect_agent_impl, bind_affinity_listener, build_router,
+    cancel_running_agent, discover_agents as discover_agents_impl,
+    list_skills as list_skills_fs, load_or_create_mcp_token, load_skill as load_skill_fs,
+    run_external_agent_turn as run_external_agent_turn_impl, AgentProviderInfo, AutoConnectResult,
+    ExternalAgentTurnRequest, ExternalAgentTurnResponse, LoadedSkill, McpConnectionInfo,
+    McpServerState, SkillSummary, DEFAULT_MCP_PORT,
+};
+use opencut_media_io::{
+    detect_ffmpeg_version, encode_rgba_to_png, register_local_media, DerivativeCache,
+};
+use opencut_pal::{current_hw_codec, current_platform, AppPaths, HardwareProfile};
+use opencut_storage::ProjectStore;
+use serde::Serialize;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use tauri::{Emitter, State};
+use tokio::sync::broadcast;
+
+pub struct AppState {
+    pub store: Arc<ProjectStore>,
+    pub cache: Arc<DerivativeCache>,
+    pub compositor: Arc<Mutex<Option<GpuCompositor>>>,
+    pub inference: InferenceScheduler,
+    pub mcp: McpServerState,
+    pub export_cancel: Arc<AtomicBool>,
+    pub agent_pid: Arc<Mutex<Option<u32>>>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SystemDiagnostics {
+    pub app_version: String,
+    pub hardware: HardwareProfile,
+    pub paths: AppPaths,
+    pub preferred_h264_encoder: String,
+    pub preferred_hevc_encoder: String,
+    pub preferred_hwaccel_decoder: String,
+    pub ffmpeg_version: Option<String>,
+    pub gpu: Option<GpuAdapterSummary>,
+    pub gpu_error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RenderedPreviewResponse {
+    pub data_url: String,
+    pub width: u32,
+    pub height: u32,
+    pub active_layers: usize,
+    pub render_ms: f64,
+    pub backend: String,
+}
+
+#[tauri::command]
+fn get_system_diagnostics() -> Result<SystemDiagnostics, String> {
+    let platform = current_platform();
+    let codec = current_hw_codec();
+    let paths = platform.app_paths().map_err(|e| e.to_string())?;
+    let hardware = platform.hardware_profile();
+    let ffmpeg_version = detect_ffmpeg_version().ok();
+
+    let (gpu, gpu_error) = match probe_gpu_adapter() {
+        Ok(summary) => (Some(summary), None),
+        Err(err) => (None, Some(err.to_string())),
+    };
+
+    Ok(SystemDiagnostics {
+        app_version: env!("CARGO_PKG_VERSION").to_string(),
+        hardware,
+        paths,
+        preferred_h264_encoder: codec.preferred_h264_encoder().to_string(),
+        preferred_hevc_encoder: codec.preferred_hevc_encoder().to_string(),
+        preferred_hwaccel_decoder: codec.preferred_hwaccel_decoder().to_string(),
+        ffmpeg_version,
+        gpu,
+        gpu_error,
+    })
+}
+
+#[tauri::command]
+fn list_projects(state: State<'_, AppState>) -> Result<Vec<ProjectSummary>, String> {
+    state.store.list_projects().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn create_project(state: State<'_, AppState>, name: String) -> Result<ProjectDoc, String> {
+    let trimmed = name.trim();
+    let final_name = if trimmed.is_empty() {
+        "未命名工程"
+    } else {
+        trimmed
+    };
+    let doc = state
+        .store
+        .create_project(final_name)
+        .map_err(|e| e.to_string())?;
+    let _ = state.store.set_kv("lastProjectId", &doc.id);
+    *state.mcp.active_project_id.lock().expect("active lock") = Some(doc.id.clone());
+    Ok(doc)
+}
+
+#[tauri::command]
+fn load_project(state: State<'_, AppState>, id: String) -> Result<Option<ProjectDoc>, String> {
+    let doc = state.store.load_project(&id).map_err(|e| e.to_string())?;
+    if doc.is_some() {
+        let _ = state.store.set_kv("lastProjectId", &id);
+        *state.mcp.active_project_id.lock().expect("active lock") = Some(id);
+    }
+    Ok(doc)
+}
+
+#[tauri::command]
+fn save_project(
+    state: State<'_, AppState>,
+    doc: ProjectDoc,
+    expected_revision: Option<u64>,
+) -> Result<ProjectDoc, String> {
+    state
+        .store
+        .save_project(doc, expected_revision)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn rename_project(
+    state: State<'_, AppState>,
+    id: String,
+    name: String,
+) -> Result<ProjectDoc, String> {
+    state
+        .store
+        .rename_project(&id, name)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn duplicate_project(state: State<'_, AppState>, id: String) -> Result<ProjectDoc, String> {
+    state
+        .store
+        .duplicate_project(&id)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn delete_project(state: State<'_, AppState>, id: String) -> Result<bool, String> {
+    state.store.delete_project(&id).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn get_last_project_id(state: State<'_, AppState>) -> Result<Option<String>, String> {
+    state
+        .store
+        .get_kv("lastProjectId")
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn import_local_media(paths: Vec<String>) -> Result<Vec<MediaAsset>, String> {
+    tokio::task::spawn_blocking(move || {
+        let mut assets = Vec::with_capacity(paths.len());
+        for raw in paths {
+            let path = PathBuf::from(raw);
+            let asset = register_local_media(&path).map_err(|e| e.to_string())?;
+            assets.push(asset);
+        }
+        Ok(assets)
+    })
+    .await
+    .map_err(|e| format!("导入媒体任务异常: {e}"))?
+}
+
+#[tauri::command]
+fn reveal_in_file_manager(path: String) -> Result<(), String> {
+    let platform = current_platform();
+    platform
+        .reveal_in_file_manager(&PathBuf::from(path))
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn render_preview_frame(
+    state: State<'_, AppState>,
+    doc: ProjectDoc,
+    frame: i64,
+    width: u32,
+    height: u32,
+) -> Result<RenderedPreviewResponse, String> {
+    let compositor = Arc::clone(&state.compositor);
+    tokio::task::spawn_blocking(move || {
+        let mut guard = compositor
+            .lock()
+            .map_err(|_| "GPU 合成器锁异常".to_string())?;
+        if guard.is_none() {
+            *guard = Some(GpuCompositor::new().map_err(|e| e.to_string())?);
+        }
+        let comp = guard.as_mut().expect("compositor initialized");
+        let w = width.clamp(160, 1920);
+        let h = height.clamp(90, 1080);
+
+        let rendered = comp
+            .render_timeline_frame(&doc, frame, w, h)
+            .map_err(|e| e.to_string())?;
+        let png_bytes = encode_rgba_to_png(&rendered.frame).map_err(|e| e.to_string())?;
+        let data_url = format!("data:image/png;base64,{}", BASE64.encode(&png_bytes));
+
+        Ok(RenderedPreviewResponse {
+            data_url,
+            width: rendered.frame.width,
+            height: rendered.frame.height,
+            active_layers: rendered.active_layers,
+            render_ms: rendered.render_ms,
+            backend: rendered.backend,
+        })
+    })
+    .await
+    .map_err(|e| format!("预览渲染任务异常: {e}"))?
+}
+
+#[tauri::command]
+async fn get_asset_waveform(
+    state: State<'_, AppState>,
+    path: String,
+    buckets: usize,
+) -> Result<Vec<f32>, String> {
+    let cache = Arc::clone(&state.cache);
+    tokio::task::spawn_blocking(move || {
+        cache
+            .get_or_build_waveform(&PathBuf::from(path), buckets)
+            .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| format!("提取波形任务异常: {e}"))?
+}
+
+#[tauri::command]
+async fn get_asset_thumbnail(state: State<'_, AppState>, path: String) -> Result<String, String> {
+    let cache = Arc::clone(&state.cache);
+    tokio::task::spawn_blocking(move || {
+        let out = cache
+            .get_or_build_thumbnail(&PathBuf::from(path), 0.2, 320, 180)
+            .map_err(|e| e.to_string())?;
+        Ok(out.to_string_lossy().to_string())
+    })
+    .await
+    .map_err(|e| format!("生成缩略图任务异常: {e}"))?
+}
+
+#[tauri::command]
+async fn get_asset_playable_audio(
+    state: State<'_, AppState>,
+    path: String,
+) -> Result<String, String> {
+    let cache = Arc::clone(&state.cache);
+    tokio::task::spawn_blocking(move || {
+        let out = cache
+            .get_or_build_playable_audio(&PathBuf::from(path))
+            .map_err(|e| e.to_string())?;
+        Ok(out.to_string_lossy().to_string())
+    })
+    .await
+    .map_err(|e| format!("提取实时播放音频任务异常: {e}"))?
+}
+
+#[tauri::command]
+async fn get_asset_playable_video(
+    state: State<'_, AppState>,
+    path: String,
+) -> Result<String, String> {
+    let cache = Arc::clone(&state.cache);
+    tokio::task::spawn_blocking(move || {
+        let out = cache
+            .get_or_build_playable_video(&PathBuf::from(path))
+            .map_err(|e| e.to_string())?;
+        Ok(out.to_string_lossy().to_string())
+    })
+    .await
+    .map_err(|e| format!("生成实时播放视频代理任务异常: {e}"))?
+}
+
+#[tauri::command]
+fn get_local_asr_status() -> LocalAsrStatus {
+    WhisperAsrRuntime::status()
+}
+
+#[tauri::command]
+fn get_asr_settings(state: State<'_, AppState>) -> Result<AsrSettings, String> {
+    let settings = state
+        .store
+        .get_kv("asr_settings")
+        .map_err(|e| e.to_string())?
+        .and_then(|raw| serde_json::from_str::<AsrSettings>(&raw).ok())
+        .unwrap_or_default();
+    Ok(settings)
+}
+
+#[tauri::command]
+fn save_asr_settings(
+    state: State<'_, AppState>,
+    settings: AsrSettings,
+) -> Result<AsrSettings, String> {
+    let raw = serde_json::to_string(&settings).map_err(|e| e.to_string())?;
+    state
+        .store
+        .set_kv("asr_settings", &raw)
+        .map_err(|e| e.to_string())?;
+    Ok(settings)
+}
+
+#[tauri::command]
+async fn transcribe_media_local(
+    state: State<'_, AppState>,
+    req: LocalTranscribeRequest,
+    asset_id: Option<String>,
+) -> Result<LocalTranscribeResponse, String> {
+    let settings: AsrSettings = state
+        .store
+        .get_kv("asr_settings")
+        .ok()
+        .flatten()
+        .and_then(|raw| serde_json::from_str(&raw).ok())
+        .unwrap_or_default();
+    let store = Arc::clone(&state.store);
+
+    let resp = tokio::task::spawn_blocking(move || transcribe_with_settings(&req, &settings))
+        .await
+        .map_err(|e| format!("ASR 转写任务异常: {e}"))?
+        .map_err(|e| e.to_string())?;
+
+    if let Some(aid) = asset_id.filter(|s| !s.trim().is_empty()) {
+        if let Ok(raw) = serde_json::to_string(&resp) {
+            let _ = store.set_kv(&format!("transcript:v2:{aid}"), &raw);
+        }
+    }
+    Ok(resp)
+}
+
+#[tauri::command]
+fn import_srt_from_path(path: String) -> Result<Vec<CaptionCue>, String> {
+    let content = std::fs::read_to_string(&path).map_err(|e| e.to_string())?;
+    Ok(parse_srt(&content))
+}
+
+#[tauri::command]
+fn export_srt_to_path(path: String, cues: Vec<CaptionCue>) -> Result<usize, String> {
+    let text = format_srt(&cues);
+    std::fs::write(&path, text).map_err(|e| e.to_string())?;
+    Ok(cues.len())
+}
+
+#[tauri::command]
+fn get_mcp_connection_info(state: State<'_, AppState>) -> McpConnectionInfo {
+    state.mcp.connection_info()
+}
+
+#[tauri::command]
+async fn discover_agents(
+    state: State<'_, AppState>,
+    force_refresh: Option<bool>,
+) -> Result<Vec<AgentProviderInfo>, String> {
+    Ok(discover_agents_impl(&state.mcp, force_refresh.unwrap_or(false)).await)
+}
+
+#[tauri::command]
+fn auto_connect_agent(
+    state: State<'_, AppState>,
+    agent_id: String,
+) -> Result<AutoConnectResult, String> {
+    auto_connect_agent_impl(&state.mcp, &agent_id)
+}
+
+#[tauri::command]
+async fn run_external_agent_turn(
+    state: State<'_, AppState>,
+    req: ExternalAgentTurnRequest,
+) -> Result<ExternalAgentTurnResponse, String> {
+    let pid_slot = Arc::clone(&state.agent_pid);
+    run_external_agent_turn_impl(&state.mcp, req, pid_slot).await
+}
+
+#[tauri::command]
+fn cancel_external_agent_turn(state: State<'_, AppState>) -> bool {
+    cancel_running_agent(&state.agent_pid)
+}
+
+#[tauri::command]
+fn list_skills(state: State<'_, AppState>) -> Vec<SkillSummary> {
+    list_skills_fs(&state.mcp.skills_dir)
+}
+
+#[tauri::command]
+fn load_skill(state: State<'_, AppState>, slug: String) -> Result<LoadedSkill, String> {
+    load_skill_fs(&state.mcp.skills_dir, &slug).ok_or_else(|| format!("未找到技能: {slug}"))
+}
+
+#[tauri::command]
+async fn export_project_mp4(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    doc: ProjectDoc,
+    output_path: String,
+    width: Option<u32>,
+    height: Option<u32>,
+    use_hardware_encoder: bool,
+) -> Result<ExportSummary, String> {
+    let cancel_flag = Arc::clone(&state.export_cancel);
+    cancel_flag.store(false, Ordering::Relaxed);
+    let req = ExportRequest {
+        output_path: PathBuf::from(output_path),
+        width,
+        height,
+        use_hardware_encoder,
+    };
+
+    tokio::task::spawn_blocking(move || {
+        export_project_to_mp4(&doc, &req, &cancel_flag, |progress| {
+            let _ = app.emit("export-progress", &progress);
+        })
+    })
+    .await
+    .map_err(|e| e.to_string())?
+    .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn cancel_export(state: State<'_, AppState>) {
+    state.export_cancel.store(true, Ordering::Relaxed);
+}
+
+#[cfg_attr(mobile, tauri::mobile_entry_point)]
+pub fn run() {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| "opencut=info".into()),
+        )
+        .init();
+
+    let platform = current_platform();
+    let hw = platform.hardware_profile();
+    let paths = platform
+        .ensure_app_dirs()
+        .expect("初始化 ~/.opencut 数据目录失败");
+    let db_path = paths.data_dir.join("opencut-v1.sqlite3");
+    let store = Arc::new(ProjectStore::open(&db_path).expect("打开 SQLite 工程数据库失败"));
+    let cache = Arc::new(
+        DerivativeCache::new(paths.cache_dir.clone()).expect("初始化衍生缓存目录失败"),
+    );
+    let compositor = Arc::new(Mutex::new(None));
+    let inference = InferenceScheduler::from_hardware(&hw);
+
+    let mcp_token = load_or_create_mcp_token(&paths.mcp_token_file)
+        .expect("初始化 MCP Bearer Token 失败");
+    let (change_tx, _) = broadcast::channel::<String>(32);
+
+    let mcp_state = McpServerState {
+        store: Arc::clone(&store),
+        compositor: Arc::clone(&compositor),
+        token: mcp_token,
+        skills_dir: paths.skills_dir.clone(),
+        bound_port: Arc::new(Mutex::new(DEFAULT_MCP_PORT)),
+        active_project_id: Arc::new(Mutex::new(None)),
+        change_tx: change_tx.clone(),
+    };
+    let mcp_for_bg = mcp_state.clone();
+    let port_file = paths.mcp_port_file.clone();
+
+    tauri::Builder::default()
+        .manage(AppState {
+            store,
+            cache,
+            compositor,
+            inference,
+            mcp: mcp_state,
+            export_cancel: Arc::new(AtomicBool::new(false)),
+            agent_pid: Arc::new(Mutex::new(None)),
+        })
+        .setup(move |app| {
+            let app_handle = app.handle().clone();
+            let mut rx = change_tx.subscribe();
+            tauri::async_runtime::spawn(async move {
+                while let Ok(project_id) = rx.recv().await {
+                    let _ = app_handle.emit("project-updated", project_id);
+                }
+            });
+
+            tauri::async_runtime::spawn(async move {
+                match bind_affinity_listener(&port_file).await {
+                    Ok((listener, port)) => {
+                        *mcp_for_bg.bound_port.lock().expect("port lock") = port;
+                        tracing::info!(
+                            "OpenCut MCP Server listening on http://127.0.0.1:{port}/api/external-mcp/mcp"
+                        );
+                        let router = build_router(mcp_for_bg);
+                        if let Err(err) = axum::serve(listener, router).await {
+                            tracing::error!("MCP Server 退出异常: {err}");
+                        }
+                    }
+                    Err(err) => {
+                        tracing::error!("无法启动 MCP Server: {err}");
+                    }
+                }
+            });
+            Ok(())
+        })
+        .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_opener::init())
+        .invoke_handler(tauri::generate_handler![
+            get_system_diagnostics,
+            list_projects,
+            create_project,
+            load_project,
+            save_project,
+            rename_project,
+            duplicate_project,
+            delete_project,
+            get_last_project_id,
+            import_local_media,
+            reveal_in_file_manager,
+            render_preview_frame,
+            get_asset_waveform,
+            get_asset_thumbnail,
+            get_asset_playable_audio,
+            get_asset_playable_video,
+            get_local_asr_status,
+            get_asr_settings,
+            save_asr_settings,
+            transcribe_media_local,
+            import_srt_from_path,
+            export_srt_to_path,
+            get_mcp_connection_info,
+            discover_agents,
+            auto_connect_agent,
+            run_external_agent_turn,
+            cancel_external_agent_turn,
+            list_skills,
+            load_skill,
+            export_project_mp4,
+            cancel_export,
+        ])
+        .run(tauri::generate_context!())
+        .expect("启动 OpenCut Tauri 应用失败");
+}

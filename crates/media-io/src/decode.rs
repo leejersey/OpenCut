@@ -1,0 +1,356 @@
+//! FFmpeg 帧解码、音频 PCM 提取、波形 Peaks 与 PNG 编码
+
+use crate::{probe_media_file, resolve_ffmpeg_bin, MediaIoError, MediaIoResult};
+use serde::{Deserialize, Serialize};
+use std::io::Cursor;
+use std::path::Path;
+use std::process::Command;
+
+#[derive(Debug, Clone)]
+pub struct RgbaFrame {
+    pub width: u32,
+    pub height: u32,
+    pub data: Vec<u8>,
+}
+
+impl RgbaFrame {
+    pub fn solid(width: u32, height: u32, rgba: [u8; 4]) -> Self {
+        let count = (width as usize) * (height as usize);
+        let mut data = Vec::with_capacity(count * 4);
+        for _ in 0..count {
+            data.extend_from_slice(&rgba);
+        }
+        Self {
+            width,
+            height,
+            data,
+        }
+    }
+}
+
+/// 解码本地视频或图片在指定时间点的 RGBA 帧（等比缩放并居中透明填充至 target_w x target_h）
+pub fn decode_frame_rgba(
+    path: &Path,
+    time_sec: f64,
+    target_w: u32,
+    target_h: u32,
+) -> MediaIoResult<RgbaFrame> {
+    let w = target_w.max(2);
+    let h = target_h.max(2);
+    let clamped_time = time_sec.max(0.0);
+    let vf = format!(
+        "scale={w}:{h}:force_original_aspect_ratio=decrease,pad={w}:{h}:(ow-iw)/2:(oh-ih)/2:color=black@0,format=rgba"
+    );
+    let file_url = format!("file:{}", path.display());
+
+    let mut cmd = Command::new(resolve_ffmpeg_bin());
+    cmd.args(["-v", "error", "-nostdin"]);
+    if clamped_time > 0.001 {
+        cmd.args(["-ss", &format!("{clamped_time:.4}")]);
+    }
+    let output = cmd
+        .args([
+            "-protocol_whitelist",
+            "file",
+            "-i",
+            &file_url,
+            "-frames:v",
+            "1",
+            "-vf",
+            &vf,
+            "-f",
+            "rawvideo",
+            "-pix_fmt",
+            "rgba",
+            "pipe:1",
+        ])
+        .output()?;
+
+    if !output.status.success() {
+        return Err(MediaIoError::Process(
+            String::from_utf8_lossy(&output.stderr).to_string(),
+        ));
+    }
+
+    let expected_len = (w as usize) * (h as usize) * 4;
+    if output.stdout.len() < expected_len {
+        return Err(MediaIoError::Parse(format!(
+            "解码 RGBA 帧字节不足（期望 {expected_len}，实际 {}）",
+            output.stdout.len()
+        )));
+    }
+    let mut data = output.stdout;
+    data.truncate(expected_len);
+    Ok(RgbaFrame {
+        width: w,
+        height: h,
+        data,
+    })
+}
+
+/// 直接以 file: 协议读取本地音视频并解码为交错 f32le PCM（禁止 stdin 管道防 moov 尾部失帧）
+pub fn extract_pcm_f32(path: &Path, sample_rate: u32, channels: u16) -> MediaIoResult<Vec<f32>> {
+    let file_url = format!("file:{}", path.display());
+    let output = Command::new(resolve_ffmpeg_bin())
+        .args([
+            "-v",
+            "error",
+            "-nostdin",
+            "-protocol_whitelist",
+            "file",
+            "-i",
+            &file_url,
+            "-vn",
+            "-acodec",
+            "pcm_f32le",
+            "-ar",
+            &sample_rate.to_string(),
+            "-ac",
+            &channels.to_string(),
+            "-f",
+            "f32le",
+            "pipe:1",
+        ])
+        .output()?;
+
+    if !output.status.success() {
+        return Err(MediaIoError::Process(
+            String::from_utf8_lossy(&output.stderr).to_string(),
+        ));
+    }
+
+    let bytes = output.stdout;
+    let sample_count = bytes.len() / 4;
+    let mut samples = Vec::with_capacity(sample_count);
+    for chunk in bytes.chunks_exact(4) {
+        samples.push(f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
+    }
+    Ok(samples)
+}
+
+/// 计算归一化波形峰值数组（0.0..=1.0），用于时间轴音频块可视化
+pub fn compute_waveform_peaks(path: &Path, buckets: usize) -> MediaIoResult<Vec<f32>> {
+    let buckets = buckets.clamp(16, 4096);
+    let samples = extract_pcm_f32(path, 8_000, 1)?;
+    if samples.is_empty() {
+        return Ok(vec![0.0; buckets]);
+    }
+    let step = (samples.len() as f64) / (buckets as f64);
+    let mut peaks = Vec::with_capacity(buckets);
+    let mut global_max = 0.0001_f32;
+
+    for i in 0..buckets {
+        let start = (i as f64 * step).floor() as usize;
+        let end = (((i + 1) as f64 * step).ceil() as usize)
+            .min(samples.len())
+            .max(start + 1)
+            .min(samples.len());
+        let mut peak = 0.0_f32;
+        for &s in &samples[start..end] {
+            let a = s.abs();
+            if a > peak {
+                peak = a;
+            }
+        }
+        if peak > global_max {
+            global_max = peak;
+        }
+        peaks.push(peak);
+    }
+
+    for p in &mut peaks {
+        *p = (*p / global_max).clamp(0.0, 1.0);
+    }
+    Ok(peaks)
+}
+
+/// 将 RGBA 帧编码为 PNG 字节流
+pub fn encode_rgba_to_png(frame: &RgbaFrame) -> MediaIoResult<Vec<u8>> {
+    let mut out = Vec::new();
+    {
+        let mut encoder = png::Encoder::new(Cursor::new(&mut out), frame.width, frame.height);
+        encoder.set_color(png::ColorType::Rgba);
+        encoder.set_depth(png::BitDepth::Eight);
+        encoder.set_compression(png::Compression::Fast);
+        let mut writer = encoder
+            .write_header()
+            .map_err(|e| MediaIoError::Parse(e.to_string()))?;
+        writer
+            .write_image_data(&frame.data)
+            .map_err(|e| MediaIoError::Parse(e.to_string()))?;
+    }
+    Ok(out)
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct TimeRangeSec {
+    pub start_sec: f64,
+    pub end_sec: f64,
+    pub duration_sec: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SilenceDetectionReport {
+    pub total_duration_sec: f64,
+    pub noise_db: f64,
+    pub min_duration_sec: f64,
+    pub silences: Vec<TimeRangeSec>,
+    pub speech_segments: Vec<TimeRangeSec>,
+    pub removable_silence_sec: f64,
+}
+
+/// 解析 FFmpeg `silencedetect` 的 stderr 日志并反推所有有声段
+pub fn parse_silencedetect_output(
+    stderr: &str,
+    total_duration_sec: f64,
+    noise_db: f64,
+    min_duration_sec: f64,
+) -> SilenceDetectionReport {
+    let mut silences: Vec<TimeRangeSec> = Vec::new();
+    let mut pending_start: Option<f64> = None;
+
+    for line in stderr.lines() {
+        if let Some(pos) = line.find("silence_start:") {
+            let tail = line[pos + "silence_start:".len()..].trim();
+            if let Some(tok) = tail.split_whitespace().next() {
+                if let Ok(s) = tok.parse::<f64>() {
+                    pending_start = Some(s.max(0.0));
+                }
+            }
+        } else if let Some(pos) = line.find("silence_end:") {
+            let tail = line[pos + "silence_end:".len()..].trim();
+            if let Some(tok) = tail.split_whitespace().next() {
+                if let Ok(end) = tok.parse::<f64>() {
+                    let start = pending_start.take().unwrap_or(0.0).max(0.0);
+                    let clamped_end = if total_duration_sec > 0.0 {
+                        end.min(total_duration_sec)
+                    } else {
+                        end
+                    };
+                    if clamped_end > start {
+                        silences.push(TimeRangeSec {
+                            start_sec: start,
+                            end_sec: clamped_end,
+                            duration_sec: clamped_end - start,
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    // 处理一直持续到片尾的未闭合静音段
+    if let Some(start) = pending_start {
+        if total_duration_sec > start {
+            silences.push(TimeRangeSec {
+                start_sec: start,
+                end_sec: total_duration_sec,
+                duration_sec: total_duration_sec - start,
+            });
+        }
+    }
+
+    let mut speech_segments: Vec<TimeRangeSec> = Vec::new();
+    let mut cursor = 0.0_f64;
+    for s in &silences {
+        if s.start_sec > cursor + 0.02 {
+            speech_segments.push(TimeRangeSec {
+                start_sec: cursor,
+                end_sec: s.start_sec,
+                duration_sec: s.start_sec - cursor,
+            });
+        }
+        cursor = cursor.max(s.end_sec);
+    }
+    if total_duration_sec > cursor + 0.02 {
+        speech_segments.push(TimeRangeSec {
+            start_sec: cursor,
+            end_sec: total_duration_sec,
+            duration_sec: total_duration_sec - cursor,
+        });
+    }
+
+    let removable_silence_sec = silences.iter().map(|s| s.duration_sec).sum();
+
+    SilenceDetectionReport {
+        total_duration_sec,
+        noise_db,
+        min_duration_sec,
+        silences,
+        speech_segments,
+        removable_silence_sec,
+    }
+}
+
+/// 使用 FFmpeg `silencedetect` 滤镜对本地音视频执行毫秒级声学气口/静音检测（无需语音模型）
+pub fn detect_audio_silences(
+    path: &Path,
+    noise_db: f64,
+    min_duration_sec: f64,
+) -> MediaIoResult<SilenceDetectionReport> {
+    let clamped_db = noise_db.clamp(-65.0, -5.0);
+    let clamped_dur = min_duration_sec.clamp(0.1, 10.0);
+    let total_duration_sec = probe_media_file(path)
+        .ok()
+        .and_then(|p| p.duration_sec)
+        .unwrap_or(0.0);
+
+    let file_url = format!("file:{}", path.display());
+    let af = format!("silencedetect=noise={clamped_db:.1}dB:d={clamped_dur:.3}");
+    let output = Command::new(resolve_ffmpeg_bin())
+        .args([
+            "-v",
+            "info",
+            "-nostdin",
+            "-protocol_whitelist",
+            "file",
+            "-i",
+            &file_url,
+            "-vn",
+            "-af",
+            &af,
+            "-f",
+            "null",
+            "-",
+        ])
+        .output()?;
+
+    if !output.status.success() {
+        return Err(MediaIoError::Process(
+            String::from_utf8_lossy(&output.stderr).to_string(),
+        ));
+    }
+
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    Ok(parse_silencedetect_output(
+        &stderr,
+        total_duration_sec,
+        clamped_db,
+        clamped_dur,
+    ))
+}
+
+#[cfg(test)]
+mod silence_tests {
+    use super::*;
+
+    #[test]
+    fn parses_silencedetect_and_builds_speech_segments() {
+        let log = "\
+[silencedetect @ 0x1] silence_start: 0.0\n\
+[silencedetect @ 0x1] silence_end: 1.2 | silence_duration: 1.2\n\
+[silencedetect @ 0x1] silence_start: 4.5\n\
+[silencedetect @ 0x1] silence_end: 6.0 | silence_duration: 1.5\n\
+[silencedetect @ 0x1] silence_start: 9.2\n";
+        let report = parse_silencedetect_output(log, 10.0, -32.0, 0.45);
+        assert_eq!(report.silences.len(), 3);
+        assert_eq!(report.speech_segments.len(), 2);
+        assert!((report.speech_segments[0].start_sec - 1.2).abs() < 1e-6);
+        assert!((report.speech_segments[0].end_sec - 4.5).abs() < 1e-6);
+        assert!((report.speech_segments[1].start_sec - 6.0).abs() < 1e-6);
+        assert!((report.speech_segments[1].end_sec - 9.2).abs() < 1e-6);
+        assert!((report.removable_silence_sec - 3.5).abs() < 1e-6);
+    }
+}

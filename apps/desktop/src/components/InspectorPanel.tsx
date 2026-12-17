@@ -1,0 +1,319 @@
+import type { TimelineItem } from "../editor/types";
+
+interface InspectorPanelProps {
+  item: TimelineItem | null;
+  fps: number;
+  playheadFrame: number;
+  onBeginGesture: () => void;
+  onEndGesture: () => void;
+  onUpdateItem: (itemId: string, patch: Partial<TimelineItem>) => void;
+  onSplitItem: (itemId: string) => void;
+  onToggleDisabled: (itemId: string) => void;
+  onDuplicateItem: (itemId: string) => void;
+  onDeleteItem: (itemId: string) => void;
+}
+
+export function InspectorPanel({
+  item,
+  fps,
+  playheadFrame,
+  onBeginGesture,
+  onEndGesture,
+  onUpdateItem,
+  onSplitItem,
+  onToggleDisabled,
+  onDuplicateItem,
+  onDeleteItem,
+}: InspectorPanelProps) {
+  if (!item) {
+    return (
+      <aside className="panel inspector-panel">
+        <div className="panel-header">
+          <span>属性检查器</span>
+        </div>
+        <div className="panel-body empty-inspector">
+          <p>在时间轴中选中一个片段以编辑属性</p>
+          <div className="shortcut-guide">
+            <div><kbd>A</kbd> / <kbd>B</kbd> 选择模式 / 剃刀分割模式</div>
+            <div><kbd>⌘B</kbd> / <kbd>⇧⌘B</kbd> 分割选中 / 批量分割全轨</div>
+            <div><kbd>Q</kbd> / <kbd>W</kbd> 向左快裁 / 向右快裁</div>
+            <div><kbd>V</kbd> / <kbd>N</kbd> / <kbd>M</kbd> 停用片段 / 吸附 / 标记</div>
+            <div><kbd>J</kbd> / <kbd>K</kbd> / <kbd>L</kbd> 倒放 / 暂停 / 倍速快进</div>
+            <div><kbd>↑</kbd> / <kbd>↓</kbd> 跳转上一个 / 下一个剪辑点</div>
+            <div><kbd>⇧Z</kbd> 一键适配时间轴 · <kbd>⌘E</kbd> 导出</div>
+          </div>
+        </div>
+      </aside>
+    );
+  }
+
+  const canSplit =
+    playheadFrame > item.startFrame && playheadFrame < item.startFrame + item.durationInFrames;
+
+  const updateTransform = (patch: Partial<TimelineItem["transform"]>) => {
+    onUpdateItem(item.id, { transform: { ...item.transform, ...patch } });
+  };
+
+  const updateFilters = (patch: Partial<TimelineItem["filters"]>) => {
+    onUpdateItem(item.id, { filters: { ...item.filters, ...patch } });
+  };
+
+  return (
+    <aside className="panel inspector-panel">
+      <div className="panel-header">
+        <span>属性 · {item.kind.toUpperCase()}</span>
+        <div className="header-actions">
+          <button
+            className="btn-xs"
+            disabled={!canSplit}
+            onClick={() => onSplitItem(item.id)}
+            title="在播放头位置切分 (⌘B)"
+          >
+            分割
+          </button>
+          <button
+            className={`btn-xs ${item.disabled ? "active" : ""}`}
+            onClick={() => onToggleDisabled(item.id)}
+            title="启用 / 停用片段 (V)"
+          >
+            {item.disabled ? "恢复" : "停用"}
+          </button>
+          <button className="btn-xs" onClick={() => onDuplicateItem(item.id)}>
+            复制
+          </button>
+          <button className="btn-xs danger" onClick={() => onDeleteItem(item.id)}>
+            删除
+          </button>
+        </div>
+      </div>
+
+      <div className="panel-body inspector-body">
+        <div className="field-group">
+          <label>名称</label>
+          <input
+            type="text"
+            value={item.label ?? ""}
+            onChange={(e) => onUpdateItem(item.id, { label: e.target.value })}
+          />
+        </div>
+
+        {item.kind === "text" && (
+          <div className="field-group">
+            <label>文字内容</label>
+            <textarea
+              rows={3}
+              value={item.text ?? ""}
+              onChange={(e) =>
+                onUpdateItem(item.id, {
+                  text: e.target.value,
+                  label: e.target.value.slice(0, 20) || "字幕文本",
+                })
+              }
+            />
+          </div>
+        )}
+
+        <div className="field-section">
+          <h3>时间与速度</h3>
+          <div className="field-row">
+            <span>起始帧</span>
+            <strong className="mono">
+              {item.startFrame} ({(item.startFrame / fps).toFixed(2)}s)
+            </strong>
+          </div>
+          <div className="field-row">
+            <span>时长</span>
+            <strong className="mono">
+              {item.durationInFrames} 帧 ({(item.durationInFrames / fps).toFixed(2)}s)
+            </strong>
+          </div>
+          <div className="field-row">
+            <span>源入点</span>
+            <strong className="mono">{item.srcInFrame} 帧</strong>
+          </div>
+          <label className="slider-row">
+            <span>倍速 ({item.playbackRate.toFixed(2)}x)</span>
+            <input
+              type="range"
+              min={0.25}
+              max={4}
+              step={0.05}
+              value={item.playbackRate}
+              onPointerDown={onBeginGesture}
+              onPointerUp={onEndGesture}
+              onChange={(e) =>
+                onUpdateItem(item.id, { playbackRate: Number(e.target.value) })
+              }
+            />
+          </label>
+        </div>
+
+        {item.kind !== "audio" && (
+          <>
+            <div className="field-section">
+              <h3>画面变换</h3>
+              <label className="slider-row">
+                <span>位置 X ({item.transform.x.toFixed(0)}%)</span>
+                <input
+                  type="range"
+                  min={-100}
+                  max={100}
+                  step={1}
+                  value={item.transform.x}
+                  onPointerDown={onBeginGesture}
+                  onPointerUp={onEndGesture}
+                  onChange={(e) => updateTransform({ x: Number(e.target.value) })}
+                />
+              </label>
+              <label className="slider-row">
+                <span>位置 Y ({item.transform.y.toFixed(0)}%)</span>
+                <input
+                  type="range"
+                  min={-100}
+                  max={100}
+                  step={1}
+                  value={item.transform.y}
+                  onPointerDown={onBeginGesture}
+                  onPointerUp={onEndGesture}
+                  onChange={(e) => updateTransform({ y: Number(e.target.value) })}
+                />
+              </label>
+              <label className="slider-row">
+                <span>缩放 ({Math.round(item.transform.scaleX * 100)}%)</span>
+                <input
+                  type="range"
+                  min={0.1}
+                  max={3}
+                  step={0.02}
+                  value={item.transform.scaleX}
+                  onPointerDown={onBeginGesture}
+                  onPointerUp={onEndGesture}
+                  onChange={(e) => {
+                    const s = Number(e.target.value);
+                    updateTransform({ scaleX: s, scaleY: s });
+                  }}
+                />
+              </label>
+              <label className="slider-row">
+                <span>旋转 ({item.transform.rotation.toFixed(0)}°)</span>
+                <input
+                  type="range"
+                  min={-180}
+                  max={180}
+                  step={1}
+                  value={item.transform.rotation}
+                  onPointerDown={onBeginGesture}
+                  onPointerUp={onEndGesture}
+                  onChange={(e) => updateTransform({ rotation: Number(e.target.value) })}
+                />
+              </label>
+              <label className="slider-row">
+                <span>不透明度 ({Math.round(item.transform.opacity * 100)}%)</span>
+                <input
+                  type="range"
+                  min={0}
+                  max={1}
+                  step={0.01}
+                  value={item.transform.opacity}
+                  onPointerDown={onBeginGesture}
+                  onPointerUp={onEndGesture}
+                  onChange={(e) => updateTransform({ opacity: Number(e.target.value) })}
+                />
+              </label>
+            </div>
+
+            <div className="field-section">
+              <h3>基础调色</h3>
+              <label className="slider-row">
+                <span>亮度 ({item.filters.brightness.toFixed(2)})</span>
+                <input
+                  type="range"
+                  min={0.2}
+                  max={2}
+                  step={0.02}
+                  value={item.filters.brightness}
+                  onPointerDown={onBeginGesture}
+                  onPointerUp={onEndGesture}
+                  onChange={(e) => updateFilters({ brightness: Number(e.target.value) })}
+                />
+              </label>
+              <label className="slider-row">
+                <span>对比度 ({item.filters.contrast.toFixed(2)})</span>
+                <input
+                  type="range"
+                  min={0.2}
+                  max={2}
+                  step={0.02}
+                  value={item.filters.contrast}
+                  onPointerDown={onBeginGesture}
+                  onPointerUp={onEndGesture}
+                  onChange={(e) => updateFilters({ contrast: Number(e.target.value) })}
+                />
+              </label>
+              <label className="slider-row">
+                <span>饱和度 ({item.filters.saturation.toFixed(2)})</span>
+                <input
+                  type="range"
+                  min={0}
+                  max={2.5}
+                  step={0.02}
+                  value={item.filters.saturation}
+                  onPointerDown={onBeginGesture}
+                  onPointerUp={onEndGesture}
+                  onChange={(e) => updateFilters({ saturation: Number(e.target.value) })}
+                />
+              </label>
+            </div>
+          </>
+        )}
+
+        {(item.kind === "video" || item.kind === "audio") && (
+          <div className="field-section">
+            <h3>音频与淡入淡出</h3>
+            <label className="slider-row">
+              <span>音量 ({Math.round(item.volume * 100)}%)</span>
+              <input
+                type="range"
+                min={0}
+                max={2}
+                step={0.02}
+                value={item.volume}
+                onPointerDown={onBeginGesture}
+                onPointerUp={onEndGesture}
+                onChange={(e) => onUpdateItem(item.id, { volume: Number(e.target.value) })}
+              />
+            </label>
+            <label className="slider-row">
+              <span>淡入 ({item.fadeInFrames} 帧)</span>
+              <input
+                type="range"
+                min={0}
+                max={Math.min(120, item.durationInFrames)}
+                step={1}
+                value={item.fadeInFrames}
+                onPointerDown={onBeginGesture}
+                onPointerUp={onEndGesture}
+                onChange={(e) => onUpdateItem(item.id, { fadeInFrames: Number(e.target.value) })}
+              />
+            </label>
+            <label className="slider-row">
+              <span>淡出 ({item.fadeOutFrames} 帧)</span>
+              <input
+                type="range"
+                min={0}
+                max={Math.min(120, item.durationInFrames)}
+                step={1}
+                value={item.fadeOutFrames}
+                onPointerDown={onBeginGesture}
+                onPointerUp={onEndGesture}
+                onChange={(e) =>
+                  onUpdateItem(item.id, { fadeOutFrames: Number(e.target.value) })
+                }
+              />
+            </label>
+          </div>
+        )}
+      </div>
+    </aside>
+  );
+}

@@ -1,0 +1,10 @@
+//! OpenCut 核心领域模型与二期扩展接口契约
+//!
+//! 对齐 OpenChatCut `ProjectDoc` (V3) 时间轴 Schema，作为前端 TS 与 Rust 渲染/存储层的单一事实源（SSOT）。
+
+pub mod ext;
+pub mod project;
+pub mod srt;
+
+pub use project::*;
+pub use srt::{format_srt, parse_srt, CaptionCue};

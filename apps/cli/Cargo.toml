@@ -1,0 +1,18 @@
+[package]
+name = "opencut-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "occ"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+opencut-mcp-server.workspace = true
+opencut-pal.workspace = true
+reqwest.workspace = true
+serde_json.workspace = true
+tokio.workspace = true

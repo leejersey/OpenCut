@@ -1,0 +1,652 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { runLocalIntentTurn, type DraftProposal } from "../agent/planner";
+import {
+  desktopBridge,
+  isTauriRuntime,
+  type AgentProviderInfo,
+  type LoadedSkill,
+  type SkillSummary,
+} from "../bridge";
+import type { ProjectDoc } from "../editor/types";
+
+interface ChatMessage {
+  id: string;
+  role: "user" | "assistant";
+  text: string;
+  meta?: string;
+}
+
+interface AgentPanelProps {
+  doc: ProjectDoc;
+  playheadFrame: number;
+  pendingProposal: DraftProposal | null;
+  previewingDraft: boolean;
+  onSetPendingProposal: (proposal: DraftProposal | null) => void;
+  onTogglePreviewDraft: () => void;
+  onApproveProposal: (proposal: DraftProposal) => void;
+  onDiscardProposal: () => void;
+  onBeforeExternalTurn?: () => Promise<ProjectDoc>;
+  onOpenMcpModal: () => void;
+}
+
+interface SavedAgentSelection {
+  agentId: string;
+  model: string;
+  effort: string;
+}
+
+const AGENT_SEL_STORAGE_KEY = "opencut:agent-selection:v2";
+
+const QUICK_PROMPTS = [
+  "口播自动粗剪（去气口/去口误/同步字幕并自查）",
+  "成片审片自查（检查黑缝、切点画面与字幕）",
+  "同步并校对 C1 字幕",
+  "通透提亮调色",
+];
+
+function loadSavedSelection(): SavedAgentSelection | null {
+  try {
+    const raw = localStorage.getItem(AGENT_SEL_STORAGE_KEY);
+    if (raw) return JSON.parse(raw) as SavedAgentSelection;
+  } catch {
+    // ignore
+  }
+  return null;
+}
+
+function AgentBrandIcon({ id }: { id: string }) {
+  if (id === "antigravity") {
+    return (
+      <svg className="agent-brand-svg" viewBox="0 0 24 24" aria-hidden="true">
+        <defs>
+          <linearGradient id="agyGrad" x1="0" y1="0" x2="1" y2="1">
+            <stop offset="0%" stopColor="#60a5fa" />
+            <stop offset="100%" stopColor="#f59e0b" />
+          </linearGradient>
+        </defs>
+        <path d="M12 3L4.5 20L12 16.2L19.5 20L12 3Z" fill="url(#agyGrad)" />
+      </svg>
+    );
+  }
+  return (
+    <svg
+      className="agent-brand-svg"
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="1.7"
+      aria-hidden="true"
+    >
+      <circle cx="12" cy="12" r="8.5" />
+      <path d="M12 6.5v11M6.5 12h11M8.2 8.2l7.6 7.6M15.8 8.2l-7.6 7.6" opacity="0.85" />
+    </svg>
+  );
+}
+
+export function AgentPanel({
+  doc,
+  playheadFrame,
+  pendingProposal,
+  previewingDraft,
+  onSetPendingProposal,
+  onTogglePreviewDraft,
+  onApproveProposal,
+  onDiscardProposal,
+  onBeforeExternalTurn,
+  onOpenMcpModal,
+}: AgentPanelProps) {
+  const [messages, setMessages] = useState<ChatMessage[]>([
+    {
+      id: "welcome",
+      role: "assistant",
+      text: "已自动探测本机 Codex 与 Antigravity，选择后会自动链接 OpenCut 本地 MCP Server，直接在这里发指令就能操作时间轴。",
+    },
+  ]);
+  const [input, setInput] = useState("");
+  const [running, setRunning] = useState(false);
+  const [elapsedSec, setElapsedSec] = useState(0);
+  const [cancelling, setCancelling] = useState(false);
+
+  const [agents, setAgents] = useState<AgentProviderInfo[]>([]);
+  const [scanning, setScanning] = useState(false);
+  const [selectedAgentId, setSelectedAgentId] = useState<string>("antigravity");
+  const [selectedModel, setSelectedModel] = useState<string>("Gemini 4 Neon");
+  const [selectedEffort, setSelectedEffort] = useState<string>("High");
+  const [connectNotice, setConnectNotice] = useState<string | null>(null);
+
+  const [popoverOpen, setPopoverOpen] = useState(false);
+  const [activeSubmenu, setActiveSubmenu] = useState<"model" | "effort" | null>("model");
+
+  const [skills, setSkills] = useState<SkillSummary[]>([]);
+  const [activeSkill, setActiveSkill] = useState<LoadedSkill | null>(null);
+
+  const pickerAnchorRef = useRef<HTMLDivElement | null>(null);
+
+  const activeProvider = useMemo(
+    () => agents.find((a) => a.id === selectedAgentId) ?? agents[0] ?? null,
+    [agents, selectedAgentId]
+  );
+
+  const activeModelOption = useMemo(() => {
+    if (!activeProvider) return null;
+    return (
+      activeProvider.models.find((m) => m.id === selectedModel) ??
+      activeProvider.models[0] ??
+      null
+    );
+  }, [activeProvider, selectedModel]);
+
+  const availableEfforts = useMemo(() => {
+    if (activeModelOption?.efforts && activeModelOption.efforts.length > 0) {
+      return activeModelOption.efforts;
+    }
+    return activeProvider?.efforts ?? ["Low", "Medium", "High"];
+  }, [activeModelOption, activeProvider]);
+
+  const persistSelection = useCallback((agentId: string, model: string, effort: string) => {
+    try {
+      localStorage.setItem(
+        AGENT_SEL_STORAGE_KEY,
+        JSON.stringify({ agentId, model, effort } satisfies SavedAgentSelection)
+      );
+    } catch {
+      // ignore
+    }
+  }, []);
+
+  const refreshAgents = useCallback(async (autoConnectDetected = false, forceRefresh = false) => {
+    setScanning(true);
+    try {
+      const list = await desktopBridge.discoverAgents(forceRefresh);
+      setAgents(list);
+
+      const saved = loadSavedSelection();
+      const preferred =
+        (saved && list.find((a) => a.id === saved.agentId && a.detected)) ||
+        list.find((a) => a.id === "antigravity" && a.detected) ||
+        list.find((a) => a.id === "codex" && a.detected) ||
+        list[0];
+
+      if (preferred) {
+        const nextModel =
+          saved &&
+          saved.agentId === preferred.id &&
+          preferred.models.some((m) => m.id === saved.model)
+            ? saved.model
+            : preferred.defaultModel;
+        const nextEffort =
+          saved && saved.agentId === preferred.id && preferred.efforts.includes(saved.effort)
+            ? saved.effort
+            : preferred.defaultEffort;
+
+        setSelectedAgentId(preferred.id);
+        setSelectedModel(nextModel);
+        setSelectedEffort(nextEffort);
+
+        // 启动时对本机已探测到的 Codex / Antigravity 自动链接本地 MCP
+        if (autoConnectDetected && isTauriRuntime()) {
+          const toConnect = list.filter((a) => a.detected && !a.mcpConnected);
+          for (const target of toConnect) {
+            desktopBridge
+              .autoConnectAgent(target.id)
+              .then((res) => {
+                if (res.connected) {
+                  setConnectNotice(res.message);
+                  setAgents((prev) =>
+                    prev.map((a) => (a.id === target.id ? { ...a, mcpConnected: true } : a))
+                  );
+                }
+              })
+              .catch(() => {});
+          }
+        }
+      }
+    } finally {
+      setScanning(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    refreshAgents(true);
+    desktopBridge
+      .listSkills()
+      .then(setSkills)
+      .catch(() => {});
+  }, [refreshAgents]);
+
+  useEffect(() => {
+    if (!running) {
+      setElapsedSec(0);
+      setCancelling(false);
+      return;
+    }
+    setElapsedSec(0);
+    const timer = window.setInterval(() => {
+      setElapsedSec((s) => s + 1);
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, [running]);
+
+  useEffect(() => {
+    if (!popoverOpen) return;
+    const onPointerDown = (e: PointerEvent) => {
+      if (pickerAnchorRef.current && !pickerAnchorRef.current.contains(e.target as Node)) {
+        setPopoverOpen(false);
+      }
+    };
+    window.addEventListener("pointerdown", onPointerDown);
+    return () => window.removeEventListener("pointerdown", onPointerDown);
+  }, [popoverOpen]);
+
+  const handleSelectAgent = async (provider: AgentProviderInfo) => {
+    if (!provider.detected) return;
+    const nextModel = provider.defaultModel;
+    const nextEffort = provider.defaultEffort;
+    setSelectedAgentId(provider.id);
+    setSelectedModel(nextModel);
+    setSelectedEffort(nextEffort);
+    setActiveSubmenu("model");
+    persistSelection(provider.id, nextModel, nextEffort);
+
+    try {
+      const res = await desktopBridge.autoConnectAgent(provider.id);
+      setConnectNotice(res.message);
+      setAgents((prev) =>
+        prev.map((a) => (a.id === provider.id ? { ...a, mcpConnected: res.connected } : a))
+      );
+    } catch (err) {
+      setConnectNotice(`自动链接失败: ${String(err)}`);
+    }
+  };
+
+  const handleSelectModel = (modelId: string) => {
+    setSelectedModel(modelId);
+    const modelOpt = activeProvider?.models.find((m) => m.id === modelId);
+    const nextEfforts = modelOpt?.efforts ?? activeProvider?.efforts ?? [];
+    const nextEffort =
+      nextEfforts.length > 0 && !nextEfforts.includes(selectedEffort)
+        ? modelOpt?.defaultEffort || nextEfforts[0]
+        : selectedEffort;
+    setSelectedEffort(nextEffort);
+    persistSelection(selectedAgentId, modelId, nextEffort);
+  };
+
+  const handleSelectEffort = (effort: string) => {
+    setSelectedEffort(effort);
+    persistSelection(selectedAgentId, selectedModel, effort);
+  };
+
+  const handleLoadSkill = async (slug: string) => {
+    if (!slug) {
+      setActiveSkill(null);
+      return;
+    }
+    const loaded = await desktopBridge.loadSkill(slug);
+    if (loaded) setActiveSkill(loaded);
+  };
+
+  const handleCancelRunning = async () => {
+    if (!running || cancelling) return;
+    setCancelling(true);
+    try {
+      await desktopBridge.cancelExternalAgentTurn();
+    } catch {
+      // ignore
+    }
+  };
+
+  const handleSubmit = async (rawPrompt?: string) => {
+    const prompt = (rawPrompt ?? input).trim();
+    if (!prompt || running) return;
+    setInput("");
+    setPopoverOpen(false);
+    setMessages((prev) => [...prev, { id: `u_${Date.now()}`, role: "user", text: prompt }]);
+    setRunning(true);
+
+    try {
+      if (isTauriRuntime() && activeProvider?.detected) {
+        const latestDoc = onBeforeExternalTurn ? await onBeforeExternalTurn() : doc;
+        const res = await desktopBridge.runExternalAgentTurn({
+          agentId: selectedAgentId,
+          model: selectedModel,
+          effort: selectedEffort,
+          prompt,
+          projectId: latestDoc.id,
+          playheadFrame,
+          skillContent: activeSkill?.content ?? null,
+        });
+        setMessages((prev) => [
+          ...prev,
+          {
+            id: `a_${Date.now()}`,
+            role: "assistant",
+            text: res.reply,
+            meta: `${activeProvider.name} · ${activeModelOption?.label ?? selectedModel} · ${selectedEffort}`,
+          },
+        ]);
+      } else {
+        // 浏览器预览模式或本机未安装 CLI 时自动平滑回退本地 Draft 意图引擎
+        const res = runLocalIntentTurn(doc, prompt, playheadFrame);
+        setMessages((prev) => [
+          ...prev,
+          { id: `a_${Date.now()}`, role: "assistant", text: res.reply, meta: "本地 Draft 兜底" },
+        ]);
+        if (res.proposal) onSetPendingProposal(res.proposal);
+      }
+    } catch (err) {
+      setMessages((prev) => [
+        ...prev,
+        { id: `e_${Date.now()}`, role: "assistant", text: `执行失败：${String(err)}` },
+      ]);
+    } finally {
+      setRunning(false);
+    }
+  };
+
+  return (
+    <div className="agent-panel">
+      <div className="agent-toolbar">
+        <select
+          className="skill-select"
+          value={activeSkill?.slug ?? ""}
+          onChange={(e) => handleLoadSkill(e.target.value)}
+          title="按需加载剪辑技能 (SKILL.md)"
+        >
+          <option value="">技能：默认通用</option>
+          {skills.map((s) => (
+            <option key={s.slug} value={s.slug}>
+              {s.title} ({s.source})
+            </option>
+          ))}
+        </select>
+        <button className="btn-xs" onClick={onOpenMcpModal} title="查看本地 MCP 连接详情">
+          MCP
+        </button>
+      </div>
+
+      {connectNotice && (
+        <div className="agent-connect-toast" onClick={() => setConnectNotice(null)}>
+          <span className="status-dot green" />
+          <span>{connectNotice}</span>
+        </div>
+      )}
+
+      <div className="agent-messages">
+        {messages.map((m) => (
+          <div key={m.id} className={`chat-bubble ${m.role}`}>
+            {m.meta && <div className="chat-meta">{m.meta}</div>}
+            {m.text}
+          </div>
+        ))}
+
+        {pendingProposal && (
+          <div className="draft-card">
+            <div className="draft-card-head">
+              <strong>待审阅 Draft 提案</strong>
+              <span className="kind-tag video">{pendingProposal.actions.length} 步改动</span>
+            </div>
+            <ul className="draft-steps">
+              {pendingProposal.steps.map((s, idx) => (
+                <li key={idx}>{s}</li>
+              ))}
+            </ul>
+            <div className="draft-actions">
+              <button
+                className={`btn-xs ${previewingDraft ? "active" : ""}`}
+                onClick={onTogglePreviewDraft}
+              >
+                {previewingDraft ? "退出草稿预览" : "👁 预览草稿"}
+              </button>
+              <button
+                className="btn-xs primary"
+                onClick={() => onApproveProposal(pendingProposal)}
+              >
+                ✓ 批准应用
+              </button>
+              <button className="btn-xs danger" onClick={onDiscardProposal}>
+                丢弃
+              </button>
+            </div>
+          </div>
+        )}
+      </div>
+
+      <div className="quick-chips">
+        {QUICK_PROMPTS.map((q) => (
+          <button key={q} className="chip-btn" disabled={running} onClick={() => handleSubmit(q)}>
+            {q}
+          </button>
+        ))}
+      </div>
+
+      {running && (
+        <div className="agent-running-bar">
+          <span className="running-pulse-dot" />
+          <span className="running-label">
+            {activeProvider?.name ?? "Agent"} · {activeModelOption?.label ?? selectedModel} 正在通过
+            MCP 剪辑… 已耗时 {elapsedSec}s
+          </span>
+          <button
+            type="button"
+            className="agent-stop-btn"
+            disabled={cancelling}
+            onClick={handleCancelRunning}
+            title="终止当前正在执行的外部 Agent 进程"
+          >
+            {cancelling ? "正在停止…" : "■ 停止"}
+          </button>
+        </div>
+      )}
+
+      {/* 复刻参考图：底部输入框 + 胶囊触发器 + 向上双栏级联选择器（Codex / Antigravity） */}
+      <div className="agent-composer" ref={pickerAnchorRef}>
+        {popoverOpen && (
+          <div className="agent-popover-stack">
+            {activeSubmenu === "model" && activeProvider && (
+              <div className="agent-submenu-card">
+                {activeProvider.models.map((m) => {
+                  const isSelected = m.id === (activeModelOption?.id ?? selectedModel);
+                  return (
+                    <button
+                      key={m.id}
+                      type="button"
+                      className={`agent-menu-row ${isSelected ? "selected" : ""}`}
+                      onClick={() => handleSelectModel(m.id)}
+                    >
+                      <span className="menu-row-label">{m.label}</span>
+                      <span className="menu-row-right">
+                        {m.isNew && <span className="new-pill">New</span>}
+                        {isSelected && <span className="amber-dot" />}
+                      </span>
+                    </button>
+                  );
+                })}
+              </div>
+            )}
+
+            {activeSubmenu === "effort" && activeProvider && (
+              <div className="agent-submenu-card effort-menu">
+                {availableEfforts.map((eff) => {
+                  const isSelected = eff === selectedEffort;
+                  return (
+                    <button
+                      key={eff}
+                      type="button"
+                      className={`agent-menu-row ${isSelected ? "selected" : ""}`}
+                      onClick={() => handleSelectEffort(eff)}
+                    >
+                      <span className="menu-row-label">{eff}</span>
+                      <span className="menu-row-right">
+                        {isSelected && <span className="amber-dot" />}
+                      </span>
+                    </button>
+                  );
+                })}
+              </div>
+            )}
+
+            <div className="agent-main-card">
+              <div className="agent-card-header">
+                <span>Agent 选择</span>
+                <button
+                  type="button"
+                  className={`icon-refresh-btn ${scanning ? "spinning" : ""}`}
+                  onClick={() => refreshAgents(true, true)}
+                  title="重新拉取本机 Codex / Antigravity 最新模型列表并同步 MCP"
+                >
+                  ↻
+                </button>
+              </div>
+
+              <div className="agent-provider-list">
+                {agents.map((provider) => {
+                  const isSelected = provider.id === selectedAgentId;
+                  return (
+                    <button
+                      key={provider.id}
+                      type="button"
+                      disabled={!provider.detected}
+                      className={`agent-menu-row ${isSelected ? "selected" : ""}`}
+                      onClick={() => handleSelectAgent(provider)}
+                      title={
+                        provider.detected
+                          ? `${provider.binaryPath ?? provider.name} · ${
+                              provider.mcpConnected ? "MCP 已自动链接" : "点击自动链接 MCP"
+                            }`
+                          : `未在本机检测到 ${provider.name} CLI`
+                      }
+                    >
+                      <span className="menu-row-left">
+                        <AgentBrandIcon id={provider.id} />
+                        <span className="menu-row-label">{provider.name}</span>
+                      </span>
+                      <span className="menu-row-right">
+                        {!provider.detected ? (
+                          <span className="not-found-tag">未安装</span>
+                        ) : isSelected ? (
+                          <span className="amber-dot" />
+                        ) : provider.mcpConnected ? (
+                          <span className="linked-dot" title="MCP 已自动链接" />
+                        ) : null}
+                      </span>
+                    </button>
+                  );
+                })}
+              </div>
+
+              <div className="agent-menu-divider" />
+
+              <div className="agent-section-label">设置</div>
+
+              <button
+                type="button"
+                className={`agent-setting-row ${activeSubmenu === "model" ? "active" : ""}`}
+                onMouseEnter={() => setActiveSubmenu("model")}
+                onClick={() => setActiveSubmenu((s) => (s === "model" ? null : "model"))}
+              >
+                <span>模型</span>
+                <span className="setting-value">
+                  <span>{activeModelOption?.label ?? selectedModel}</span>
+                  <span className="chevron">›</span>
+                </span>
+              </button>
+
+              <button
+                type="button"
+                className={`agent-setting-row ${activeSubmenu === "effort" ? "active" : ""}`}
+                onMouseEnter={() => setActiveSubmenu("effort")}
+                onClick={() => setActiveSubmenu((s) => (s === "effort" ? null : "effort"))}
+              >
+                <span>推理强度</span>
+                <span className="setting-value">
+                  <span>{selectedEffort}</span>
+                  <span className="chevron">›</span>
+                </span>
+              </button>
+
+              {activeProvider && (
+                <div className="agent-mcp-footer">
+                  <span className="mcp-link-indicator">
+                    <span
+                      className={`status-dot ${activeProvider.mcpConnected ? "green" : "amber"}`}
+                    />
+                    {activeProvider.mcpConnected ? "MCP 已自动链接" : "点击自动链接 MCP"}
+                  </span>
+                  <button
+                    type="button"
+                    className="relink-btn"
+                    onClick={() => handleSelectAgent(activeProvider)}
+                  >
+                    重新链接
+                  </button>
+                </div>
+              )}
+            </div>
+          </div>
+        )}
+
+        <form
+          className="composer-box"
+          onSubmit={(e) => {
+            e.preventDefault();
+            handleSubmit();
+          }}
+        >
+          <textarea
+            className="composer-textarea"
+            rows={2}
+            placeholder="告诉 Agent 你想怎么剪辑（Enter 发送，Shift+Enter 换行）…"
+            value={input}
+            disabled={running}
+            onChange={(e) => setInput(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === "Enter" && !e.shiftKey) {
+                e.preventDefault();
+                handleSubmit();
+              }
+            }}
+          />
+          <div className="composer-footer">
+            <button
+              type="button"
+              className={`agent-pill-trigger ${popoverOpen ? "open" : ""}`}
+              onClick={() => {
+                setPopoverOpen((v) => !v);
+                setActiveSubmenu("model");
+              }}
+              title="切换 Codex / Antigravity、模型与推理强度"
+            >
+              <AgentBrandIcon id={selectedAgentId} />
+              <span className="pill-model-name">
+                {activeModelOption?.label ?? selectedModel}
+              </span>
+              <span className="pill-effort">{selectedEffort}</span>
+              <span className="pill-caret">{popoverOpen ? "⌄" : "⌃"}</span>
+            </button>
+
+            {running ? (
+              <button
+                className="composer-send-btn stop"
+                type="button"
+                disabled={cancelling}
+                onClick={handleCancelRunning}
+                title="停止当前 AI 剪辑任务"
+              >
+                ■
+              </button>
+            ) : (
+              <button
+                className="composer-send-btn"
+                type="submit"
+                disabled={!input.trim()}
+                title="发送给当前选中的 Agent"
+              >
+                ↑
+              </button>
+            )}
+          </div>
+        </form>
+      </div>
+    </div>
+  );
+}

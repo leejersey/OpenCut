@@ -1,0 +1,60 @@
+[workspace]
+resolver = "2"
+members = [
+    "apps/cli",
+    "apps/desktop/src-tauri",
+    "crates/pal",
+    "crates/core",
+    "crates/storage",
+    "crates/media-io",
+    "crates/gpu-engine",
+    "crates/audio-engine",
+    "crates/inference",
+    "crates/mcp-server",
+    "crates/export",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "AGPL-3.0-or-later"
+authors = ["OpenCut Contributors"]
+
+[workspace.dependencies]
+anyhow = "1"
+async-trait = "0.1"
+axum = "0.8"
+base64 = "0.23"
+bytemuck = { version = "1", features = ["derive"] }
+chrono = { version = "0.4", features = ["serde"] }
+clap = { version = "4", features = ["derive"] }
+cosmic-text = "0.14"
+dirs = "6"
+png = "0.18"
+pollster = "0.4"
+reqwest = { version = "0.13", default-features = false, features = ["json"] }
+rusqlite = { version = "0.32", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tauri = { version = "2", features = ["protocol-asset"] }
+tauri-build = { version = "2", features = [] }
+tauri-plugin-dialog = "2"
+tauri-plugin-opener = "2"
+thiserror = "2"
+tokio = { version = "1", features = ["full"] }
+tower = "0.5"
+http-body-util = "0.1"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+uuid = { version = "1", features = ["v4", "serde"] }
+wgpu = "24"
+
+opencut-pal = { path = "crates/pal" }
+opencut-core = { path = "crates/core" }
+opencut-storage = { path = "crates/storage" }
+opencut-media-io = { path = "crates/media-io" }
+opencut-gpu-engine = { path = "crates/gpu-engine" }
+opencut-audio-engine = { path = "crates/audio-engine" }
+opencut-inference = { path = "crates/inference" }
+opencut-mcp-server = { path = "crates/mcp-server" }
+opencut-export = { path = "crates/export" }
