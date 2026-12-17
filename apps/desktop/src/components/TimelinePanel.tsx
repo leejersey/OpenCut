@@ -1,4 +1,5 @@
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { resolveTransitions, transitionLabel } from "../editor/transitions";
 import { defaultTrackKindForClip, isClipCompatibleWithTrack } from "../editor/reducer";
 import type { EditorToolMode } from "../editor/shortcuts";
 import {
@@ -273,6 +274,8 @@ export const TimelinePanel = memo(function TimelinePanel({
     if (toolMode !== "blade") return [];
     return collectTimelineSnapPoints(timeline, { playheadFrame });
   }, [playheadFrame, timeline, toolMode]);
+
+  const resolvedTransitions = useMemo(() => resolveTransitions(timeline), [timeline]);
 
   const itemsByTrack = useMemo(() => {
     const map = new Map<string, TimelineItem[]>();
@@ -1258,6 +1261,25 @@ export const TimelinePanel = memo(function TimelinePanel({
                       </div>
                     );
                   })}
+
+                  {resolvedTransitions
+                    .filter((t) => t.outgoing.trackId === trackId)
+                    .map((t) => (
+                      <div
+                        key={t.transition.id}
+                        className="transition-badge"
+                        style={{
+                          left: `${t.startFrame * pxPerFrame}px`,
+                          width: `${Math.max(12, (t.endFrame - t.startFrame) * pxPerFrame)}px`,
+                        }}
+                        title={`${transitionLabel(t.transition.type)} · ${(
+                          (t.endFrame - t.startFrame) /
+                          Math.max(1, timeline.fps)
+                        ).toFixed(2)}s（选中前一片段可在属性面板修改）`}
+                      >
+                        ⧓
+                      </div>
+                    ))}
 
                   {showGhostHere && draggingAsset && (
                     <div

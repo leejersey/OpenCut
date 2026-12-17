@@ -12,7 +12,7 @@ use crate::skills::{list_skills, load_skill};
 use crate::McpServerState;
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
 use opencut_core::{
-    ClipFilters, ClipKind, ClipTransform, MarkerItem, MediaKind, ProjectDoc, TimelineItem,
+    ClipFilters, ClipKind, ClipTransform, MarkerItem, MediaKind, ProjectDoc, TimelineItem, TransitionItem,
 };
 use opencut_gpu_engine::GpuCompositor;
 use opencut_inference::{
@@ -121,6 +121,9 @@ pub fn tool_definitions() -> Value {
                     "brightness": { "type": "number" },
                     "contrast": { "type": "number" },
                     "saturation": { "type": "number" },
+                    "blur": { "type": "number", "description": "模糊半径（时间轴分辨率像素）" },
+                    "lutPath": { "type": ["string", "null"], "description": "3D LUT（.cube）本地路径；空字符串或 null 移除 LUT" },
+                    "lutStrength": { "type": "number", "description": "LUT 混合强度 0~1，默认 1" },
                     "x": { "type": "number" },
                     "y": { "type": "number" },
                     "scale": { "type": "number" },
@@ -268,6 +271,19 @@ pub fn tool_definitions() -> Value {
                     "rippleLinkedTracks": { "type": "boolean", "description": "是否让其他轨道（B-Roll、贴纸、音乐、音效、标记）跟随口播剪辑联动移动，默认 true" },
                     "snapToSilence": { "type": "boolean", "description": "是否按源音频能量把切点吸附到真实静音（修正 ASR 时间戳偏早导致的吞字/切音卡顿），默认 true" }
                 }
+            }
+        },
+        {
+            "name": "set_transition",
+            "description": "在某片段与其同轨首尾相接的下一片段之间设置 / 修改 / 移除转场（以切点为中心，画面与音频同步交叉过渡）。type: crossfade(叠化) | dip-black(闪黑) | wipe-left(左擦除) | slide-left(左滑动) | zoom-in(推近)；type 为 none 表示移除。口播跳剪一般不加转场，换话题 / 段落切换时用短叠化或闪黑。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "outgoingItemId": { "type": "string", "description": "前一片段 ID（转场加在它与下一片段之间）" },
+                    "type": { "type": "string", "description": "crossfade | dip-black | wipe-left | slide-left | zoom-in | none" },
+                    "durationSec": { "type": "number", "description": "转场时长（秒），默认 0.5，最长受两侧片段时长限制" }
+                },
+                "required": ["outgoingItemId", "type"]
             }
         },
         {
@@ -838,6 +854,22 @@ fn dispatch_tool(state: &McpServerState, name: &str, args: &Value) -> Result<Val
             if let Some(v) = args["saturation"].as_f64() {
                 item.filters.saturation = v as f32;
             }
+            if let Some(v) = args["blur"].as_f64() {
+                item.filters.blur = (v as f32).max(0.0);
+            }
+            // lutPath: 字符串设置 LUT，空字符串或 null 移除
+            if let Some(v) = args.get("lutPath") {
+                let path = v.as_str().map(str::trim).filter(|p| !p.is_empty());
+                if let Some(p) = path {
+                    if !std::path::Path::new(p).is_file() {
+                        return Err(format!("LUT 文件不存在: {p}"));
+                    }
+                }
+                item.filters.lut_path = path.map(str::to_string);
+            }
+            if let Some(v) = args["lutStrength"].as_f64() {
+                item.filters.lut_strength = (v as f32).clamp(0.0, 1.0);
+            }
             if let Some(v) = args["x"].as_f64() {
                 item.transform.x = v as f32;
             }
@@ -1366,6 +1398,10 @@ fn dispatch_tool(state: &McpServerState, name: &str, args: &Value) -> Result<Val
 
             let first_new_id = new_clips.first().map(|c| c.id.clone());
             tl.items.extend(new_clips.iter().cloned());
+            // 原片段已被拆成新片段：清理引用了它的转场
+            let ids: std::collections::HashSet<&str> = tl.items.iter().map(|i| i.id.as_str()).collect();
+            tl.transitions
+                .retain(|t| ids.contains(t.outgoing_item_id.as_str()) && ids.contains(t.incoming_item_id.as_str()));
             tl.selected_id = first_new_id.clone();
             tl.selected_ids = first_new_id.into_iter().collect();
 
@@ -1477,6 +1513,76 @@ fn dispatch_tool(state: &McpServerState, name: &str, args: &Value) -> Result<Val
                 obj.insert("projectRevision".into(), json!(saved.revision));
             }
             Ok(text_result(res))
+        }
+
+        "set_transition" => {
+            let outgoing_id = args["outgoingItemId"]
+                .as_str()
+                .filter(|s| !s.trim().is_empty())
+                .ok_or_else(|| "set_transition 需要 outgoingItemId".to_string())?;
+            let kind = args["type"].as_str().unwrap_or("crossfade").trim().to_ascii_lowercase();
+            let mut doc = load_target_doc(state)?;
+            let expected = doc.revision;
+            let active_id = doc.active_timeline_id.clone();
+            let tl = doc
+                .timelines
+                .iter_mut()
+                .find(|t| t.id == active_id)
+                .ok_or_else(|| "未找到活跃时间轴".to_string())?;
+            let outgoing = tl
+                .items
+                .iter()
+                .find(|i| i.id == outgoing_id)
+                .cloned()
+                .ok_or_else(|| format!("未找到片段: {outgoing_id}"))?;
+            tl.transitions.retain(|t| t.outgoing_item_id != outgoing.id);
+            let result = if kind == "none" || kind.is_empty() {
+                json!({ "changed": true, "removed": true })
+            } else {
+                if !opencut_core::TRANSITION_TYPES.contains(&kind.as_str()) {
+                    return Err(format!(
+                        "不支持的转场类型 {kind}，可选: {}",
+                        opencut_core::TRANSITION_TYPES.join(" / ")
+                    ));
+                }
+                let cut = outgoing.start_frame + outgoing.duration_in_frames;
+                let incoming = tl
+                    .items
+                    .iter()
+                    .find(|i| i.id != outgoing.id && i.track_id == outgoing.track_id && !i.disabled && i.start_frame == cut)
+                    .cloned()
+                    .ok_or_else(|| "该片段与同轨下一片段并不首尾相接，无法添加转场".to_string())?;
+                let fps = tl.fps.max(1) as f64;
+                let duration = ((args["durationSec"].as_f64().unwrap_or(0.5).clamp(0.05, 5.0)) * fps).round() as i64;
+                tl.transitions.push(TransitionItem {
+                    id: format!("tr_{}", uuid::Uuid::new_v4().simple()),
+                    r#type: kind.clone(),
+                    duration_in_frames: duration.max(1),
+                    outgoing_item_id: outgoing.id.clone(),
+                    incoming_item_id: incoming.id.clone(),
+                    track_id: outgoing.track_id.clone(),
+                    enabled: true,
+                });
+                let applied = tl
+                    .resolved_transitions()
+                    .iter()
+                    .find(|t| t.outgoing.id == outgoing.id)
+                    .map(|t| t.end_frame - t.start_frame)
+                    .unwrap_or(duration);
+                json!({
+                    "changed": true,
+                    "type": kind,
+                    "incomingItemId": incoming.id,
+                    "cutSec": ((cut as f64 / fps) * 100.0).round() / 100.0,
+                    "appliedDurationSec": ((applied as f64 / fps) * 100.0).round() / 100.0,
+                })
+            };
+            let saved = save_and_notify(state, doc, expected)?;
+            let mut result = result;
+            if let Some(obj) = result.as_object_mut() {
+                obj.insert("projectRevision".into(), json!(saved.revision));
+            }
+            Ok(text_result(result))
         }
 
         "refine_cuts" => {

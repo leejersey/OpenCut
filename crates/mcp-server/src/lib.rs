@@ -1,5 +1,8 @@
 //! 内嵌 `axum` 环回服务：MCP Streamable HTTP、Bearer Token 鉴权、端口亲和与实时变更广播
 
+// 工具清单是一个很大的 json! 字面量，超出默认宏递归深度
+#![recursion_limit = "512"]
+
 pub mod agent_bridge;
 pub mod auth;
 pub mod cut_snap;

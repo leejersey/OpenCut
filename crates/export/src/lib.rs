@@ -111,7 +111,7 @@ fn prepare_mixed_audio_wav(
     let asset_map: HashMap<&str, &opencut_core::MediaAsset> =
         doc.assets.iter().map(|a| (a.id.as_str(), a)).collect();
 
-    // 按素材汇总时间轴实际用到的源区间，只解码该区间（前后各留 1 秒余量），避免整片长素材全量入内存
+    // 按素材汇总时间轴实际用到的源区间，只解码该区间（前后留余量），避免整片长素材全量入内存
     let fps = tl.fps.max(1) as f64;
     let mut used_spans: HashMap<&str, (f64, f64)> = HashMap::new();
     for item in &tl.items {
@@ -137,8 +137,9 @@ fn prepare_mixed_audio_wav(
             .original_file_path
             .as_deref()
             .unwrap_or(asset.src.as_str());
-        let decode_start = (span_start - 1.0).max(0.0);
-        let decode_dur = span_end - decode_start + 1.0;
+        // 前后各留 3 秒：覆盖交叉淡化 / 转场越过切点所需的源余量
+        let decode_start = (span_start - 3.0).max(0.0);
+        let decode_dur = span_end - decode_start + 3.0;
         if let Ok(pcm) = extract_pcm_f32_range(
             Path::new(path_str),
             INTERNAL_SAMPLE_RATE,
@@ -477,6 +478,7 @@ mod tests {
                     contrast: 1.05,
                     saturation: 1.15,
                     blur: 0.0,
+                    ..ClipFilters::default()
                 },
                 volume: 0.9,
                 fade_in_frames: 5,

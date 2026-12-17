@@ -55,6 +55,10 @@ export interface ClipFilters {
   contrast: number;
   saturation: number;
   blur: number;
+  /** 3D LUT（.cube）本地路径 */
+  lutPath?: string | null;
+  /** LUT 混合强度 0~1，默认 1 */
+  lutStrength?: number;
 }
 
 export interface TimelineItem {

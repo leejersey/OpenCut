@@ -24,6 +24,8 @@ struct LayerUniforms {
     transform_a: [f32; 4],
     transform_b: [f32; 4],
     color_grade: [f32; 4],
+    /// 输出画面上的可见矩形 (x0, y0, x1, y1)，0~1；用于擦除类转场
+    clip_rect: [f32; 4],
 }
 
 #[repr(C)]
@@ -43,7 +45,14 @@ pub struct CompositeLayerInput {
     pub lut_strength: f32,
     /// 模糊高斯 σ（输出像素）；`filters.blur` 按「时间轴分辨率像素」定义，渲染时按输出尺寸换算
     pub blur_sigma_px: f32,
+    /// 输出画面上的可见矩形 (x0, y0, x1, y1)，默认全画面
+    pub clip_rect: [f32; 4],
+    /// 本图层专用 3D LUT（.cube 路径）；为空时使用 composite_layers 传入的全局 LUT
+    pub lut_path: Option<String>,
 }
+
+/// 全画面可见
+pub const FULL_CLIP_RECT: [f32; 4] = [0.0, 0.0, 1.0, 1.0];
 
 #[derive(Debug, Clone)]
 pub struct RenderedTimelineFrame {
@@ -112,12 +121,64 @@ fn layer_input(
     }
     let mut transform = item.transform.clone();
     transform.opacity = (transform.opacity * fade).clamp(0.0, 1.0);
+    let lut_path = item
+        .filters
+        .lut_path
+        .clone()
+        .filter(|p| !p.trim().is_empty() && item.filters.lut_strength > 0.001);
     CompositeLayerInput {
         frame,
         transform,
         filters: item.filters.clone(),
-        lut_strength: 0.0,
+        lut_strength: if lut_path.is_some() { item.filters.lut_strength.clamp(0.0, 1.0) } else { 0.0 },
         blur_sigma_px: item.filters.blur.max(0.0) * blur_scale,
+        clip_rect: FULL_CLIP_RECT,
+        lut_path,
+    }
+}
+
+/// 按转场类型与进度改写两侧图层；返回 (outgoing, incoming)，None 表示该侧此刻不绘制
+fn apply_transition(
+    kind: &str,
+    p: f32,
+    mut out_layer: CompositeLayerInput,
+    mut in_layer: CompositeLayerInput,
+) -> (Option<CompositeLayerInput>, Option<CompositeLayerInput>) {
+    match kind {
+        // 闪黑：前半段旧画面淡出到底色，后半段新画面淡入
+        "dip-black" => {
+            if p < 0.5 {
+                out_layer.transform.opacity *= 1.0 - 2.0 * p;
+                (Some(out_layer), None)
+            } else {
+                in_layer.transform.opacity *= 2.0 * p - 1.0;
+                (None, Some(in_layer))
+            }
+        }
+        // 左擦除：新画面从右边缘向左展开
+        "wipe-left" => {
+            in_layer.clip_rect = [1.0 - p, 0.0, 1.0, 1.0];
+            (Some(out_layer), Some(in_layer))
+        }
+        // 左滑动：旧画面向左推出，新画面从右侧推入
+        "slide-left" => {
+            out_layer.transform.x -= p * 100.0;
+            in_layer.transform.x += (1.0 - p) * 100.0;
+            (Some(out_layer), Some(in_layer))
+        }
+        // 推近：旧画面放大推进的同时叠化到新画面
+        "zoom-in" => {
+            let z = 1.0 + 0.25 * p;
+            out_layer.transform.scale_x *= z;
+            out_layer.transform.scale_y *= z;
+            in_layer.transform.opacity *= p;
+            (Some(out_layer), Some(in_layer))
+        }
+        // 叠化（默认）：旧画面不透明，新画面不透明度 0→1 叠在上面 = 线性交叉叠化
+        _ => {
+            in_layer.transform.opacity *= p;
+            (Some(out_layer), Some(in_layer))
+        }
     }
 }
 
@@ -135,6 +196,8 @@ pub struct GpuCompositor {
     decoders: HashMap<String, (VideoStreamDecoder, u64)>,
     decoder_clock: u64,
     gpu_pool: RefCell<GpuResourcePool>,
+    /// 按路径缓存已上传的 3D LUT；解析失败记为 None，不反复重试
+    lut_cache: RefCell<HashMap<String, Option<wgpu::TextureView>>>,
 }
 
 /// 跨帧复用的 GPU 资源：合成目标纹理、回读缓冲、各图层源纹理与 uniform 缓冲
@@ -374,6 +437,7 @@ impl GpuCompositor {
             decoders: HashMap::new(),
             decoder_clock: 0,
             gpu_pool: RefCell::new(GpuResourcePool::default()),
+            lut_cache: RefCell::new(HashMap::new()),
         })
     }
 
@@ -622,6 +686,22 @@ impl GpuCompositor {
         self.decoders.clear();
     }
 
+    /// 取（并缓存）某个 .cube 文件对应的 3D LUT 纹理视图
+    fn lut_view_for(&self, path: &str) -> Option<wgpu::TextureView> {
+        if let Some(cached) = self.lut_cache.borrow().get(path) {
+            return cached.clone();
+        }
+        let view = std::fs::read_to_string(path)
+            .ok()
+            .and_then(|text| CubeLut3D::parse_cube(&text).ok())
+            .map(|lut| {
+                Self::upload_lut_3d(&self.device, &self.queue, &lut)
+                    .create_view(&wgpu::TextureViewDescriptor::default())
+            });
+        self.lut_cache.borrow_mut().insert(path.to_string(), view.clone());
+        view
+    }
+
     /// 在 GPU 上自底向上合成多层 RGBA 图层（支持变换、基础调色与 3D LUT）
     pub fn composite_layers(
         &self,
@@ -677,7 +757,9 @@ impl GpuCompositor {
                     layer.filters.saturation,
                     layer.blur_sigma_px,
                 ],
+                clip_rect: layer.clip_rect,
             };
+            let layer_lut_view = layer.lut_path.as_deref().and_then(|p| self.lut_view_for(p));
             self.queue.write_buffer(&ub, 0, bytemuck::bytes_of(&uniforms));
 
             let bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -694,7 +776,7 @@ impl GpuCompositor {
                     },
                     wgpu::BindGroupEntry {
                         binding: 2,
-                        resource: wgpu::BindingResource::TextureView(lut_view),
+                        resource: wgpu::BindingResource::TextureView(layer_lut_view.as_ref().unwrap_or(lut_view)),
                     },
                     wgpu::BindGroupEntry {
                         binding: 3,
@@ -833,7 +915,74 @@ impl GpuCompositor {
         self.readback_texture(&target, w, h)
     }
 
-    /// 渲染当前工程指定帧的完整多轨预览画面（带源帧内存 LRU 缓存）
+    /// 生成某片段在 `frame_index` 处的图层（视频走常驻流式解码；图片 / 文字走缓存）。
+    /// `frame_index` 可以落在片段时长之外（转场需要使用源素材在切点外的余量）。
+    #[allow(clippy::too_many_arguments)]
+    fn layer_for_item(
+        &mut self,
+        asset_map: &HashMap<&str, &opencut_core::MediaAsset>,
+        tl_fps: u32,
+        item: &opencut_core::TimelineItem,
+        frame_index: i64,
+        preview_w: u32,
+        preview_h: u32,
+        blur_scale: f32,
+    ) -> Option<CompositeLayerInput> {
+        // 淡入淡出包络按片段内的帧计算（转场越界部分沿用边缘值）
+        let fade_frame = frame_index.clamp(item.start_frame, item.start_frame + item.duration_in_frames - 1);
+        match item.kind {
+            ClipKind::Video | ClipKind::Image => {
+                let asset = asset_map.get(item.source_asset_id.as_deref()?)?;
+                let path_str = asset.original_file_path.as_deref().unwrap_or(asset.src.as_str());
+                let decoded = if item.kind == ClipKind::Image {
+                    let cache_key = format!("img@{path_str}@{preview_w}x{preview_h}");
+                    match self.frame_cache.get(&cache_key) {
+                        Some(cached) => cached,
+                        None => {
+                            let f = Arc::new(decode_frame_rgba(Path::new(path_str), 0.0, preview_w, preview_h).ok()?);
+                            self.frame_cache.insert(cache_key, f.clone());
+                            f
+                        }
+                    }
+                } else {
+                    // 精确到时间轴帧网格（60fps 工程每帧都是独立画面）
+                    let grid_fps = tl_fps.max(1) as f64;
+                    let local_frames = (frame_index - item.start_frame) as f64;
+                    let src_sec =
+                        ((item.src_in_frame as f64) + local_frames * item.playback_rate).max(0.0) / grid_fps;
+                    // 按片段 ID 建会话：同一素材的画中画 / 多段并存时互不抢占解码位置
+                    let decoder_key = format!("{}@{preview_w}x{preview_h}@{grid_fps}", item.id);
+                    self.stream_frame(&decoder_key, Path::new(path_str), src_sec, preview_w, preview_h, grid_fps)?
+                };
+                Some(layer_input(item, fade_frame, decoded, blur_scale))
+            }
+            ClipKind::Solid => Some(layer_input(
+                item,
+                fade_frame,
+                Arc::new(RgbaFrame::solid(preview_w, preview_h, [32, 42, 68, 255])),
+                blur_scale,
+            )),
+            ClipKind::Text => {
+                let content = item.text.as_deref().or(item.label.as_deref()).unwrap_or("");
+                if content.trim().is_empty() {
+                    return None;
+                }
+                let cache_key = format!("text@{preview_w}x{preview_h}@{content}");
+                let frame = match self.frame_cache.get(&cache_key) {
+                    Some(cached) => cached,
+                    None => {
+                        let raster = Arc::new(rasterize_text_overlay(preview_w, preview_h, content));
+                        self.frame_cache.insert(cache_key, raster.clone());
+                        raster
+                    }
+                };
+                Some(layer_input(item, fade_frame, frame, blur_scale))
+            }
+            _ => None,
+        }
+    }
+
+    /// 渲染当前工程指定帧的完整多轨预览画面（含转场、逐片段 LUT）
     pub fn render_timeline_frame(
         &mut self,
         doc: &ProjectDoc,
@@ -851,9 +1000,9 @@ impl GpuCompositor {
 
         let asset_map: HashMap<&str, &opencut_core::MediaAsset> =
             doc.assets.iter().map(|a| (a.id.as_str(), a)).collect();
-
         // filters.blur 以时间轴分辨率像素定义，按输出尺寸换算
         let blur_scale = preview_w as f32 / tl.width.max(1) as f32;
+        let transitions = tl.resolved_transitions();
 
         // trackOrder 从上到下定义视觉层级，合成时需自底向上（逆序）绘制
         let mut layers: Vec<CompositeLayerInput> = Vec::new();
@@ -864,87 +1013,44 @@ impl GpuCompositor {
             if flags.hidden {
                 continue;
             }
+
+            // 本轨此刻处于转场时间窗：用两侧片段（含切点外余量）按转场类型合成
+            if let Some(tr) = transitions
+                .iter()
+                .find(|t| &t.outgoing.track_id == track_id && t.contains(frame_index))
+            {
+                let out_layer = self.layer_for_item(
+                    &asset_map, tl.fps, tr.outgoing, frame_index, preview_w, preview_h, blur_scale,
+                );
+                let in_layer = self.layer_for_item(
+                    &asset_map, tl.fps, tr.incoming, frame_index, preview_w, preview_h, blur_scale,
+                );
+                match (out_layer, in_layer) {
+                    (Some(o), Some(i)) => {
+                        let (o, i) = apply_transition(&tr.transition.r#type, tr.progress(frame_index), o, i);
+                        layers.extend(o);
+                        layers.extend(i);
+                    }
+                    (o, i) => {
+                        layers.extend(o);
+                        layers.extend(i);
+                    }
+                }
+                // 同轨其他片段与转场时间窗不重叠，无需再处理
+                continue;
+            }
+
             for item in &tl.items {
                 if &item.track_id != track_id || item.disabled {
                     continue;
                 }
-                if frame_index < item.start_frame
-                    || frame_index >= item.start_frame + item.duration_in_frames
-                {
+                if frame_index < item.start_frame || frame_index >= item.start_frame + item.duration_in_frames {
                     continue;
                 }
-                match item.kind {
-                    ClipKind::Video | ClipKind::Image => {
-                        let Some(ref asset_id) = item.source_asset_id else {
-                            continue;
-                        };
-                        let Some(asset) = asset_map.get(asset_id.as_str()) else {
-                            continue;
-                        };
-                        let path_str = asset
-                            .original_file_path
-                            .as_deref()
-                            .unwrap_or(asset.src.as_str());
-                        let local_frames = (frame_index - item.start_frame) as f64;
-                        let decoded = if item.kind == ClipKind::Image {
-                            let cache_key = format!("img@{path_str}@{preview_w}x{preview_h}");
-                            if let Some(cached) = self.frame_cache.get(&cache_key) {
-                                cached
-                            } else {
-                                match decode_frame_rgba(Path::new(path_str), 0.0, preview_w, preview_h) {
-                                    Ok(f) => {
-                                        let f = Arc::new(f);
-                                        self.frame_cache.insert(cache_key, f.clone());
-                                        f
-                                    }
-                                    Err(_) => continue,
-                                }
-                            }
-                        } else {
-                            // 精确到时间轴帧网格（不再按 33ms 分桶，60fps 工程每帧都是独立画面）
-                            let grid_fps = tl.fps.max(1) as f64;
-                            let src_sec = ((item.src_in_frame as f64)
-                                + local_frames * item.playback_rate)
-                                / grid_fps;
-                            // 按片段 ID 建会话：同一素材的画中画 / 多段并存时互不抢占解码位置
-                            let decoder_key = format!("{}@{preview_w}x{preview_h}@{grid_fps}", item.id);
-                            match self.stream_frame(
-                                &decoder_key,
-                                Path::new(path_str),
-                                src_sec,
-                                preview_w,
-                                preview_h,
-                                grid_fps,
-                            ) {
-                                Some(f) => f,
-                                None => continue,
-                            }
-                        };
-
-                        layers.push(layer_input(item, frame_index, decoded, blur_scale));
-                    }
-                    ClipKind::Solid => {
-                        layers.push(layer_input(item, frame_index, Arc::new(RgbaFrame::solid(preview_w, preview_h, [32, 42, 68, 255])), blur_scale));
-                    }
-                    ClipKind::Text => {
-                        let content = item
-                            .text
-                            .as_deref()
-                            .or(item.label.as_deref())
-                            .unwrap_or("");
-                        if !content.trim().is_empty() {
-                            let cache_key = format!("text@{preview_w}x{preview_h}@{content}");
-                            let frame = if let Some(cached) = self.frame_cache.get(&cache_key) {
-                                cached
-                            } else {
-                                let raster = Arc::new(rasterize_text_overlay(preview_w, preview_h, content));
-                                self.frame_cache.insert(cache_key, raster.clone());
-                                raster
-                            };
-                            layers.push(layer_input(item, frame_index, frame, blur_scale));
-                        }
-                    }
-                    _ => {}
+                if let Some(layer) =
+                    self.layer_for_item(&asset_map, tl.fps, item, frame_index, preview_w, preview_h, blur_scale)
+                {
+                    layers.push(layer);
                 }
             }
         }

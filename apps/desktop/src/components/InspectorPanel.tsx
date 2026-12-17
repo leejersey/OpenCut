@@ -1,3 +1,4 @@
+import { TRANSITION_OPTIONS } from "../editor/transitions";
 import type { TimelineItem } from "../editor/types";
 
 interface InspectorPanelProps {
@@ -11,6 +12,12 @@ interface InspectorPanelProps {
   onToggleDisabled: (itemId: string) => void;
   onDuplicateItem: (itemId: string) => void;
   onDeleteItem: (itemId: string) => void;
+  /** 与同轨下一片段之间的转场（无则 null） */
+  transition?: { type: string; durationInFrames: number } | null;
+  /** 是否与同轨下一片段首尾相接（可加转场） */
+  canAddTransition?: boolean;
+  onSetTransition?: (itemId: string, kind: string | null, durationInFrames: number) => void;
+  onPickLut?: () => Promise<string | null>;
 }
 
 export function InspectorPanel({
@@ -24,6 +31,10 @@ export function InspectorPanel({
   onToggleDisabled,
   onDuplicateItem,
   onDeleteItem,
+  transition = null,
+  canAddTransition = false,
+  onSetTransition,
+  onPickLut,
 }: InspectorPanelProps) {
   if (!item) {
     return (
@@ -264,6 +275,94 @@ export function InspectorPanel({
                 />
               </label>
             </div>
+
+            {onPickLut && (
+              <div className="field-section">
+                <h3>LUT 调色</h3>
+                <div className="lut-row">
+                  <span className="lut-name" title={item.filters.lutPath ?? ""}>
+                    {item.filters.lutPath ? item.filters.lutPath.split(/[\\/]/).pop() : "未使用 LUT"}
+                  </span>
+                  <button
+                    className="btn-xs"
+                    onClick={async () => {
+                      const path = await onPickLut();
+                      if (path) updateFilters({ lutPath: path, lutStrength: item.filters.lutStrength ?? 1 });
+                    }}
+                  >
+                    选择 .cube
+                  </button>
+                  {item.filters.lutPath && (
+                    <button className="btn-xs" onClick={() => updateFilters({ lutPath: null })}>
+                      移除
+                    </button>
+                  )}
+                </div>
+                {item.filters.lutPath && (
+                  <label className="slider-row">
+                    <span>强度 ({Math.round((item.filters.lutStrength ?? 1) * 100)}%)</span>
+                    <input
+                      type="range"
+                      min={0}
+                      max={1}
+                      step={0.01}
+                      value={item.filters.lutStrength ?? 1}
+                      onPointerDown={onBeginGesture}
+                      onPointerUp={onEndGesture}
+                      onChange={(e) => updateFilters({ lutStrength: Number(e.target.value) })}
+                    />
+                  </label>
+                )}
+              </div>
+            )}
+
+            {onSetTransition && (item.kind === "video" || item.kind === "image") && (
+              <div className="field-section">
+                <h3>转场到下一片段</h3>
+                {canAddTransition ? (
+                  <>
+                    <label className="slider-row">
+                      <span>类型</span>
+                      <select
+                        className="quality-select"
+                        value={transition?.type ?? ""}
+                        onChange={(e) =>
+                          onSetTransition(
+                            item.id,
+                            e.target.value || null,
+                            transition?.durationInFrames ?? Math.round(fps * 0.5)
+                          )
+                        }
+                      >
+                        <option value="">无（硬切）</option>
+                        {TRANSITION_OPTIONS.map((o) => (
+                          <option key={o.value} value={o.value}>
+                            {o.label}
+                          </option>
+                        ))}
+                      </select>
+                    </label>
+                    {transition && (
+                      <label className="slider-row">
+                        <span>时长 ({(transition.durationInFrames / fps).toFixed(2)}s，以切点为中心)</span>
+                        <input
+                          type="range"
+                          min={Math.max(2, Math.round(fps * 0.1))}
+                          max={Math.round(fps * 2)}
+                          step={1}
+                          value={transition.durationInFrames}
+                          onPointerDown={onBeginGesture}
+                          onPointerUp={onEndGesture}
+                          onChange={(e) => onSetTransition(item.id, transition.type, Number(e.target.value))}
+                        />
+                      </label>
+                    )}
+                  </>
+                ) : (
+                  <p className="muted small-hint">与同轨下一片段首尾相接时才能添加转场</p>
+                )}
+              </div>
+            )}
           </>
         )}
 

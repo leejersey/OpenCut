@@ -55,7 +55,11 @@ const BUILTIN_SKILLS: &[BuiltinSkill] = &[
    - **调换语序只移动完整句子**，并确认调换后上下文衔接成立。
    - **严禁改写或编造**源口播里不存在的词。
 4. **原子提交**：`apply_script({ timelineMd, syncCaptions: true })`。默认已开启 `snapToSilence`（切点吸附到真实静音，修正 ASR 时间戳偏早造成的吞字）和 `rippleLinkedTracks`（B-Roll / 音乐 / 标记跟随联动），**不要关闭**。
-5. **改完必须自查（最多 3 轮修复）**：
+5. **转场与调色（按需，放在最后一次 `apply_script` / `clean_script` / `refine_cuts` 之后）**：
+   - 口播跳剪**不加转场**（硬切 + 切点吸附最自然）；只在换话题 / 段落切换处用 `set_transition`，优先 `dip-black` 或 `crossfade`，0.3~0.6s。
+   - 重剪会重建口播片段并清除旧转场，所以转场要在剪辑定稿后再加。
+   - 需要统一色调时用 `update_clip({ itemId, lutPath, lutStrength })` 套 `.cube` LUT，强度一般 0.6~0.9。
+6. **改完必须自查（最多 3 轮修复）**：
    - `validate_timeline`，重点看 `audioCutStats` 与 `issues`：
      - `CUT_IN_SPEECH`：切点吞字，但附近有真实静音 → 调用 `refine_cuts`。
      - `CUT_IN_CONNECTED_SPEECH`：切点落在连读中，吸附修不好 → 回到 `timeline.md` 把该处删除扩展到完整短语 / 句子边界，再 `apply_script`。
@@ -64,7 +68,7 @@ const BUILTIN_SKILLS: &[BuiltinSkill] = &[
      - 达标线：`cutsInSpeech` 为 0（或只剩向用户说明过的个别处）、`pausesTooShort` 尽量为 0、`pauseVariation` ≥ 0.2；且 `blockerCount == 0`。
    - `read_script` 重读观众实际会听到的台词，检查断句、丢主语、逻辑跳跃。
    - `view_timeline_frames({ cuts: true })` 抽检切点画面，按 `cutOffset` 翻页直到覆盖全部切点。
-6. **白话汇报**：说明删改了哪些口播内容、时长变化，以及切点质检结果（例如「全部 120 个切点都落在自然停顿上，无吞字」）；**禁止**向用户输出 `[s3]`、`clip_xxx` 等内部 ID。
+7. **白话汇报**：说明删改了哪些口播内容、时长变化，以及切点质检结果（例如「全部 120 个切点都落在自然停顿上，无吞字」）；**禁止**向用户输出 `[s3]`、`clip_xxx` 等内部 ID。
 "#,
     },
     BuiltinSkill {

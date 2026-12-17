@@ -246,3 +246,29 @@ test("tl.setFps rescales clip frames and markers proportionally from 30fps to 60
   assert.equal(moved?.durationInFrames, 600);
   assert.equal(tl.markers[0].fromFrame, 180);
 });
+
+test("transition.set adds a centered transition between adjacent clips and is pruned on delete", async () => {
+  const { resolveTransitions } = await import("./transitions.ts");
+  const base = createLocalProjectDoc("测试转场");
+  const draft = makeDraft(base);
+  const a = draft.addAssetToTimeline(sampleVideo, { trackId: "V1", startFrame: 0 });
+  draft.dispatch({ type: "item.update", itemId: a.id, patch: { durationInFrames: 60 } });
+  const b = draft.addAssetToTimeline(sampleVideo, { trackId: "V1", startFrame: 60 });
+  draft.dispatch({ type: "transition.set", outgoingItemId: a.id, kind: "crossfade", durationInFrames: 20 });
+
+  let tl = getActiveTimeline(draft.doc);
+  assert.equal(tl.transitions.length, 1);
+  const [r] = resolveTransitions(tl);
+  assert.equal(r.incoming.id, b.id);
+  assert.deepEqual([r.startFrame, r.cutFrame, r.endFrame], [50, 60, 70]);
+
+  // 再次设置只更新类型 / 时长，不重复添加
+  draft.dispatch({ type: "transition.set", outgoingItemId: a.id, kind: "wipe-left", durationInFrames: 10 });
+  tl = getActiveTimeline(draft.doc);
+  assert.equal(tl.transitions.length, 1);
+  assert.equal(tl.transitions[0].type, "wipe-left");
+
+  // 删除后一片段：转场随之清理
+  draft.dispatch({ type: "item.remove", itemIds: [b.id] });
+  assert.equal(getActiveTimeline(draft.doc).transitions.length, 0);
+});

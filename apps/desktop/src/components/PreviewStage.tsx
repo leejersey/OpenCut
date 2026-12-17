@@ -8,6 +8,7 @@ import {
   useState,
   type MutableRefObject,
 } from "react";
+import { resolveTransitions } from "../editor/transitions";
 import { PreviewAudioEngine } from "../audio/previewAudioEngine";
 import {
   desktopBridge,
@@ -144,6 +145,8 @@ export const PreviewStage = memo(function PreviewStage({
   const [useGpuEngine, setUseGpuEngine] = useState(false);
   const [previewQuality, setPreviewQuality] = useState<"1080p" | "720p" | "540p">("1080p");
   const [gpuFrame, setGpuFrame] = useState<RenderedPreviewResponse | null>(null);
+  /** gpuFrame 对应的时间轴帧，用于判断叠加层是否跟得上播放头 */
+  const [gpuFrameAt, setGpuFrameAt] = useState(-1);
   const [gpuError, setGpuError] = useState<string | null>(null);
   const [streamServer, setStreamServer] = useState<{ port: number; token: string } | null>(null);
   const [videoProxyMap, setVideoProxyMap] = useState<Record<string, string>>({});
@@ -304,6 +307,30 @@ export const PreviewStage = memo(function PreviewStage({
     [assetMap, unsupportedVideoAssets, videoProxyMap, visualLayers]
   );
   const effectiveUseGpu = isTauriRuntime() && (useGpuEngine || needsWgpuFallback);
+
+  // 转场 / 3D LUT 无法用 <video> + CSS 呈现：播放头处于转场时间窗、或画面里有套 LUT 的片段时，
+  // 在视频上方叠加 wgpu 精确帧（底下的视频照常播放，离开该区域无缝切回，无需重新 seek）
+  const resolvedTransitions = useMemo(() => resolveTransitions(timeline), [timeline]);
+  const activeTransitions = useMemo(
+    () =>
+      resolvedTransitions.filter(
+        (t) =>
+          playheadFrame >= t.startFrame &&
+          playheadFrame < t.endFrame &&
+          !timeline.tracks[t.outgoing.trackId]?.hidden
+      ),
+    [playheadFrame, resolvedTransitions, timeline.tracks]
+  );
+  const gpuOverlayActive =
+    isTauriRuntime() &&
+    !effectiveUseGpu &&
+    (activeTransitions.length > 0 ||
+      visualLayers.some((i) => Boolean(i.filters.lutPath) && (i.filters.lutStrength ?? 1) > 0.001));
+  // 精绘帧落后播放头太多时（播放中渲染跟不上）先显示底层视频，避免画面冻住
+  const showGpuOverlay =
+    gpuOverlayActive &&
+    gpuFrame !== null &&
+    Math.abs(gpuFrameAt - playheadFrame) <= (isPlaying ? Math.max(3, Math.round(timeline.fps / 8)) : 0);
 
   // A/B 双缓冲常驻视频槽位规划：按轨道持久化复用 2 个 <video> 节点，彻底消灭剪辑切点间的黑屏闪烁
   const trackVideoSlots = useMemo(() => {
@@ -502,10 +529,16 @@ export const PreviewStage = memo(function PreviewStage({
           item.filters.contrast,
           item.filters.saturation,
           item.filters.blur,
+          item.filters.lutPath ?? "",
+          item.filters.lutStrength ?? 1,
         ].join(":");
       });
-    return `${renderDims.targetW}x${renderDims.targetH}@${timeline.fps}|${layers.join("|")}`;
-  }, [activeItems, playheadFrame, renderDims.targetH, renderDims.targetW, timeline.fps]);
+    // 转场进度随帧变化（两侧为静态图片时画面同样要重绘）
+    const transitions = activeTransitions.map(
+      (t) => `${t.transition.id}:${t.transition.type}:${playheadFrame - t.startFrame}/${t.endFrame - t.startFrame}`
+    );
+    return `${renderDims.targetW}x${renderDims.targetH}@${timeline.fps}|${layers.join("|")}|${transitions.join("|")}`;
+  }, [activeItems, activeTransitions, playheadFrame, renderDims.targetH, renderDims.targetW, timeline.fps]);
 
   const pumpRenderQueue = useCallback(() => {
     if (inFlightRef.current) return;
@@ -523,6 +556,7 @@ export const PreviewStage = memo(function PreviewStage({
           lastSentDocRef.current = job.doc;
           lastRenderedKeyRef.current = job.key;
           setGpuFrame(res);
+          setGpuFrameAt(job.frame);
           setGpuError(null);
         }
       })
@@ -540,9 +574,9 @@ export const PreviewStage = memo(function PreviewStage({
       });
   }, []);
 
-  // Rust wgpu 逐帧精确合成渲染（仅在用户切换到 wgpu 模式或 MKV 等特殊容器自动回退时触发）
+  // Rust wgpu 逐帧精确合成渲染（wgpu 模式 / MKV 等特殊容器回退 / 转场与 LUT 叠加层）
   useEffect(() => {
-    if (!effectiveUseGpu) return;
+    if (!effectiveUseGpu && !gpuOverlayActive) return;
     if (visualRenderKey === lastRenderedKeyRef.current && !pendingJobRef.current) return;
 
     pendingJobRef.current = {
@@ -556,6 +590,7 @@ export const PreviewStage = memo(function PreviewStage({
   }, [
     doc,
     effectiveUseGpu,
+    gpuOverlayActive,
     playheadFrame,
     pumpRenderQueue,
     renderDims.targetH,
@@ -570,7 +605,7 @@ export const PreviewStage = memo(function PreviewStage({
     if (canvas.width !== gpuFrame.width) canvas.width = gpuFrame.width;
     if (canvas.height !== gpuFrame.height) canvas.height = gpuFrame.height;
     canvas.getContext("2d")?.putImageData(gpuFrame.pixels, 0, 0);
-  }, [gpuFrame]);
+  }, [gpuFrame, showGpuOverlay]);
 
   // 销毁时释放独立音频流池
   useEffect(() => {
@@ -1182,10 +1217,19 @@ export const PreviewStage = memo(function PreviewStage({
                   <span>{activeItems.length === 0 ? "当前帧无视觉片段" : "音频 / 字幕层活跃中"}</span>
                 </div>
               )}
+              {showGpuOverlay && (
+                <canvas
+                  ref={gpuCanvasRef}
+                  aria-label="GPU 精绘叠加帧（转场 / LUT）"
+                  className="preview-media gpu-overlay"
+                />
+              )}
             </>
           )}
 
+          {/* 精绘帧已包含字幕光栅化，叠加层显示时不再重复绘制 DOM 字幕 */}
           {!(effectiveUseGpu && gpuFrame) &&
+            !showGpuOverlay &&
             textOverlays.map((item) => (
               <div key={item.id} className="preview-text-overlay" style={mediaStyle(item)}>
                 {item.text || item.label || "文字层"}

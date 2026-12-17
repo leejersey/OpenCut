@@ -185,6 +185,15 @@ pub fn mix_timeline_window(
 
     let declick_samples = AUTO_DECLICK_SEC * spec.sample_rate as f64;
     let half_xfade = CUT_CROSSFADE_SEC * spec.sample_rate as f64 / 2.0;
+    // 有转场的切点：音频交叉淡化与画面转场同长、同样以切点为中心（切点前 / 后各占多少采样）
+    let mut transition_out: HashMap<&str, (f64, f64)> = HashMap::new();
+    let mut transition_in: HashMap<&str, (f64, f64)> = HashMap::new();
+    for t in timeline.resolved_transitions() {
+        let before = (t.cut_frame - t.start_frame) as f64 * samples_per_frame;
+        let after = (t.end_frame - t.cut_frame) as f64 * samples_per_frame;
+        transition_out.insert(t.outgoing.id.as_str(), (before, after));
+        transition_in.insert(t.incoming.id.as_str(), (before, after));
+    }
 
     for item in &timeline.items {
         if item.disabled || (item.kind != ClipKind::Audio && item.kind != ClipKind::Video) {
@@ -207,10 +216,15 @@ pub fn mix_timeline_window(
         let fade_in_samples = (item.fade_in_frames.max(0) as f64) * samples_per_frame;
         let fade_out_samples = (item.fade_out_frames.max(0) as f64) * samples_per_frame;
         // 显式淡入淡出优先；否则跳剪点交叉淡化，需要越过片段边缘渲染 handle
-        let crossfade_in = fade_in_samples <= 1.0 && edge_in == EdgeMode::Crossfade;
-        let crossfade_out = fade_out_samples <= 1.0 && edge_out == EdgeMode::Crossfade;
-        let ext_in = if crossfade_in { half_xfade } else { 0.0 };
-        let ext_out = if crossfade_out { half_xfade } else { 0.0 };
+        let tr_in = transition_in.get(item.id.as_str()).copied();
+        let tr_out = transition_out.get(item.id.as_str()).copied();
+        let crossfade_in = fade_in_samples <= 1.0 && (tr_in.is_some() || edge_in == EdgeMode::Crossfade);
+        let crossfade_out = fade_out_samples <= 1.0 && (tr_out.is_some() || edge_out == EdgeMode::Crossfade);
+        // (切点前, 切点后) 的淡化采样数：跳剪默认各半个 CUT_CROSSFADE，转场按转场时间窗
+        let (in_before, in_after) = tr_in.unwrap_or((half_xfade, half_xfade));
+        let (out_before, out_after) = tr_out.unwrap_or((half_xfade, half_xfade));
+        let ext_in = if crossfade_in { in_before } else { 0.0 };
+        let ext_out = if crossfade_out { out_after } else { 0.0 };
 
         let item_start_sample = (item.start_frame as f64) * samples_per_frame;
         let item_duration_samples = (item.duration_in_frames as f64) * samples_per_frame;
@@ -243,8 +257,8 @@ pub fn mix_timeline_window(
                     gain *= (local_sample / fade_in_samples) as f32;
                 }
             } else if crossfade_in {
-                if local_sample < half_xfade {
-                    gain *= equal_power((local_sample + half_xfade) / (2.0 * half_xfade));
+                if local_sample < in_after {
+                    gain *= equal_power((local_sample + in_before) / (in_before + in_after).max(1.0));
                 }
             } else if local_sample < 0.0 {
                 continue;
@@ -260,8 +274,8 @@ pub fn mix_timeline_window(
                     gain *= (dist_to_end / fade_out_samples) as f32;
                 }
             } else if crossfade_out {
-                if dist_to_end < half_xfade {
-                    gain *= equal_power((dist_to_end + half_xfade) / (2.0 * half_xfade));
+                if dist_to_end < out_before {
+                    gain *= equal_power((dist_to_end + out_after) / (out_before + out_after).max(1.0));
                 }
             } else if dist_to_end <= 0.0 {
                 continue;
@@ -533,5 +547,40 @@ mod tests {
         tl3.items.push(clip("a", 0, 30, 60)); // 源从第 2 秒开始
         let out3 = mix_timeline_window(&tl3, &map3, 0, 30, &spec);
         assert!((out3[24_000 * 2] - 0.25).abs() < 1e-3);
+    }
+
+    #[test]
+    fn transition_cut_uses_transition_length_crossfade() {
+        let mut map = HashMap::new();
+        map.insert(
+            "asset_a".to_string(),
+            DecodedAudioSource {
+                sample_rate: 48_000,
+                channels: 2,
+                interleaved: vec![0.5_f32; 48_000 * 2 * 4],
+                kept_segments: None,
+                src_offset_frames: 0,
+                extra_spans: Vec::new(),
+            },
+        );
+        let mut tl = Timeline::new_default("tl_t", "主轴");
+        tl.fps = 30;
+        tl.items.push(clip("a", 0, 30, 0));
+        tl.items.push(clip("b", 30, 30, 60));
+        tl.transitions.push(opencut_core::TransitionItem {
+            id: "t".into(),
+            r#type: "crossfade".into(),
+            duration_in_frames: 20,
+            outgoing_item_id: "a".into(),
+            incoming_item_id: "b".into(),
+            track_id: "A1".into(),
+            enabled: true,
+        });
+        let out = mix_timeline_window(&tl, &map, 0, 60, &AudioEngineSpec::default());
+        // 切点前 5 帧：旧段增益 sin(0.75·π/2)≈0.924，新段 sin(0.25·π/2)≈0.383 → 0.5×1.307≈0.653
+        let s = (25 * 1600) * 2;
+        assert!((out[s] - 0.653).abs() < 0.01, "转场时间窗内应为长交叉淡化: {}", out[s]);
+        // 时间窗外（切点前 12 帧）不受影响
+        assert!((out[(18 * 1600) * 2] - 0.5).abs() < 1e-3);
     }
 }

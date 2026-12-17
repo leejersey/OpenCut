@@ -6,7 +6,9 @@ import {
   type TimelineItem,
   type TrackFlags,
   type TrackKind,
+  type TransitionItem,
 } from "./types.ts";
+import { findNextAdjacent, pruneTransitions } from "./transitions.ts";
 
 export type AtomicAction =
   | { type: "project.rename"; name: string }
@@ -31,6 +33,8 @@ export type AtomicAction =
   | { type: "item.trimToPlayheadRight"; frame: number; ripple?: boolean }
   | { type: "item.toggleDisabled"; itemIds: string[] }
   | { type: "item.update"; itemId: string; patch: Partial<TimelineItem> }
+  /** 设置 / 移除某片段与其同轨下一片段之间的转场；kind 为 null 表示移除 */
+  | { type: "transition.set"; outgoingItemId: string; kind: string | null; durationInFrames?: number }
   | { type: "item.remove"; itemIds: string[] }
   | { type: "item.rippleDelete"; itemIds: string[] }
   | { type: "item.duplicate"; itemId: string; copyId?: string }
@@ -73,6 +77,7 @@ export const MUTATING_ACTION_TYPES = new Set<AtomicAction["type"]>([
   "item.trimToPlayheadRight",
   "item.toggleDisabled",
   "item.update",
+  "transition.set",
   "item.remove",
   "item.rippleDelete",
   "item.duplicate",
@@ -627,6 +632,29 @@ export function projectReduce(doc: ProjectDoc, action: AtomicAction): ProjectDoc
         return { ...tl, items };
       });
 
+    case "transition.set":
+      return updateActiveTimeline(doc, (tl) => {
+        const outgoing = tl.items.find((i) => i.id === action.outgoingItemId);
+        if (!outgoing || tl.tracks[outgoing.trackId]?.locked) return tl;
+        const others = (tl.transitions ?? []).filter((t) => t.outgoingItemId !== outgoing.id);
+        if (action.kind === null) {
+          return others.length === (tl.transitions ?? []).length ? tl : { ...tl, transitions: others };
+        }
+        const incoming = findNextAdjacent(tl, outgoing);
+        if (!incoming) return tl;
+        const existing = (tl.transitions ?? []).find((t) => t.outgoingItemId === outgoing.id);
+        const transition: TransitionItem = {
+          id: existing?.id ?? `tr_${Math.random().toString(36).slice(2, 10)}`,
+          type: action.kind,
+          durationInFrames: Math.max(1, Math.round(action.durationInFrames ?? existing?.durationInFrames ?? tl.fps * 0.5)),
+          outgoingItemId: outgoing.id,
+          incomingItemId: incoming.id,
+          trackId: outgoing.trackId,
+          enabled: true,
+        };
+        return { ...tl, transitions: [...others, transition] };
+      });
+
     case "item.remove":
       return updateActiveTimeline(doc, (tl) => {
         const removeSet = new Set(action.itemIds);
@@ -636,12 +664,12 @@ export function projectReduce(doc: ProjectDoc, action: AtomicAction): ProjectDoc
         });
         if (nextItems.length === tl.items.length) return tl;
         const remainingSelected = tl.selectedIds.filter((id) => !removeSet.has(id));
-        return {
+        return pruneTransitions({
           ...tl,
           items: nextItems,
           selectedIds: remainingSelected,
           selectedId: remainingSelected[0] ?? null,
-        };
+        });
       });
 
     case "item.rippleDelete":
@@ -675,12 +703,12 @@ export function projectReduce(doc: ProjectDoc, action: AtomicAction): ProjectDoc
         });
 
         const remainingSelected = tl.selectedIds.filter((id) => !removeSet.has(id));
-        return {
+        return pruneTransitions({
           ...tl,
           items: shifted,
           selectedIds: remainingSelected,
           selectedId: remainingSelected[0] ?? null,
-        };
+        });
       });
 
     case "item.paste":

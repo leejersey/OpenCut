@@ -25,6 +25,7 @@ import {
 } from "./components/TimelinePanel";
 import { buildClipFromAsset, buildTextClip } from "./editor/commands";
 import { docContentChanged } from "./editor/docIdentity";
+import { findNextAdjacent } from "./editor/transitions";
 import { createPlayheadStore, WithPlayhead } from "./editor/playheadStore";
 import {
   createEditorHistory,
@@ -143,6 +144,16 @@ export function App() {
   const selectedItem = useMemo(
     () => timeline.items.find((i) => i.id === timeline.selectedId) ?? null,
     [timeline]
+  );
+  // 选中片段与同轨下一片段之间的转场（属性面板用）
+  const selectedTransition = useMemo(() => {
+    if (!selectedItem) return null;
+    const t = (timeline.transitions ?? []).find((x) => x.outgoingItemId === selectedItem.id && x.enabled);
+    return t ? { type: t.type, durationInFrames: t.durationInFrames } : null;
+  }, [selectedItem, timeline]);
+  const selectedCanTransition = useMemo(
+    () => Boolean(selectedItem && findNextAdjacent(timeline, selectedItem)),
+    [selectedItem, timeline]
   );
 
   /** 最近一次已落盘（或从磁盘载入）的文档对象；文档不可变，按顶层字段引用比较即可判断是否有未保存改动 */
@@ -1229,6 +1240,12 @@ export function App() {
                 <InspectorPanel
                   item={selectedItem}
                   fps={timeline.fps}
+                  transition={selectedTransition}
+                  canAddTransition={selectedCanTransition}
+                  onSetTransition={(itemId, kind, durationInFrames) =>
+                    dispatch({ type: "transition.set", outgoingItemId: itemId, kind, durationInFrames })
+                  }
+                  onPickLut={() => desktopBridge.pickLutFile()}
                   playheadFrame={frame}
                   onBeginGesture={() => dispatch({ type: "history.beginGesture" })}
                   onEndGesture={() => dispatch({ type: "history.endGesture" })}

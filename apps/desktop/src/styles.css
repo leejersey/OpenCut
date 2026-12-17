@@ -2421,3 +2421,50 @@ body,
   font-size: 12px;
   z-index: 5;
 }
+
+/* 时间轴上的转场标记：覆盖以切点为中心的转场时间窗 */
+.transition-badge {
+  position: absolute;
+  top: 50%;
+  transform: translateY(-50%);
+  height: 18px;
+  border-radius: 9px;
+  background: rgba(250, 204, 21, 0.85);
+  color: #1f1300;
+  font-size: 11px;
+  line-height: 18px;
+  text-align: center;
+  pointer-events: auto;
+  z-index: 4;
+  box-shadow: 0 0 0 1px rgba(0, 0, 0, 0.35);
+}
+
+/* 属性面板 LUT 行 */
+.lut-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-bottom: 6px;
+}
+.lut-row .lut-name {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 12px;
+}
+.small-hint {
+  font-size: 12px;
+  margin: 4px 0;
+}
+
+/* wgpu 精绘叠加层（转场 / LUT）：盖在硬件直出视频之上 */
+.preview-media.gpu-overlay {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  z-index: 50;
+  pointer-events: none;
+}

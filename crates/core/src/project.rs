@@ -70,6 +70,16 @@ pub struct ClipFilters {
     pub contrast: f32,
     pub saturation: f32,
     pub blur: f32,
+    /// 3D LUT（.cube）本地路径；为空表示不套 LUT
+    #[serde(default)]
+    pub lut_path: Option<String>,
+    /// LUT 混合强度 0~1
+    #[serde(default = "default_lut_strength")]
+    pub lut_strength: f32,
+}
+
+fn default_lut_strength() -> f32 {
+    1.0
 }
 
 impl Default for ClipFilters {
@@ -79,6 +89,8 @@ impl Default for ClipFilters {
             contrast: 1.0,
             saturation: 1.0,
             blur: 0.0,
+            lut_path: None,
+            lut_strength: 1.0,
         }
     }
 }
@@ -298,6 +310,69 @@ pub struct TransitionItem {
 
 fn default_true() -> bool {
     true
+}
+
+/// 支持的转场类型
+pub const TRANSITION_TYPES: &[&str] = &["crossfade", "dip-black", "wipe-left", "slide-left", "zoom-in"];
+
+/// 已校验可渲染的转场：两段同轨、首尾相接、均启用；时间窗以切点为中心
+#[derive(Debug, Clone)]
+pub struct ResolvedTransition<'a> {
+    pub transition: &'a TransitionItem,
+    pub outgoing: &'a TimelineItem,
+    pub incoming: &'a TimelineItem,
+    /// 切点帧（outgoing 结束 = incoming 开始）
+    pub cut_frame: i64,
+    /// 转场时间窗 [start_frame, end_frame)
+    pub start_frame: i64,
+    pub end_frame: i64,
+}
+
+impl ResolvedTransition<'_> {
+    /// 时间窗内的进度 0~1（帧中心采样）
+    pub fn progress(&self, frame: i64) -> f32 {
+        let len = (self.end_frame - self.start_frame).max(1) as f32;
+        (((frame - self.start_frame) as f32 + 0.5) / len).clamp(0.0, 1.0)
+    }
+
+    pub fn contains(&self, frame: i64) -> bool {
+        frame >= self.start_frame && frame < self.end_frame
+    }
+}
+
+impl Timeline {
+    /// 解析全部可渲染的转场。时长被限制在两侧片段可承受的范围内（每侧最多占用自身时长）
+    pub fn resolved_transitions(&self) -> Vec<ResolvedTransition<'_>> {
+        let by_id: std::collections::HashMap<&str, &TimelineItem> =
+            self.items.iter().map(|i| (i.id.as_str(), i)).collect();
+        self.transitions
+            .iter()
+            .filter(|t| t.enabled && t.duration_in_frames > 0)
+            .filter_map(|t| {
+                let outgoing = *by_id.get(t.outgoing_item_id.as_str())?;
+                let incoming = *by_id.get(t.incoming_item_id.as_str())?;
+                let cut = outgoing.start_frame + outgoing.duration_in_frames;
+                if outgoing.disabled
+                    || incoming.disabled
+                    || outgoing.track_id != incoming.track_id
+                    || incoming.start_frame != cut
+                {
+                    return None;
+                }
+                let max_len = 2 * outgoing.duration_in_frames.min(incoming.duration_in_frames);
+                let len = t.duration_in_frames.min(max_len).max(1);
+                let half = len / 2;
+                Some(ResolvedTransition {
+                    transition: t,
+                    outgoing,
+                    incoming,
+                    cut_frame: cut,
+                    start_frame: cut - half,
+                    end_frame: cut + (len - half),
+                })
+            })
+            .collect()
+    }
 }
 
 /// 供一期事务回放与二期多 Agent 并发合并使用的原子操作封装

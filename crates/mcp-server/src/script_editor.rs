@@ -1022,6 +1022,12 @@ fn write_spans_to_timeline(
     });
     let first_id = new_clips.first().map(|c| c.id.clone());
     tl.items.extend(new_clips.iter().cloned());
+    // 口播片段已重建（ID 全部更换）：清理引用了旧片段的转场
+    {
+        let ids: std::collections::HashSet<&str> = tl.items.iter().map(|i| i.id.as_str()).collect();
+        tl.transitions
+            .retain(|t| ids.contains(t.outgoing_item_id.as_str()) && ids.contains(t.incoming_item_id.as_str()));
+    }
     tl.selected_id = first_id.clone();
     tl.selected_ids = first_id.into_iter().collect();
 
@@ -2484,5 +2490,63 @@ mod tests {
         let p50 = stats["pauseMsP50"].as_u64().unwrap();
         assert!((160..=240).contains(&p50), "正常切点停顿应约 200ms，实际 {p50}");
         let _ = std::fs::remove_file(&wav);
+    }
+
+    #[test]
+    fn set_transition_and_lut_tools() {
+        use crate::tools::handle_tool_call;
+        use crate::McpServerState;
+        use std::sync::{Arc, Mutex};
+
+        let (mut doc, store) = seed_demo_project_and_store();
+        // 把主片段切成首尾相接的两段：0..240 与 240..480
+        let mut second = doc.timelines[0].items[0].clone();
+        second.id = "clip_b".into();
+        second.start_frame = 240;
+        second.duration_in_frames = 240;
+        second.src_in_frame = 240;
+        doc.timelines[0].items[0].duration_in_frames = 240;
+        doc.timelines[0].items.push(second);
+        let store = Arc::new(store);
+        let saved = store.save_project(doc, None).unwrap();
+        let (tx, _rx) = tokio::sync::broadcast::channel(4);
+        let state = McpServerState {
+            store: Arc::clone(&store),
+            compositor: Arc::new(Mutex::new(None)),
+            token: "t".into(),
+            skills_dir: std::env::temp_dir(),
+            bound_port: Arc::new(Mutex::new(0)),
+            active_project_id: Arc::new(Mutex::new(Some(saved.id.clone()))),
+            change_tx: tx,
+        };
+        let call = |name: &str, args: Value| handle_tool_call(&state, name, &args);
+
+        let res = call("set_transition", serde_json::json!({ "outgoingItemId": "clip_main", "type": "dip-black", "durationSec": 0.6 }));
+        assert!(res.get("isError").is_none(), "{res}");
+        let tl = store.load_project(&saved.id).unwrap().unwrap().timelines[0].clone();
+        let resolved = tl.resolved_transitions();
+        assert_eq!(resolved.len(), 1);
+        assert_eq!((resolved[0].start_frame, resolved[0].end_frame), (231, 249));
+
+        // 不相邻 / 非法类型应报错
+        assert!(call("set_transition", serde_json::json!({ "outgoingItemId": "clip_b", "type": "crossfade" })).get("isError").is_some());
+        assert!(call("set_transition", serde_json::json!({ "outgoingItemId": "clip_main", "type": "spin" })).get("isError").is_some());
+
+        // 移除
+        call("set_transition", serde_json::json!({ "outgoingItemId": "clip_main", "type": "none" }));
+        assert!(store.load_project(&saved.id).unwrap().unwrap().timelines[0].transitions.is_empty());
+
+        // LUT：不存在的文件报错；存在则写入，null 移除
+        assert!(call("update_clip", serde_json::json!({ "itemId": "clip_main", "lutPath": "/no/such.cube" })).get("isError").is_some());
+        let lut = std::env::temp_dir().join(format!("opencut_lut_{}.cube", uuid::Uuid::new_v4().simple()));
+        std::fs::write(&lut, "LUT_3D_SIZE 2\n0 0 0\n1 0 0\n0 1 0\n1 1 0\n0 0 1\n1 0 1\n0 1 1\n1 1 1\n").unwrap();
+        let res = call("update_clip", serde_json::json!({ "itemId": "clip_main", "lutPath": lut.to_string_lossy(), "lutStrength": 0.6 }));
+        assert!(res.get("isError").is_none(), "{res}");
+        let item = store.load_project(&saved.id).unwrap().unwrap().timelines[0].items[0].clone();
+        assert_eq!(item.filters.lut_path.as_deref(), Some(lut.to_string_lossy().as_ref()));
+        assert!((item.filters.lut_strength - 0.6).abs() < 1e-6);
+        call("update_clip", serde_json::json!({ "itemId": "clip_main", "lutPath": null }));
+        assert!(store.load_project(&saved.id).unwrap().unwrap().timelines[0].items[0].filters.lut_path.is_none());
+        let _ = std::fs::remove_file(&lut);
     }
 }

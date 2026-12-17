@@ -8,7 +8,7 @@ pub mod lut;
 pub mod shaders;
 pub mod text_raster;
 
-pub use compositor::{CompositeLayerInput, GpuCompositor, RenderedTimelineFrame};
+pub use compositor::{CompositeLayerInput, GpuCompositor, RenderedTimelineFrame, FULL_CLIP_RECT};
 pub use lut::CubeLut3D;
 pub use shaders::{inspect_openchatcut_glsl, GlslShaderReflection, GlslUniformDecl};
 pub use text_raster::rasterize_text_overlay;
@@ -70,6 +70,8 @@ mod tests {
                 filters: ClipFilters::default(),
                 lut_strength: 0.0,
                 blur_sigma_px: 0.0,
+                clip_rect: FULL_CLIP_RECT,
+                lut_path: None,
             },
             CompositeLayerInput {
                 frame: std::sync::Arc::new(green.clone()),
@@ -80,6 +82,8 @@ mod tests {
                 filters: ClipFilters::default(),
                 lut_strength: 0.0,
                 blur_sigma_px: 0.0,
+                clip_rect: FULL_CLIP_RECT,
+                lut_path: None,
             },
         ];
 
@@ -150,12 +154,135 @@ mod tests {
             filters: ClipFilters::default(),
             lut_strength: 0.0,
             blur_sigma_px: sigma,
+            clip_rect: FULL_CLIP_RECT,
+            lut_path: None,
         };
         let sharp = comp.composite_layers(64, 64, &[layer(0.0)], None).unwrap();
         let blurred = comp.composite_layers(64, 64, &[layer(4.0)], None).unwrap();
         let edge = (32 * 64 + 31) * 4;
         assert!(sharp.data[edge + 1] < 10);
         assert!(blurred.data[edge + 1] > 60, "模糊后分界左侧应混入绿色");
+    }
+
+    /// 两张纯色图片做相邻片段（红 → 绿），切点在第 30 帧
+    fn two_color_doc(kind: &str, duration: i64) -> (opencut_core::ProjectDoc, Vec<std::path::PathBuf>) {
+        use opencut_core::{ClipKind, MediaAsset, MediaKind, ProjectDoc, TimelineItem, TransitionItem};
+        let id = uuid::Uuid::new_v4().simple().to_string();
+        let mut paths = Vec::new();
+        let mut doc = ProjectDoc::new("transition");
+        for (name, rgba) in [("red", [255u8, 0, 0, 255]), ("green", [0, 255, 0, 255])] {
+            let p = std::env::temp_dir().join(format!("opencut_tr_{id}_{name}.png"));
+            let png = opencut_media_io::encode_rgba_to_png(&RgbaFrame::solid(64, 64, rgba)).unwrap();
+            std::fs::write(&p, png).unwrap();
+            doc.assets.push(MediaAsset {
+                id: name.into(),
+                kind: MediaKind::Image,
+                name: name.into(),
+                src: p.to_string_lossy().to_string(),
+                original_file_path: Some(p.to_string_lossy().to_string()),
+                duration_sec: None,
+                width: Some(64),
+                height: Some(64),
+                fps: None,
+                source_content_hash: None,
+            });
+            paths.push(p);
+        }
+        let tl = &mut doc.timelines[0];
+        tl.fps = 30;
+        tl.width = 64;
+        tl.height = 64;
+        for (cid, asset, start) in [("a", "red", 0), ("b", "green", 30)] {
+            tl.items.push(TimelineItem {
+                id: cid.into(),
+                kind: ClipKind::Image,
+                track_id: "V1".into(),
+                start_frame: start,
+                duration_in_frames: 30,
+                src_in_frame: 0,
+                playback_rate: 1.0,
+                source_asset_id: Some(asset.into()),
+                text: None,
+                transform: ClipTransform::default(),
+                filters: ClipFilters::default(),
+                volume: 1.0,
+                fade_in_frames: 0,
+                fade_out_frames: 0,
+                disabled: false,
+                label: None,
+            });
+        }
+        tl.transitions.push(TransitionItem {
+            id: "t".into(),
+            r#type: kind.into(),
+            duration_in_frames: duration,
+            outgoing_item_id: "a".into(),
+            incoming_item_id: "b".into(),
+            track_id: "V1".into(),
+            enabled: true,
+        });
+        (doc, paths)
+    }
+
+    fn px(frame: &RgbaFrame, x: usize, y: usize) -> (i32, i32, i32) {
+        let i = (y * frame.width as usize + x) * 4;
+        (frame.data[i] as i32, frame.data[i + 1] as i32, frame.data[i + 2] as i32)
+    }
+
+    #[test]
+    fn timeline_transitions_render_centered_on_cut() {
+        let mut comp = GpuCompositor::new().expect("init GPU compositor");
+
+        // 叠化 20 帧：时间窗 [20, 40)，第 29 帧为窗内第 9 帧，进度 (9+0.5)/20 = 0.475
+        let (doc, paths) = two_color_doc("crossfade", 20);
+        let before = comp.render_timeline_frame(&doc, 10, 64, 64).unwrap().frame;
+        let mid = comp.render_timeline_frame(&doc, 29, 64, 64).unwrap().frame;
+        let after = comp.render_timeline_frame(&doc, 45, 64, 64).unwrap().frame;
+        assert_eq!(px(&before, 32, 32).0 > 240, true);
+        let (r, g, _) = px(&mid, 32, 32);
+        assert!((r - 134).abs() <= 6 && (g - 121).abs() <= 6, "叠化进度 0.475: r={r} g={g}");
+        assert!(px(&after, 32, 32).1 > 240);
+        // 切点前（第 25 帧，窗内）已开始出现绿色：转场以切点为中心
+        assert!(px(&comp.render_timeline_frame(&doc, 25, 64, 64).unwrap().frame, 32, 32).1 > 40);
+        paths.iter().for_each(|p| { let _ = std::fs::remove_file(p); });
+
+        // 左擦除：窗中点左半仍是红、右半已是绿
+        let (doc, paths) = two_color_doc("wipe-left", 20);
+        let wipe = comp.render_timeline_frame(&doc, 30, 64, 64).unwrap().frame;
+        assert!(px(&wipe, 8, 32).0 > 240 && px(&wipe, 8, 32).1 < 10, "左侧应仍为旧画面");
+        assert!(px(&wipe, 60, 32).1 > 240 && px(&wipe, 60, 32).0 < 10, "右侧应已擦出新画面");
+        paths.iter().for_each(|p| { let _ = std::fs::remove_file(p); });
+
+        // 闪黑：窗中点接近全黑
+        let (doc, paths) = two_color_doc("dip-black", 20);
+        let dip = comp.render_timeline_frame(&doc, 29, 64, 64).unwrap().frame;
+        let (r, g, _) = px(&dip, 32, 32);
+        assert!(r < 30 && g < 30, "闪黑中点应接近黑: r={r} g={g}");
+        paths.iter().for_each(|p| { let _ = std::fs::remove_file(p); });
+
+        // 左滑动：窗中点左半为旧画面右半部分、右半为新画面
+        let (doc, paths) = two_color_doc("slide-left", 20);
+        let slide = comp.render_timeline_frame(&doc, 30, 64, 64).unwrap().frame;
+        assert!(px(&slide, 10, 32).0 > 240 && px(&slide, 54, 32).1 > 240);
+        paths.iter().for_each(|p| { let _ = std::fs::remove_file(p); });
+    }
+
+    #[test]
+    fn per_clip_lut_is_applied() {
+        let mut comp = GpuCompositor::new().expect("init GPU compositor");
+        let (mut doc, paths) = two_color_doc("crossfade", 0);
+        // 2x2x2 的「通道交换」LUT：输出 = (g, r, b)，红色输入应变成绿色
+        let lut = std::env::temp_dir().join(format!("opencut_swap_{}.cube", uuid::Uuid::new_v4().simple()));
+        let mut cube = String::from("LUT_3D_SIZE 2\n");
+        for b in 0..2 { for g in 0..2 { for r in 0..2 { cube.push_str(&format!("{} {} {}\n", g, r, b)); } } }
+        std::fs::write(&lut, cube).unwrap();
+        doc.timelines[0].items[0].filters.lut_path = Some(lut.to_string_lossy().to_string());
+        doc.timelines[0].items[0].filters.lut_strength = 1.0;
+        let f = comp.render_timeline_frame(&doc, 10, 64, 64).unwrap().frame;
+        let (r, g, _) = px(&f, 32, 32);
+        assert!(g > 230 && r < 25, "LUT 应把红色映射为绿色: r={r} g={g}");
+        let _ = std::fs::remove_file(&lut);
+        paths.iter().for_each(|p| { let _ = std::fs::remove_file(p); });
     }
 
     #[test]

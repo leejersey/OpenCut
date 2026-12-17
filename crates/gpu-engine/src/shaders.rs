@@ -15,6 +15,8 @@ struct LayerUniforms {
     transform_b: vec4<f32>,
     // brightness, contrast, saturation, blur_sigma（源纹理像素）
     color_grade: vec4<f32>,
+    // 输出画面可见矩形 x0, y0, x1, y1（擦除类转场）
+    clip_rect: vec4<f32>,
 };
 
 @group(0) @binding(0) var src_tex: texture_2d<f32>;
@@ -48,6 +50,9 @@ fn vs_main(@builtin(vertex_index) idx: u32) -> VsOut {
 
 @fragment
 fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
+    if (in.uv.x < u.clip_rect.x || in.uv.x > u.clip_rect.z || in.uv.y < u.clip_rect.y || in.uv.y > u.clip_rect.w) {
+        return vec4<f32>(0.0, 0.0, 0.0, 0.0);
+    }
     let tx = u.transform_a.x / 100.0;
     let ty = u.transform_a.y / 100.0;
     let sx = max(abs(u.transform_a.z), 0.001);

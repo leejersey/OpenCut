@@ -47,6 +47,13 @@ impl PreviewAudioMixer {
         let fps = tl.fps.max(1) as f64;
         let window_end = start_frame + frame_count;
 
+        let handle_frames = 1 + tl
+            .resolved_transitions()
+            .iter()
+            .map(|t| (t.cut_frame - t.start_frame).max(t.end_frame - t.cut_frame))
+            .max()
+            .unwrap_or(0);
+
         // 汇总窗口内每个素材实际需要的源区间（秒）
         let mut needed: HashMap<&str, Vec<(f64, f64)>> = HashMap::new();
         for item in &tl.items {
@@ -59,10 +66,10 @@ impl PreviewAudioMixer {
             let Some(asset_id) = item.source_asset_id.as_deref() else {
                 continue;
             };
-            // 向外多看 1 帧（≥ 半个交叉淡化时长）：紧邻窗口的片段会越过边缘把淡化 handle 渲染进本窗口
+            // 向外多看几帧（≥ 交叉淡化 / 转场越过切点的长度）：紧邻窗口的片段会越过边缘把淡化 handle 渲染进本窗口
             let item_end = item.start_frame + item.duration_in_frames;
-            let ov_start = start_frame.max(item.start_frame - 1);
-            let ov_end = window_end.min(item_end + 1);
+            let ov_start = start_frame.max(item.start_frame - handle_frames);
+            let ov_end = window_end.min(item_end + handle_frames);
             if ov_end <= ov_start {
                 continue;
             }

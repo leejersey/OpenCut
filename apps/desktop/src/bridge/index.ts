@@ -477,6 +477,17 @@ export const desktopBridge = {
     });
   },
 
+  /** 选择 3D LUT（.cube）文件，返回本地路径 */
+  async pickLutFile(): Promise<string | null> {
+    if (!isTauriRuntime()) return null;
+    const selected = await open({
+      multiple: false,
+      title: "选择 3D LUT 文件",
+      filters: [{ name: "3D LUT", extensions: ["cube"] }],
+    });
+    return !selected || Array.isArray(selected) ? null : selected;
+  },
+
   async pickAndImportSrt(): Promise<CaptionCue[]> {
     if (!isTauriRuntime()) {
       throw new Error("请在 Tauri 桌面应用中导入 SRT 字幕文件");
