@@ -1,6 +1,6 @@
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
-import { useCallback, useEffect, useMemo, useReducer, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useReducer, useRef, useState, useLayoutEffect } from "react";
 import type { DraftProposal } from "./agent/planner";
 import {
   DEFAULT_ASR_SETTINGS,
@@ -30,6 +30,7 @@ import { findNextAdjacent } from "./editor/transitions";
 import { createPlayheadStore, WithPlayhead } from "./editor/playheadStore";
 import { waveformBucketsFor, type WaveformData } from "./editor/timelineView";
 import type { TranscriptEditPayload, TranscriptView } from "./editor/transcriptView";
+import { playbackDiag } from "./editor/playbackDiag";
 import {
   durationMismatchSec,
   localAssetPath,
@@ -81,6 +82,10 @@ function isUserEditAction(action: AnyAction | HistoryControlAction): boolean {
 }
 
 export function App() {
+  const appRenderStart = performance.now();
+  useLayoutEffect(() => {
+    if (playbackDiag.enabled) playbackDiag.measure("App 渲染", performance.now() - appRenderStart);
+  });
   const [history, rawDispatch] = useReducer(
     historyReduce,
     undefined,
@@ -217,7 +222,9 @@ export function App() {
   }, [doc.assets]);
 
   const refreshProjectList = useCallback(async () => {
+    const t0 = performance.now();
     const list = await desktopBridge.listProjects();
+    playbackDiag.measure("刷新工程列表", performance.now() - t0);
     setProjects(list);
   }, []);
 
@@ -271,7 +278,9 @@ export function App() {
     async (target: ProjectDoc): Promise<ProjectDoc> => {
       setSaveStatus("saving");
       try {
+        const saveStart = performance.now();
         const saved = await desktopBridge.saveProject(target, lastSavedRevisionRef.current);
+        playbackDiag.measure("自动保存", performance.now() - saveStart);
         lastSavedRevisionRef.current = saved.revision;
         // 记录本地对象而非后端回包：doc.syncRevision 只替换 revision/updatedAt，其余字段引用不变
         lastSavedDocRef.current = target;
@@ -655,7 +664,10 @@ export function App() {
     };
 
     const tick = (now: number) => {
+      const t0 = performance.now();
       advanceClock(now);
+      if (playbackDiag.enabled) playbackDiag.measure("播放头推进", performance.now() - t0);
+      playbackDiag.raf(now, playheadFrameRef.current);
       if (!stopped) {
         rafId = requestAnimationFrame(tick);
       }
@@ -670,6 +682,81 @@ export function App() {
       window.clearInterval(fallbackTimer);
     };
   }, [isPlaying, playbackSpeed, timeline]);
+
+  // 播放诊断：开始播放时开始统计，停止时写报告（diagnostics/playback-latest.json）
+  const diagContextRef = useRef<() => unknown>(() => null);
+  diagContextRef.current = () => ({
+    projectName: doc.name,
+    timeline: {
+      fps: timeline.fps,
+      size: `${timeline.width}x${timeline.height}`,
+      items: timeline.items.length,
+      videoItems: timeline.items.filter((i) => i.kind === "video").length,
+      transitions: (timeline.transitions ?? []).length,
+      lutItems: timeline.items.filter((i) => i.filters.lutPath).length,
+      keyframedItems: timeline.items.filter((i) => i.transform.keyframes?.length).length,
+      captions: timeline.items.filter((i) => i.kind === "text").length,
+    },
+    assets: doc.assets.map((a) => ({
+      name: a.name,
+      kind: a.kind,
+      size: a.width && a.height ? `${a.width}x${a.height}` : null,
+      fps: a.fps,
+      durationSec: a.durationSec,
+      proxy: proxyStatuses[a.originalFilePath || a.src]?.state ?? "unknown",
+    })),
+    useEditProxies,
+    devicePixelRatio: window.devicePixelRatio,
+    userAgent: navigator.userAgent,
+  });
+  useEffect(() => {
+    if (!playbackDiag.enabled) return;
+    if (isPlaying) {
+      playbackDiag.begin();
+      return;
+    }
+    const report = playbackDiag.end();
+    if (report && report.seconds.length > 0) {
+      void desktopBridge
+        .writePlaybackDiag({ ...report, context: diagContextRef.current(), writtenAt: new Date().toISOString() })
+        .then((path) => path && setStatusMessage(`播放诊断报告已写入 ${path}`))
+        .catch(() => {});
+    }
+  }, [isPlaying]);
+
+  // 自动复现：OPENCUT_PLAYBACK_DIAG=秒数 启动时，打开工程后从指定帧自动播放并写诊断报告
+  const diagAutoRanRef = useRef(false);
+  useEffect(() => {
+    if (!ready || diagAutoRanRef.current) return;
+    diagAutoRanRef.current = true;
+    void desktopBridge.playbackDiagConfig().then((cfg) => {
+      if (!cfg) return;
+      playbackDiag.enabled = true;
+      setStatusMessage(`播放诊断：${cfg.seconds}s 后自动停止并写报告`);
+      window.setTimeout(() => {
+        setPlayheadFrame(cfg.startFrame);
+        setPlaybackSpeed(1);
+        setIsPlaying(true);
+        window.setTimeout(() => {
+          setIsPlaying(false);
+          if (cfg.exitAfter) window.setTimeout(() => void desktopBridge.exitApp(), 2500);
+        }, cfg.seconds * 1000);
+      }, 4000);
+    });
+  }, [ready, setPlayheadFrame]);
+
+  // 手动开关播放诊断：⇧⌘D（之后每次停止播放都会写报告）
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key.toLowerCase() === "d" && e.shiftKey && (e.metaKey || e.ctrlKey)) {
+        e.preventDefault();
+        playbackDiag.enabled = !playbackDiag.enabled;
+        setStatusMessage(playbackDiag.enabled ? "播放诊断已开启：播放一段后暂停即写报告" : "播放诊断已关闭");
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, []);
 
   // 全局素材卡片指针拖拽：直接操纵浮窗 GPU transform，拖动全程 App 0 次重渲染
   useEffect(() => {

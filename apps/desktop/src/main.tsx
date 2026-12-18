@@ -1,11 +1,23 @@
 import { Component, StrictMode, type ErrorInfo, type ReactNode } from "react";
 import { createRoot } from "react-dom/client";
+import { invoke } from "@tauri-apps/api/core";
 import { App } from "./App";
 import "./styles.css";
 
 interface ErrorBoundaryState {
   error: string | null;
 }
+
+/** 发布版看不到控制台：未捕获异常转发到 Rust 日志 */
+function reportError(message: string) {
+  try {
+    void invoke("report_frontend_error", { message: message.slice(0, 4000) }).catch(() => {});
+  } catch {
+    // 非 Tauri 环境
+  }
+}
+window.addEventListener("error", (e) => reportError(`${e.message} @ ${e.filename}:${e.lineno}\n${e.error?.stack ?? ""}`));
+window.addEventListener("unhandledrejection", (e) => reportError(`未处理的 Promise 拒绝: ${String(e.reason?.stack ?? e.reason)}`));
 
 class AppErrorBoundary extends Component<{ children: ReactNode }, ErrorBoundaryState> {
   state: ErrorBoundaryState = { error: null };
@@ -15,6 +27,7 @@ class AppErrorBoundary extends Component<{ children: ReactNode }, ErrorBoundaryS
   }
 
   componentDidCatch(err: Error, info: ErrorInfo) {
+    reportError(`${err.name}: ${err.message}\n${err.stack ?? ""}\n${info.componentStack ?? ""}`);
     console.error("[OpenCut ErrorBoundary]", err, info.componentStack);
   }
 

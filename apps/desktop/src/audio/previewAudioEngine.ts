@@ -1,6 +1,7 @@
 import { desktopBridge } from "../bridge";
 import { docContentChanged } from "../editor/docIdentity";
 import type { ProjectDoc } from "../editor/types";
+import { playbackDiag } from "../editor/playbackDiag";
 
 const SAMPLE_RATE = 48_000;
 /** 起播首块尽量短，缩短按下播放到出声的等待 */
@@ -242,9 +243,11 @@ export class PreviewAudioEngine {
     s.inFlight += 1;
     // 首个请求携带完整工程；并发的第二个请求可能先于首个落地，因此首块到达前也携带
     const docToSend = this.sentDoc === doc ? null : doc;
+    const reqStart = performance.now();
     desktopBridge
       .mixPreviewAudio(docToSend, startFrame, frameCount)
       .then((pcm) => {
+        playbackDiag.audioRequest(performance.now() - reqStart);
         if (this.session !== s || !pcm) return;
         this.sentDoc = doc;
         this.lastError = null;
@@ -295,6 +298,15 @@ export class PreviewAudioEngine {
   }
 
   private schedule(s: Session, pcm: Float32Array): void {
+    const t0 = performance.now();
+    try {
+      this.scheduleInner(s, pcm);
+    } finally {
+      playbackDiag.measure("音频排队", performance.now() - t0);
+    }
+  }
+
+  private scheduleInner(s: Session, pcm: Float32Array): void {
     const ctx = this.ctx;
     const gain = this.gain;
     if (!ctx || !gain) return;
@@ -316,6 +328,7 @@ export class PreviewAudioEngine {
     } else if (s.nextWhen < now + 0.005) {
       // 欠载：块到得太晚，整体后移排队起点，并同步平移时钟锚点，保证画面与实际听到的声音一致
       const shift = now + 0.02 - s.nextWhen;
+      playbackDiag.audioUnderrun();
       s.t0 += shift;
       s.nextWhen += shift;
     }

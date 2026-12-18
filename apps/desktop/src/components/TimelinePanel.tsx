@@ -1,9 +1,10 @@
-import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { resolveTransitions, transitionLabel } from "../editor/transitions";
 import { defaultTrackKindForClip, isClipCompatibleWithTrack } from "../editor/reducer";
 import type { EditorToolMode } from "../editor/shortcuts";
 import { usePlayheadFrame, type PlayheadStore } from "../editor/playheadStore";
 import { keyframeFrames, moveKeyframeFrames } from "../editor/keyframes";
+import { playbackDiag } from "../editor/playbackDiag";
 import {
   rangeIntersects,
   rulerStepSec,
@@ -268,12 +269,18 @@ function PlayheadLine({
   const x = frame * pxPerFrame;
   useEffect(() => {
     const el = scrollRef.current;
-    if (!el) return;
+    if (!el || el.clientWidth < 48) return;
     if (x < el.scrollLeft || x > el.scrollLeft + el.clientWidth - 24) {
-      el.scrollLeft = Math.max(0, x - el.clientWidth * 0.1);
+      // 夹在可滚动范围内，并且只在确实需要移动时写入：避免反复滚动引发整条时间轴重排重绘
+      const maxScroll = Math.max(0, el.scrollWidth - el.clientWidth);
+      const target = Math.max(0, Math.min(maxScroll, x - el.clientWidth * 0.1));
+      if (Math.abs(target - el.scrollLeft) > 2) {
+        playbackDiag.note(`翻页 x=${Math.round(x)} sl=${Math.round(el.scrollLeft)} cw=${el.clientWidth} sw=${el.scrollWidth}`);
+        el.scrollLeft = target;
+      }
     }
   }, [x, scrollRef]);
-  return <div className="playhead-line" style={{ left: `${x}px` }} />;
+  return <div className="playhead-line" style={{ transform: `translate3d(${x}px, 0, 0)` }} />;
 }
 
 
@@ -331,6 +338,10 @@ export const TimelinePanel = memo(function TimelinePanel({
   onImportSrt,
   onExportSrt,
 }: TimelinePanelProps) {
+  const renderStartMs = performance.now();
+  useLayoutEffect(() => {
+    if (playbackDiag.enabled) playbackDiag.measure("时间轴渲染", performance.now() - renderStartMs);
+  });
   const [pxPerSecond, setPxPerSecond] = useState(64);
   const [snapGuideFrame, setSnapGuideFrame] = useState<number | null>(null);
   const [bladeHoverFrame, setBladeHoverFrame] = useState<number | null>(null);

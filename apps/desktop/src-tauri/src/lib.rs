@@ -45,6 +45,8 @@ pub struct AppState {
     pub proxies: ProxyQueue,
     /// 预览是否使用剪辑代理（导出始终用原片）
     pub preview_use_proxies: Arc<AtomicBool>,
+    /// 播放诊断报告目录
+    pub diag_dir: PathBuf,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -444,6 +446,41 @@ async fn get_edit_proxy_statuses(
     .map_err(|e| format!("代理任务异常: {e}"))
 }
 
+/// 播放诊断配置：环境变量 OPENCUT_PLAYBACK_DIAG=秒数 时启动后自动从头播放并写报告（OPENCUT_DIAG_EXIT=1 写完退出）
+#[tauri::command]
+fn playback_diag_config() -> Option<serde_json::Value> {
+    let secs: u32 = std::env::var("OPENCUT_PLAYBACK_DIAG").ok()?.trim().parse().ok()?;
+    let exit = std::env::var("OPENCUT_DIAG_EXIT").is_ok_and(|v| v == "1");
+    let start_frame: i64 = std::env::var("OPENCUT_DIAG_START").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
+    Some(serde_json::json!({ "seconds": secs.clamp(3, 600), "exitAfter": exit, "startFrame": start_frame }))
+}
+
+/// 写播放诊断报告（diagnostics/playback-latest.json + 带时间戳的副本），返回路径
+#[tauri::command]
+fn write_playback_diag(state: State<'_, AppState>, report: serde_json::Value) -> Result<String, String> {
+    std::fs::create_dir_all(&state.diag_dir).map_err(|e| e.to_string())?;
+    let raw = serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?;
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let latest = state.diag_dir.join("playback-latest.json");
+    std::fs::write(&latest, &raw).map_err(|e| e.to_string())?;
+    let _ = std::fs::write(state.diag_dir.join(format!("playback-{ts}.json")), &raw);
+    Ok(latest.to_string_lossy().into_owned())
+}
+
+/// 前端未捕获异常写进日志（发布版看不到控制台）
+#[tauri::command]
+fn report_frontend_error(message: String) {
+    tracing::error!("前端异常: {message}");
+}
+
+#[tauri::command]
+fn exit_app(app: tauri::AppHandle) {
+    app.exit(0);
+}
+
 /// 素材离线检测：返回每个路径的文件是否存在
 #[tauri::command]
 fn check_media_paths(paths: Vec<String>) -> Vec<bool> {
@@ -761,6 +798,7 @@ pub fn run() {
             agent_pid: Arc::new(Mutex::new(None)),
             proxies,
             preview_use_proxies: Arc::new(AtomicBool::new(true)),
+            diag_dir: paths.data_dir.join("diagnostics"),
         })
         .setup(move |app| {
             let _ = proxy_app.set(app.handle().clone());
@@ -803,6 +841,10 @@ pub fn run() {
             request_edit_proxies,
             check_media_paths,
             fingerprint_files,
+            playback_diag_config,
+            write_playback_diag,
+            exit_app,
+            report_frontend_error,
             find_relink_candidates_in,
             probe_relink_file,
             get_edit_proxy_statuses,

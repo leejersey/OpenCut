@@ -11,6 +11,8 @@ import {
 import { captionCss, captionStyleOf } from "../editor/captions";
 import { evalFilters, evalTransform, setPropValue, valueAt } from "../editor/keyframes";
 import { PROXY_MODES, type ProxyMode } from "../editor/proxies";
+import { playbackDiag } from "../editor/playbackDiag";
+import { planTrackSlots, prerollTarget } from "../editor/videoSlots";
 import { resolveTransitions } from "../editor/transitions";
 import { PreviewAudioEngine } from "../audio/previewAudioEngine";
 import {
@@ -71,19 +73,7 @@ interface VideoSlotBinding {
   mode: "active" | "preroll" | "idle";
 }
 
-interface TrackSlotAlloc {
-  activeSlot: 0 | 1;
-  slots: [VideoSlotBinding | null, VideoSlotBinding | null];
-}
 
-function isContinuousCut(prev: TimelineItem, next: TimelineItem): boolean {
-  if (!prev.sourceAssetId || prev.sourceAssetId !== next.sourceAssetId) return false;
-  if (Math.abs(prev.playbackRate - next.playbackRate) > 0.001) return false;
-  const timelineGap = next.startFrame - (prev.startFrame + prev.durationInFrames);
-  if (Math.abs(timelineGap) > 1) return false;
-  const expectedNextSrc = prev.srcInFrame + prev.durationInFrames * prev.playbackRate;
-  return Math.abs(next.srcInFrame - expectedNextSrc) <= 3;
-}
 
 /** macOS WKWebView 原生不支持直接解码 MKV/WebM/AVI 等容器，需第一时间主动走 faststart MP4 硬解代理 */
 function requiresPlayableVideoProxy(path?: string | null): boolean {
@@ -133,13 +123,14 @@ export const PreviewStage = memo(function PreviewStage({
   proxyMode = "auto",
   onChangeProxyMode,
 }: PreviewStageProps) {
+  const renderStartMs = performance.now();
   // 暂停时拖动播放头：上一次 seek 尚未完成时只记下最新目标，seeked 后再跳过去（不打断正在进行的解码）
   const pendingSeekRef = useRef<WeakMap<HTMLVideoElement, number>>(new WeakMap());
   const videoElMapRef = useRef<Map<string, HTMLVideoElement>>(new Map());
   const lastVideoSeekMsRef = useRef<Map<string, number>>(new Map());
   const lastSyncedClipBySlotRef = useRef<Map<string, string>>(new Map());
   const lastPrerollTargetRef = useRef<Map<string, string>>(new Map());
-  const trackSlotAllocRef = useRef<Map<string, TrackSlotAlloc>>(new Map());
+  const trackSlotAllocRef = useRef<Map<string, Array<string | null>>>(new Map());
   const activeMasterSlotRef = useRef<{ slotKey: string; clip: TimelineItem } | null>(null);
   const canvasBoxRef = useRef<HTMLDivElement | null>(null);
   // 监视器显示宽度：模糊半径以时间轴分辨率像素定义，CSS 预览需按显示缩放换算（与导出一致）
@@ -393,123 +384,67 @@ export const PreviewStage = memo(function PreviewStage({
     Math.abs(gpuFrameAt - playheadFrame) <= (isPlaying ? Math.max(3, Math.round(timeline.fps / 8)) : 0);
 
   // A/B 双缓冲常驻视频槽位规划：按轨道持久化复用 2 个 <video> 节点，彻底消灭剪辑切点间的黑屏闪烁
+  // 每条轨道的视频片段（按开始帧排序）：只在时间轴变化时重算，播放中每次提交只做查找
+  const videosByTrack = useMemo(() => {
+    const map = new Map<string, TimelineItem[]>();
+    for (const i of timeline.items) {
+      if (i.kind !== "video" || i.disabled || !i.sourceAssetId) continue;
+      const list = map.get(i.trackId) ?? [];
+      list.push(i);
+      map.set(i.trackId, list);
+    }
+    for (const list of map.values()) list.sort((a, b) => a.startFrame - b.startFrame);
+    return map;
+  }, [timeline.items]);
+
+  // 常驻视频槽位规划：每条轨道 SLOTS_PER_TRACK 个 <video>，当前片段 + 接下来的片段提前静音预跑，切点只切换显示
   const trackVideoSlots = useMemo(() => {
     const fps = Math.max(1, timeline.fps);
-    const prerollWindowFrames = Math.round(fps * 4);
     const orderedTracksBottomUp = [...timeline.trackOrder].reverse();
     const result: Array<{
       trackId: string;
       zBase: number;
-      slots: [VideoSlotBinding | null, VideoSlotBinding | null];
+      slots: Array<VideoSlotBinding | null>;
     }> = [];
 
     orderedTracksBottomUp.forEach((trackId, trackIdx) => {
       const track = timeline.tracks[trackId];
       if (!track || track.hidden) return;
-      const trackVideos = timeline.items
-        .filter((i) => i.trackId === trackId && i.kind === "video" && !i.disabled && i.sourceAssetId)
-        .sort((a, b) => a.startFrame - b.startFrame);
+      const trackVideos = videosByTrack.get(trackId) ?? [];
       if (trackVideos.length === 0) return;
+      const byId = new Map(trackVideos.map((c) => [c.id, c]));
 
-      const activeClip =
-        trackVideos.find(
-          (i) => playheadFrame >= i.startFrame && playheadFrame < i.startFrame + i.durationInFrames
-        ) ?? null;
-
-      // 查找接下来 4 秒内即将进入的下一个片段，用于 A/B 备用槽位静默预热首帧
-      const nextClip =
-        trackVideos.find(
-          (i) =>
-            i.id !== activeClip?.id &&
-            i.startFrame >= (activeClip ? activeClip.startFrame + activeClip.durationInFrames : playheadFrame) &&
-            i.startFrame - playheadFrame <= prerollWindowFrames
-        ) ?? null;
-
-      const buildBinding = (
-        clip: TimelineItem | null,
-        mode: VideoSlotBinding["mode"]
-      ): VideoSlotBinding | null => {
-        if (!clip || !clip.sourceAssetId) return null;
+      const buildBinding = (clip: TimelineItem, mode: VideoSlotBinding["mode"]): VideoSlotBinding | null => {
+        if (!clip.sourceAssetId) return null;
         const asset = assetMap.get(clip.sourceAssetId);
         if (!asset) return null;
         const rawPath = asset.originalFilePath || asset.src;
         // 播放兼容代理（MKV 等）优先；否则使用剪辑代理（已生成且开启时）
         const proxyPath = videoProxyMap[asset.id] ?? editProxyMap[asset.id];
-        if (requiresPlayableVideoProxy(rawPath) && !proxyPath) {
-          return null;
-        }
+        if (requiresPlayableVideoProxy(rawPath) && !proxyPath) return null;
         const url = resolveStreamUrl(asset, proxyPath);
         if (!url) return null;
         return { clip, asset, url, mode };
       };
 
-      let alloc = trackSlotAllocRef.current.get(trackId);
-      if (!alloc) {
-        alloc = { activeSlot: 0, slots: [null, null] };
-        trackSlotAllocRef.current.set(trackId, alloc);
-      }
-
-      const curIdx = alloc.activeSlot;
-      const otherIdx: 0 | 1 = curIdx === 0 ? 1 : 0;
-      const curSlot = alloc.slots[curIdx];
-      const otherSlot = alloc.slots[otherIdx];
-
-      const activeBinding = buildBinding(activeClip, "active");
-      let nextActiveSlotIdx: 0 | 1 = curIdx;
-
-      if (activeBinding) {
-        if (curSlot && curSlot.clip.id === activeBinding.clip.id) {
-          // 仍在当前片段内
-          alloc.slots[curIdx] = activeBinding;
-        } else if (otherSlot && otherSlot.clip.id === activeBinding.clip.id && otherSlot.url === activeBinding.url) {
-          // 命中提前预热的 A/B 备用槽位：0ms 瞬间翻转前后台，彻底零黑屏！
-          nextActiveSlotIdx = otherIdx;
-          alloc.activeSlot = otherIdx;
-          alloc.slots[otherIdx] = activeBinding;
-          if (curSlot) {
-            alloc.slots[curIdx] = { ...curSlot, mode: "idle" };
-          }
-        } else if (curSlot && isContinuousCut(curSlot.clip, activeBinding.clip) && curSlot.url === activeBinding.url) {
-          // 同素材原地无缝切分：沿用当前槽位不换槽、不 seek、0ms 连续直通
-          alloc.slots[curIdx] = activeBinding;
-        } else if (otherSlot && otherSlot.url === activeBinding.url && (!curSlot || curSlot.url !== activeBinding.url)) {
-          nextActiveSlotIdx = otherIdx;
-          alloc.activeSlot = otherIdx;
-          alloc.slots[otherIdx] = activeBinding;
-          if (curSlot) {
-            alloc.slots[curIdx] = { ...curSlot, mode: "idle" };
-          }
-        } else {
-          alloc.slots[curIdx] = activeBinding;
-        }
-      } else {
-        // 播放头位于片段空白区：暂停并隐藏当前槽位，但不销毁 DOM
-        if (alloc.slots[0]) alloc.slots[0] = { ...alloc.slots[0], mode: "idle" };
-        if (alloc.slots[1]) alloc.slots[1] = { ...alloc.slots[1], mode: "idle" };
-      }
-
-      // 安排备用槽位预热 nextClip（仅当它不是原地连续切分时才需要双缓冲预热）
-      const standbyIdx: 0 | 1 = nextActiveSlotIdx === 0 ? 1 : 0;
-      const shouldPrerollNext =
-        nextClip !== null && !(activeClip && isContinuousCut(activeClip, nextClip));
-      if (shouldPrerollNext) {
-        const prerollBinding = buildBinding(nextClip, "preroll");
-        if (prerollBinding) {
-          alloc.slots[standbyIdx] = prerollBinding;
-        }
-      } else if (alloc.slots[standbyIdx] && alloc.slots[standbyIdx]!.mode === "preroll") {
-        alloc.slots[standbyIdx] = { ...alloc.slots[standbyIdx]!, mode: "idle" };
-      }
-
+      const prev = trackSlotAllocRef.current.get(trackId) ?? [];
+      const plan = planTrackSlots(trackVideos, playheadFrame, fps, prev);
+      trackSlotAllocRef.current.set(
+        trackId,
+        plan.map((p) => p?.clipId ?? null)
+      );
       result.push({
         trackId,
         zBase: (trackIdx + 1) * 4,
-        slots: [alloc.slots[0], alloc.slots[1]],
+        slots: plan.map((p) => {
+          const clip = p ? byId.get(p.clipId) : undefined;
+          return clip && p ? buildBinding(clip, p.mode) : null;
+        }),
       });
     });
 
     return result;
-  }, [assetMap, playheadFrame, resolveStreamUrl, timeline.fps, timeline.items, timeline.trackOrder, timeline.tracks, videoProxyMap, editProxyMap]);
+  }, [assetMap, playheadFrame, resolveStreamUrl, timeline.fps, timeline.trackOrder, timeline.tracks, videoProxyMap, editProxyMap, videosByTrack]);
 
   // 时间轴声音统一由 Rust 混音 + Web Audio 排队播放（与导出一致，跳剪点采样级连续），并作为预览主时钟。
   // 只在播放状态 / 倍速 / 工程内容 / 音量变化时同步；起播帧取当下的播放头。
@@ -612,9 +547,11 @@ export const PreviewStage = memo(function PreviewStage({
     inFlightRef.current = true;
 
     const docToSend = lastSentDocRef.current === job.doc ? null : job.doc;
+    const gpuStart = performance.now();
     desktopBridge
       .renderPreviewFrame(docToSend, job.frame, job.width, job.height)
       .then((res) => {
+        playbackDiag.gpuFrame(performance.now() - gpuStart);
         if (!mountedRef.current) return;
         if (res) {
           lastSentDocRef.current = job.doc;
@@ -709,48 +646,58 @@ export const PreviewStage = memo(function PreviewStage({
 
         const item = binding.clip;
 
-        // 备用预热槽位：提前 4 秒一次性 seek 就位，并在切点前 140ms 静音热滑入（彻底消除 AVPlayer.play() 冷启动卡顿）
+        // 预跑槽位：切点前 PREROLL_RUN_SEC 开始静音播放，并按声音时钟对齐到「切点时恰好到入点」的位置；
+        // 到切点只切换显示，不再临时 play()（系统播放器起播要 0.2~0.3 秒，临时起播每个切点都会停一下）
         if (binding.mode === "preroll") {
           if (!el.muted) el.muted = true;
           lastSyncedClipBySlotRef.current.set(slotKey, `preroll:${item.id}`);
-          const prerollSec = Math.max(0, item.srcInFrame / fps);
           const maxT =
-            Number.isFinite(el.duration) && el.duration > 0
-              ? Math.max(0, el.duration - 0.03)
-              : prerollSec;
-          const canWarmRun = isPlaying && playbackSpeed > 0 && prerollSec >= 0.2;
-          const warmLeadSec = canWarmRun ? 0.14 : 0;
-          const standBySec = Math.min(Math.max(0, prerollSec - warmLeadSec), maxT);
-          const prerollSig = `${item.id}:${standBySec.toFixed(2)}`;
-          const framesToCut = item.startFrame - playheadFrame;
-          const secToCut = framesToCut / (fps * Math.max(0.25, playbackSpeed));
-
-          if (
-            el.readyState >= 1 &&
-            !el.seeking &&
-            lastPrerollTargetRef.current.get(slotKey) !== prerollSig
-          ) {
+            Number.isFinite(el.duration) && el.duration > 0 ? Math.max(0, el.duration - 0.03) : Number.POSITIVE_INFINITY;
+          const holdAt = (sec: number) => {
             if (!el.paused) el.pause();
-            lastPrerollTargetRef.current.set(slotKey, prerollSig);
-            if (Math.abs(el.currentTime - standBySec) > 0.05) {
-              try {
-                el.currentTime = standBySec;
-              } catch {
-                // ignore
+            const sig = `${item.id}:${sec.toFixed(2)}`;
+            if (el.readyState >= 1 && !el.seeking && lastPrerollTargetRef.current.get(slotKey) !== sig) {
+              lastPrerollTargetRef.current.set(slotKey, sig);
+              if (Math.abs(el.currentTime - sec) > 0.05) {
+                try {
+                  el.currentTime = Math.min(maxT, sec);
+                } catch {
+                  // ignore
+                }
               }
             }
+          };
+          if (!(isPlaying && playbackSpeed > 0)) {
+            // 暂停：停在入点（拖动播放头进入该片段时立刻有画面）
+            holdAt(Math.max(0, item.srcInFrame / fps));
+            return;
           }
-
-          // 切点前 150ms 内：提前静音启动硬件解码管线热滑进精确入点
-          if (
-            canWarmRun &&
-            secToCut > 0 &&
-            secToCut <= 0.16 &&
-            el.readyState >= 2 &&
-            !el.seeking &&
-            lastPrerollTargetRef.current.get(slotKey) === prerollSig
-          ) {
-            const baseRate = Math.max(0.25, Math.min(4, item.playbackRate * playbackSpeed));
+          const liveFrame = audioEngineRef.current?.clockFrame() ?? playheadFrame;
+          const pt = prerollTarget(item, liveFrame, fps, playbackSpeed);
+          if (!pt.running) {
+            holdAt(pt.startSec);
+            return;
+          }
+          lastPrerollTargetRef.current.delete(slotKey);
+          const baseRate = Math.max(0.25, Math.min(4, item.playbackRate * playbackSpeed));
+          const target = Math.min(pt.sec, maxT);
+          const drift = target - el.currentTime;
+          const secToCut = (item.startFrame - liveFrame) / fps / Math.max(0.25, playbackSpeed);
+          const nowMs = performance.now();
+          const lastSeek = lastVideoSeekMsRef.current.get(slotKey) ?? 0;
+          const seekAhead = (why: string) => {
+            if (el.seeking) return;
+            playbackDiag.note(`预跑${why} drift=${drift.toFixed(3)}s`);
+            try {
+              // 起播 / seek 后出帧有延迟：从略靠后的位置起跑
+              el.currentTime = Math.min(maxT, target + VIDEO_SEEK_LEAD_SEC * baseRate);
+              lastVideoSeekMsRef.current.set(slotKey, nowMs);
+            } catch {
+              // ignore
+            }
+          };
+          if (el.paused) {
+            if (el.readyState >= 1 && Math.abs(drift) > 0.08) seekAhead("起跑");
             if (Math.abs(el.playbackRate - baseRate) > 0.01) {
               try {
                 el.playbackRate = baseRate;
@@ -758,11 +705,23 @@ export const PreviewStage = memo(function PreviewStage({
                 // ignore
               }
             }
-            if (el.paused) {
-              el.play().catch(() => {});
+            el.play().catch(() => {});
+          } else if (el.readyState >= 1 && !el.seeking) {
+            // 隐藏状态下对齐不影响画面：偏差大且离切点还够远就直接 seek，否则用较大幅度的倍速追
+            if (Math.abs(drift) > 0.12 && secToCut > 0.35 && nowMs - lastSeek > 400) {
+              seekAhead("对齐");
+            } else {
+              const nudge =
+                Math.abs(drift) > VIDEO_DRIFT_DEADBAND_SEC ? Math.max(-0.15, Math.min(0.15, drift * 1.2)) : 0;
+              const desiredRate = baseRate * (1 + nudge);
+              if (Math.abs(el.playbackRate - desiredRate) > 0.004) {
+                try {
+                  el.playbackRate = desiredRate;
+                } catch {
+                  // ignore
+                }
+              }
             }
-          } else if (!el.paused) {
-            el.pause();
           }
           return;
         }
@@ -798,7 +757,9 @@ export const PreviewStage = memo(function PreviewStage({
           );
           const drift = liveTarget - el.currentTime;
           const nowMs = performance.now();
-          const seekTo = (t: number) => {
+          if (!clipSwitched) playbackDiag.drift(drift);
+          const seekTo = (t: number, why: string) => {
+            playbackDiag.seek(`${why} drift=${drift.toFixed(3)}s rs=${el.readyState}`);
             try {
               el.currentTime = Math.min(maxT, t);
               lastVideoSeekMsRef.current.set(slotKey, nowMs);
@@ -807,15 +768,16 @@ export const PreviewStage = memo(function PreviewStage({
             }
           };
 
+          if (clipSwitched) playbackDiag.cutDrift(drift, wasPreroll);
           // 跨入跳剪后的新片段：命中已预热的 A/B 备用槽且偏差在 0.30s 内则不再 seek；否则立即 seek（预留解码延迟）
           const seekThreshold = wasPreroll ? 0.3 : 0.08;
           if (clipSwitched && el.readyState >= 1 && Math.abs(drift) > seekThreshold) {
-            seekTo(liveTarget + VIDEO_SEEK_LEAD_SEC * baseRate);
+            seekTo(liveTarget + VIDEO_SEEK_LEAD_SEC * baseRate, "换片段");
           }
 
           if (el.paused) {
             if (!clipSwitched && el.readyState >= 1 && Math.abs(drift) > 0.08) {
-              seekTo(liveTarget + VIDEO_SEEK_LEAD_SEC * baseRate);
+              seekTo(liveTarget + VIDEO_SEEK_LEAD_SEC * baseRate, "暂停态起播");
             }
             if (Math.abs(el.playbackRate - baseRate) > 0.01) {
               try {
@@ -828,7 +790,7 @@ export const PreviewStage = memo(function PreviewStage({
           } else if (el.readyState >= 1 && !clipSwitched && !el.seeking) {
             const lastSeek = lastVideoSeekMsRef.current.get(slotKey) ?? 0;
             if (Math.abs(drift) > VIDEO_RESEEK_DRIFT_SEC && nowMs - lastSeek > 1000) {
-              seekTo(liveTarget + VIDEO_SEEK_LEAD_SEC * baseRate);
+              seekTo(liveTarget + VIDEO_SEEK_LEAD_SEC * baseRate, "漂移过大");
             } else {
               // 小幅漂移用倍速微调平滑追赶（静音视频，无副作用），避免 seek 造成画面停顿
               const nudge =
@@ -837,6 +799,7 @@ export const PreviewStage = memo(function PreviewStage({
                   : 0;
               const desiredRate = baseRate * (1 + nudge);
               if (Math.abs(el.playbackRate - desiredRate) > 0.004) {
+                playbackDiag.rateChange();
                 try {
                   el.playbackRate = desiredRate;
                 } catch {
@@ -923,8 +886,27 @@ export const PreviewStage = memo(function PreviewStage({
 
   // 在绘制前同步视频槽位：跨切点时与播放头提交同一帧完成换槽，不再晚一帧
   useLayoutEffect(() => {
+    const t0 = performance.now();
     syncVideoElements();
+    if (playbackDiag.enabled) playbackDiag.measure("视频同步", performance.now() - t0);
   }, [syncVideoElements]);
+
+  // 播放诊断：渲染耗时（本组件渲染到布局副作用完成）
+  useLayoutEffect(() => {
+    if (playbackDiag.enabled && isPlaying) playbackDiag.render(performance.now() - renderStartMs);
+  });
+  // 播放诊断：每秒采样视频丢帧；记录预览模式
+  useEffect(() => {
+    if (!playbackDiag.enabled || !isPlaying) return;
+    playbackDiag.note(effectiveUseGpu ? "预览模式: wgpu 逐帧渲染" : gpuOverlayActive ? "预览模式: 视频 + wgpu 叠加" : "预览模式: 硬件视频");
+    const id = window.setInterval(() => {
+      playbackDiag.sampleVideo(Array.from(videoElMapRef.current.values()));
+      const st = audioEngineRef.current?.getStatus();
+      if (st?.blocked) playbackDiag.note("音频被自动播放策略拦截：主时钟退回视频 / 墙钟");
+      if (st?.lastError) playbackDiag.note(`音频混音错误: ${st.lastError.slice(0, 80)}`);
+    }, 1000);
+    return () => window.clearInterval(id);
+  }, [effectiveUseGpu, gpuOverlayActive, isPlaying]);
 
   // 监测活跃 <video> 是否真实出帧（按稳定槽位签名监听，绝不在播放期间每 40ms 重建定时器）
   useEffect(() => {
@@ -940,6 +922,7 @@ export const PreviewStage = memo(function PreviewStage({
       if (!el) return false;
       if (el.error) {
         setVideoDiag(`视频解码异常 code=${el.error.code}`);
+        playbackDiag.note(`解码错误降级 wgpu: ${assetId} code=${el.error.code}`);
         setUnsupportedVideoAssets((prev) => {
           if (prev.has(assetId)) return prev;
           const next = new Set(prev);
@@ -966,6 +949,7 @@ export const PreviewStage = memo(function PreviewStage({
             ? `硬解超时 rs=${el.readyState} ns=${el.networkState} w=${el.videoWidth} → 已切 wgpu`
             : "视频槽未挂载 → 已切 wgpu"
         );
+        playbackDiag.note(`看门狗降级 wgpu: ${assetId} rs=${el?.readyState ?? "无"}`);
         setUnsupportedVideoAssets((prev) => {
           if (prev.has(assetId)) return prev;
           const next = new Set(prev);
@@ -1262,6 +1246,7 @@ export const PreviewStage = memo(function PreviewStage({
                       preload="auto"
                       className="preview-media"
                       style={style}
+                      onWaiting={() => playbackDiag.waiting()}
                       onLoadedMetadata={syncVideoElements}
                       onLoadedData={syncVideoElements}
                       onCanPlay={syncVideoElements}

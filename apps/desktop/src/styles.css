@@ -724,7 +724,10 @@ body,
   position: absolute;
   top: 0;
   bottom: 0;
+  left: 0;
   width: 2px;
+  /* 独立合成层：播放时只移动图层，不让下方的片段 / 波形重绘 */
+  will-change: transform;
   background: var(--playhead);
   pointer-events: none;
   z-index: 8;

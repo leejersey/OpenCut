@@ -534,6 +534,21 @@ export const desktopBridge = {
   },
 
   /** 选择 3D LUT（.cube）文件，返回本地路径 */
+  async playbackDiagConfig(): Promise<{ seconds: number; exitAfter: boolean; startFrame: number } | null> {
+    if (!isTauriRuntime()) return null;
+    return invoke("playback_diag_config");
+  },
+
+  async writePlaybackDiag(report: unknown): Promise<string | null> {
+    if (!isTauriRuntime()) return null;
+    return invoke<string>("write_playback_diag", { report });
+  },
+
+  async exitApp(): Promise<void> {
+    if (!isTauriRuntime()) return;
+    await invoke("exit_app");
+  },
+
   /** 素材离线检测：每个路径的文件是否存在 */
   async checkMediaPaths(paths: string[]): Promise<boolean[]> {
     if (!isTauriRuntime() || paths.length === 0) return paths.map(() => true);

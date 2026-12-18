@@ -58,3 +58,11 @@ opencut-audio-engine = { path = "crates/audio-engine" }
 opencut-inference = { path = "crates/inference" }
 opencut-mcp-server = { path = "crates/mcp-server" }
 opencut-export = { path = "crates/export" }
+
+# tauri dev 下播放要实时混音、解码与 GPU 合成：依赖全部按 release 优化，本仓库代码轻度优化
+# （首次编译依赖会慢一些，之后增量编译不受影响；未优化的调试版混音单次可达 1 秒以上，播放必然卡顿）
+[profile.dev]
+opt-level = 1
+
+[profile.dev.package."*"]
+opt-level = 3
