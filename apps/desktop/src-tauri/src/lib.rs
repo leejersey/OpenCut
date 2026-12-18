@@ -296,7 +296,15 @@ async fn run_project_tool(
     name: String,
     args: serde_json::Value,
 ) -> Result<String, String> {
-    const ALLOWED: &[&str] = &["normalize_loudness", "refine_cuts", "set_track_ducking", "auto_place_captions", "reframe_timeline"];
+    const ALLOWED: &[&str] = &[
+        "normalize_loudness",
+        "refine_cuts",
+        "set_track_ducking",
+        "auto_place_captions",
+        "reframe_timeline",
+        "read_transcript_view",
+        "apply_transcript_deletions",
+    ];
     if !ALLOWED.contains(&name.as_str()) {
         return Err(format!("不允许从界面调用的工具: {name}"));
     }

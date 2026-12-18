@@ -220,6 +220,112 @@ fn flatten_response_words(resp: &LocalTranscribeResponse) -> Vec<TranscriptWord>
     out
 }
 
+/// 逐字稿编辑器（界面）用的结构化逐字稿：每行每个字带时间轴帧，用于点字跳转与播放高亮
+pub fn transcript_view(
+    doc: &ProjectDoc,
+    tl: &Timeline,
+    store: &ProjectStore,
+    requested_track: Option<&str>,
+) -> Result<Value, String> {
+    let built = build_timeline_script(doc, tl, store, requested_track, false)?;
+    let rows: Vec<Value> = built
+        .rows
+        .iter()
+        .map(|r| {
+            let speaker = crate::highlights::load_speakers(store, &r.asset_id).and_then(|spans| {
+                let first = r.words.first()?;
+                crate::highlights::speaker_at(&spans, (first.start_ms + first.end_ms) / 2).map(str::to_string)
+            });
+            json!({
+                "sn": r.sn,
+                "assetId": r.asset_id,
+                "sourceName": r.source_name,
+                "pauseBeforeMs": r.pause_before_ms,
+                "speaker": speaker,
+                "words": r.words.iter().map(|w| json!({
+                    "text": w.text,
+                    "startFrame": w.tl_start_frame,
+                    "endFrame": w.tl_end_frame,
+                })).collect::<Vec<_>>(),
+            })
+        })
+        .collect();
+    Ok(json!({
+        "trackId": built.track_id,
+        "stamp": built.stamp,
+        "totalDurationSec": built.total_duration_sec,
+        "rows": rows,
+    }))
+}
+
+/// 把「删除哪些字」写成带 ~~删除线~~ 的 timeline.md（`deleted`: 段号 → 该段内被删字的下标）
+pub fn script_with_deletions(built: &BuiltScript, deleted: &HashMap<usize, HashSet<usize>>) -> String {
+    let mut md = built.markdown.clone();
+    for row in &built.rows {
+        let Some(del) = deleted.get(&row.sn).filter(|d| !d.is_empty()) else {
+            continue;
+        };
+        let original = format!("[s{}] {}", row.sn, row.text);
+        let edited = if (0..row.words.len()).all(|i| del.contains(&i)) {
+            format!("~~{original}~~")
+        } else {
+            // 相邻同状态的字合成一段，被删的段落包上 ~~ ~~
+            let mut pieces: Vec<String> = Vec::new();
+            let mut i = 0;
+            while i < row.words.len() {
+                let struck = del.contains(&i);
+                let mut j = i;
+                while j < row.words.len() && del.contains(&j) == struck {
+                    j += 1;
+                }
+                let toks: Vec<&str> = row.words[i..j].iter().map(|w| w.text.as_str()).collect();
+                let text = join_words(&toks);
+                pieces.push(if struck { format!("~~{text}~~") } else { text });
+                i = j;
+            }
+            let mut line = String::new();
+            for p in pieces {
+                let needs_space = line
+                    .trim_end_matches('~')
+                    .chars()
+                    .last()
+                    .is_some_and(|c| c.is_ascii_alphanumeric())
+                    && p.trim_start_matches('~').chars().next().is_some_and(|c| c.is_ascii_alphanumeric());
+                if needs_space {
+                    line.push(' ');
+                }
+                line.push_str(&p);
+            }
+            format!("[s{}] {}", row.sn, line)
+        };
+        md = md.replacen(&format!("{original}\n"), &format!("{edited}\n"), 1);
+    }
+    md
+}
+
+/// 逐字稿编辑器删字：校验逐字稿未变化（stamp）后，按与 AI 相同的自然剪辑流程写回时间轴
+pub fn apply_word_deletions(
+    doc: &mut ProjectDoc,
+    store: &ProjectStore,
+    requested_track: Option<&str>,
+    expected_stamp: &str,
+    deleted: &HashMap<usize, HashSet<usize>>,
+) -> Result<Value, String> {
+    let built = {
+        let tl = doc
+            .timelines
+            .iter()
+            .find(|t| t.id == doc.active_timeline_id)
+            .ok_or_else(|| "未找到活跃时间轴".to_string())?;
+        build_timeline_script(doc, tl, store, requested_track, false)?
+    };
+    if built.stamp != expected_stamp {
+        return Err("逐字稿已变化（时间轴在别处被修改），请刷新后再删".into());
+    }
+    let md = script_with_deletions(&built, deleted);
+    apply_timeline_script(doc, store, &md, Some(&built.track_id), false, true, 60, true, true)
+}
+
 /// 把目标轨道上的所有活跃剪辑片段映射为按播放顺序排列的「脚本段落模型」
 pub fn build_timeline_script(
     doc: &ProjectDoc,
@@ -2267,6 +2373,43 @@ mod tests {
         let val = validate_active_timeline(&doc, &doc.timelines[0], &store);
         assert_eq!(val["ok"], true);
         assert_eq!(val["blockerCount"], 0);
+    }
+
+    #[test]
+    fn transcript_editor_view_and_word_deletions() {
+        let (mut doc, store) = seed_demo_project_and_store();
+        let view = transcript_view(&doc, &doc.timelines[0], &store, None).unwrap();
+        let rows = view["rows"].as_array().unwrap();
+        assert_eq!(rows.len(), 3);
+        let w0 = &rows[0]["words"][0];
+        assert_eq!(w0["text"], "大家");
+        assert_eq!((w0["startFrame"].as_i64(), w0["endFrame"].as_i64()), (Some(6), Some(21)), "200ms→700ms @30fps");
+
+        // 删 s1 的「欢迎」和整行 s2，写出的脚本带删除线
+        let built = build_timeline_script(&doc, &doc.timelines[0], &store, None, false).unwrap();
+        let mut del: HashMap<usize, HashSet<usize>> = HashMap::new();
+        del.insert(1, HashSet::from([2]));
+        del.insert(2, (0..4).collect());
+        let md = script_with_deletions(&built, &del);
+        assert!(md.contains("[s1] 大家好~~欢迎~~来到 OpenCut。"), "{md}");
+        assert!(md.contains("~~[s2] 呃这一段念错了重来。~~"), "{md}");
+
+        // 逐字稿过期时拒绝
+        let stale = apply_word_deletions(&mut doc, &store, None, "stale", &del).unwrap_err();
+        assert!(stale.contains("已变化"));
+
+        let stamp = view["stamp"].as_str().unwrap().to_string();
+        let res = apply_word_deletions(&mut doc, &store, None, &stamp, &del).unwrap();
+        assert_eq!(res["applied"], true);
+        let after = transcript_view(&doc, &doc.timelines[0], &store, None).unwrap();
+        let text: String = after["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .flat_map(|r| r["words"].as_array().unwrap().iter().map(|w| w["text"].as_str().unwrap().to_string()))
+            .collect();
+        assert!(!text.contains("欢迎") && !text.contains("念错了"), "{text}");
+        assert!(text.contains("大家好来到") && text.contains("核心干货"), "{text}");
     }
 
     #[test]

@@ -29,6 +29,9 @@ import { docContentChanged } from "./editor/docIdentity";
 import { findNextAdjacent } from "./editor/transitions";
 import { createPlayheadStore, WithPlayhead } from "./editor/playheadStore";
 import { waveformBucketsFor, type WaveformData } from "./editor/timelineView";
+import type { TranscriptView } from "./editor/transcriptView";
+import { TranscriptPanel } from "./components/TranscriptPanel";
+import { CaptionListPanel } from "./components/CaptionListPanel";
 import {
   assetSourcePath,
   editProxyMap,
@@ -139,7 +142,7 @@ export function App() {
   );
   const requestedProxyPathsRef = useRef<Set<string>>(new Set());
   const [exportSummary, setExportSummary] = useState<ExportSummary | null>(null);
-  const [rightTab, setRightTab] = useState<"inspector" | "agent">("agent");
+  const [rightTab, setRightTab] = useState<"inspector" | "agent" | "transcript" | "captions">("agent");
   const [pendingProposal, setPendingProposal] = useState<DraftProposal | null>(null);
   const pendingProposalRef = useRef<DraftProposal | null>(null);
   pendingProposalRef.current = pendingProposal;
@@ -992,6 +995,33 @@ export function App() {
     }
   }, [doc.id, flushSaveNow]);
 
+  // 逐字稿编辑器：读取前先落盘本地未保存的修改，保证逐字稿与时间轴一致
+  const loadTranscriptView = useCallback(async (): Promise<TranscriptView> => {
+    await flushSaveNow();
+    const raw = await desktopBridge.runProjectTool(doc.id, "read_transcript_view");
+    if (!raw) throw new Error("仅桌面端支持逐字稿编辑");
+    return JSON.parse(raw) as TranscriptView;
+  }, [doc.id, flushSaveNow]);
+
+  const handleDeleteTranscriptWords = useCallback(
+    async (stamp: string, deletions: Array<{ sn: number; words: number[] }>) => {
+      await flushSaveNow();
+      setStatusMessage("正在按文字剪辑…");
+      const raw = await desktopBridge.runProjectTool(doc.id, "apply_transcript_deletions", { stamp, deletions });
+      const res = raw ? (JSON.parse(raw) as { savedSec?: number; deletedWordCount?: number }) : {};
+      setStatusMessage(
+        `已剪掉 ${res.deletedWordCount ?? 0} 个词，缩短 ${res.savedSec ?? 0}s（⌘Z 可撤回）`
+      );
+    },
+    [doc.id, flushSaveNow]
+  );
+
+  const seekPaused = useCallback((f: number) => {
+    setIsPlaying(false);
+    setPlaybackSpeed(1);
+    setPlayheadFrame(Math.max(0, f));
+  }, []);
+
   const handleRefineCuts = useCallback(async () => {
     try {
       await flushSaveNow();
@@ -1414,8 +1444,57 @@ export function App() {
             >
               属性检查器
             </button>
+            <button
+              className={`dock-tab ${rightTab === "transcript" ? "active" : ""}`}
+              onClick={() => setRightTab("transcript")}
+              title="按文字剪辑：删字 = 剪掉对应画面与声音"
+            >
+              逐字稿
+            </button>
+            <button
+              className={`dock-tab ${rightTab === "captions" ? "active" : ""}`}
+              onClick={() => setRightTab("captions")}
+              title="字幕逐条校对、查找替换"
+            >
+              字幕
+            </button>
           </div>
-          {rightTab === "agent" ? (
+          {rightTab === "transcript" ? (
+            <WithPlayhead store={playheadStore}>
+              {(frame) => (
+                <TranscriptPanel
+                  docKey={doc}
+                  playheadFrame={frame}
+                  fps={timeline.fps}
+                  loadView={loadTranscriptView}
+                  onSeek={seekPaused}
+                  onDeleteWords={handleDeleteTranscriptWords}
+                />
+              )}
+            </WithPlayhead>
+          ) : rightTab === "captions" ? (
+            <WithPlayhead store={playheadStore}>
+              {(frame) => (
+                <CaptionListPanel
+                  timeline={timeline}
+                  playheadFrame={frame}
+                  onSeek={seekPaused}
+                  onUpdateText={(itemId, text) =>
+                    dispatch({ type: "item.update", itemId, patch: { text, label: text.slice(0, 20) } })
+                  }
+                  onDelete={(itemId) => dispatch({ type: "item.remove", itemIds: [itemId] })}
+                  onReplaceAll={(patches) => {
+                    dispatch({ type: "history.beginGesture" });
+                    for (const p of patches) {
+                      dispatch({ type: "item.update", itemId: p.itemId, patch: { text: p.text, label: p.text.slice(0, 20) } });
+                    }
+                    dispatch({ type: "history.endGesture" });
+                    setStatusMessage(`已替换 ${patches.length} 条字幕（⌘Z 可撤回）`);
+                  }}
+                />
+              )}
+            </WithPlayhead>
+          ) : rightTab === "agent" ? (
             <AgentPanel
               doc={doc}
               onRunningChange={handleAgentRunningChange}

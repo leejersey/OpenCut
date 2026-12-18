@@ -1725,6 +1725,47 @@ fn dispatch_tool(state: &McpServerState, name: &str, args: &Value) -> Result<Val
             })))
         }
 
+        // 界面逐字稿编辑器专用（不在工具列表中公开给 Agent）
+        "read_transcript_view" => {
+            let doc = load_target_doc(state)?;
+            let tl = doc
+                .timelines
+                .iter()
+                .find(|t| t.id == doc.active_timeline_id)
+                .ok_or_else(|| "未找到活跃时间轴".to_string())?;
+            Ok(text_result(crate::script_editor::transcript_view(&doc, tl, &state.store, args["track"].as_str())?))
+        }
+        "apply_transcript_deletions" => {
+            let stamp = args["stamp"].as_str().ok_or_else(|| "缺少 stamp".to_string())?;
+            let mut deleted: std::collections::HashMap<usize, std::collections::HashSet<usize>> =
+                std::collections::HashMap::new();
+            for d in args["deletions"].as_array().cloned().unwrap_or_default() {
+                let (Some(sn), Some(words)) = (d["sn"].as_u64(), d["words"].as_array()) else {
+                    continue;
+                };
+                deleted
+                    .entry(sn as usize)
+                    .or_default()
+                    .extend(words.iter().filter_map(|w| w.as_u64()).map(|w| w as usize));
+            }
+            if deleted.values().all(|v| v.is_empty()) {
+                return Err("没有要删除的字".into());
+            }
+            let mut doc = load_target_doc(state)?;
+            let expected = doc.revision;
+            let mut res = crate::script_editor::apply_word_deletions(
+                &mut doc,
+                &state.store,
+                args["track"].as_str(),
+                stamp,
+                &deleted,
+            )?;
+            let saved = save_and_notify(state, doc, expected)?;
+            if let Some(obj) = res.as_object_mut() {
+                obj.insert("projectRevision".into(), json!(saved.revision));
+            }
+            Ok(text_result(res))
+        }
         "apply_script" => {
             let timeline_md = args["timelineMd"]
                 .as_str()
