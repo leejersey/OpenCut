@@ -19,7 +19,8 @@ const PREFETCH_FRAMES: usize = 4;
 
 struct Session {
     child: Child,
-    rx: Receiver<Vec<u8>>,
+    /// Option：Drop 时必须先释放接收端，读线程若正阻塞在「预读队列已满」的 send 上才能返回
+    rx: Option<Receiver<Vec<u8>>>,
     reader: Option<JoinHandle<()>>,
     /// 下一次 `recv` 将得到的网格帧序号
     next_index: i64,
@@ -28,6 +29,9 @@ struct Session {
 
 impl Drop for Session {
     fn drop(&mut self) {
+        // 顺序很重要：先丢弃接收端（解除读线程在满队列上的阻塞），再结束进程，最后等读线程退出。
+        // 反过来会死锁：读线程卡在 send，join 永远等不到。
+        drop(self.rx.take());
         let _ = self.child.kill();
         let _ = self.child.wait();
         if let Some(handle) = self.reader.take() {
@@ -91,12 +95,12 @@ impl VideoStreamDecoder {
         let session = self.session.as_mut().expect("session started");
         let mut latest: Option<Vec<u8>> = None;
         while session.next_index <= index && !session.eof {
-            match session.rx.recv() {
-                Ok(buf) => {
+            match session.rx.as_ref().map(|rx| rx.recv()) {
+                Some(Ok(buf)) => {
                     session.next_index += 1;
                     latest = Some(buf);
                 }
-                Err(_) => session.eof = true,
+                _ => session.eof = true,
             }
         }
 
@@ -179,7 +183,7 @@ impl VideoStreamDecoder {
 
         self.session = Some(Session {
             child,
-            rx,
+            rx: Some(rx),
             reader: Some(reader),
             next_index: index,
             eof: false,
@@ -235,6 +239,26 @@ mod tests {
 
         // 超出末尾保持最后一帧
         assert!(dec.frame_at(10.0).is_ok());
+        let _ = std::fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn evicting_a_session_with_full_prefetch_does_not_deadlock() {
+        let tmp = std::env::temp_dir().join(format!("opencut_stream_evict_{}.mp4", uuid::Uuid::new_v4().simple()));
+        synth_ramp(&tmp);
+        // 读一帧后后台预读会把队列填满；随后丢弃解码器（触发 Session::drop）必须立即返回
+        for _ in 0..3 {
+            let mut dec = VideoStreamDecoder::new(&tmp, 64, 36, 30.0);
+            dec.frame_at(0.0).expect("frame");
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            let (tx, rx) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                drop(dec);
+                let _ = tx.send(());
+            });
+            rx.recv_timeout(std::time::Duration::from_secs(5))
+                .expect("丢弃解码器时不得死锁");
+        }
         let _ = std::fs::remove_file(&tmp);
     }
 }

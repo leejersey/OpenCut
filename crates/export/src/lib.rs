@@ -535,4 +535,64 @@ mod tests {
         assert_eq!(probed.height, Some(360));
         assert!(probed.duration_sec.unwrap_or(0.0) >= 0.85);
     }
+
+    #[test]
+    fn export_with_more_clips_than_decoder_sessions_completes() {
+        let id = uuid::Uuid::new_v4().simple().to_string();
+        let src = std::env::temp_dir().join(format!("opencut_many_src_{id}.mp4"));
+        let out = std::env::temp_dir().join(format!("opencut_many_out_{id}.mp4"));
+        let ok = Command::new("ffmpeg")
+            .args(["-v", "error", "-y", "-f", "lavfi", "-i", "testsrc2=s=320x180:r=30:d=3", "-f", "lavfi", "-i", "sine=duration=3", "-shortest", "-pix_fmt", "yuv420p"])
+            .arg(&src)
+            .status()
+            .unwrap();
+        assert!(ok.success());
+        let asset = register_local_media(&src).unwrap();
+        let mut doc = ProjectDoc::new("多片段导出");
+        doc.assets.push(asset.clone());
+        let tl = &mut doc.timelines[0];
+        tl.fps = 30;
+        tl.width = 320;
+        tl.height = 180;
+        // 20 个 3 帧跳剪片段（超过 12 个常驻解码会话上限，会触发会话淘汰）
+        for k in 0..20_i64 {
+            tl.items.push(TimelineItem {
+                id: format!("c{k}"),
+                kind: ClipKind::Video,
+                track_id: "V1".into(),
+                start_frame: k * 3,
+                duration_in_frames: 3,
+                src_in_frame: (k * 37) % 80,
+                playback_rate: 1.0,
+                source_asset_id: Some(asset.id.clone()),
+                text: None,
+                transform: ClipTransform::default(),
+                filters: ClipFilters::default(),
+                volume: 1.0,
+                fade_in_frames: 0,
+                fade_out_frames: 0,
+                disabled: false,
+                label: None,
+            });
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        let out_clone = out.clone();
+        std::thread::spawn(move || {
+            let cancel = AtomicBool::new(false);
+            let r = export_project_to_mp4(
+                &doc,
+                &ExportRequest { output_path: out_clone, width: Some(320), height: Some(180), use_hardware_encoder: true },
+                &cancel,
+                |_| {},
+            );
+            let _ = tx.send(r.map(|s| s.total_frames));
+        });
+        let frames = rx
+            .recv_timeout(std::time::Duration::from_secs(60))
+            .expect("导出不得卡死")
+            .expect("导出成功");
+        assert_eq!(frames, 60);
+        let _ = std::fs::remove_file(&src);
+        let _ = std::fs::remove_file(&out);
+    }
 }
