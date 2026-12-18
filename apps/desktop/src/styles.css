@@ -2731,3 +2731,32 @@ body,
   z-index: 4;
   text-shadow: 0 0 2px rgba(0, 0, 0, 0.8);
 }
+
+/* 离线素材 */
+.offline-banner {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: 8px;
+  padding: 6px 8px;
+  border-radius: 4px;
+  font-size: 12px;
+  background: rgba(239, 68, 68, 0.15);
+  color: #fecaca;
+}
+.asset-card.offline {
+  border-color: rgba(239, 68, 68, 0.5);
+}
+.asset-card.offline .asset-name {
+  opacity: 0.6;
+  text-decoration: line-through;
+}
+.offline-tag {
+  padding: 0 5px;
+  border-radius: 3px;
+  font-size: 11px;
+  background: rgba(239, 68, 68, 0.3);
+  color: #fecaca;
+}

@@ -18,6 +18,10 @@ interface MediaPoolProps {
   onGenerateProxy: (asset: MediaAsset) => void;
   onCancelProxy: (asset: MediaAsset) => void;
   onDeleteProxy: (asset: MediaAsset) => void;
+  /** 离线素材（文件被移动 / 改名 / 删除） */
+  offlineAssetIds: Set<string>;
+  onRelinkAsset: (asset: MediaAsset) => void;
+  onRelinkFromFolder: () => void;
 }
 
 function formatDuration(sec?: number | null): string {
@@ -42,6 +46,9 @@ export const MediaPool = memo(function MediaPool({
   onGenerateProxy,
   onCancelProxy,
   onDeleteProxy,
+  offlineAssetIds,
+  onRelinkAsset,
+  onRelinkFromFolder,
 }: MediaPoolProps) {
   const handleAssetPointerDown = (e: React.PointerEvent, asset: MediaAsset) => {
     if (e.button !== 0) return;
@@ -84,6 +91,14 @@ export const MediaPool = memo(function MediaPool({
       </div>
 
       <div className="panel-body">
+        {offlineAssetIds.size > 0 && (
+          <div className="offline-banner">
+            <span>⚠ {offlineAssetIds.size} 个素材离线（文件被移动、改名或删除）</span>
+            <button className="btn-xs primary" onClick={onRelinkFromFolder} title="选择文件夹，按内容指纹 / 文件名 + 时长自动找回">
+              在文件夹中查找
+            </button>
+          </div>
+        )}
         {assets.length === 0 ? (
           <div className="empty-drop">
             <p>拖拽本地视频 / 音频 / 图片到窗口</p>
@@ -94,13 +109,18 @@ export const MediaPool = memo(function MediaPool({
             {assets.map((asset) => (
               <li
                 key={asset.id}
-                className="asset-card draggable-asset"
+                className={`asset-card draggable-asset${offlineAssetIds.has(asset.id) ? " offline" : ""}`}
                 onPointerDown={(e) => handleAssetPointerDown(e, asset)}
                 onDoubleClick={() => onAddToTimeline(asset)}
                 title="按住拖入下方任意轨道与时间点，或双击追加到轨道"
               >
                 <div className="asset-top">
                   <span className={`kind-tag ${asset.kind}`}>{asset.kind.toUpperCase()}</span>
+                  {offlineAssetIds.has(asset.id) && (
+                    <span className="offline-tag" title={`找不到文件：${asset.originalFilePath ?? asset.src}`}>
+                      离线
+                    </span>
+                  )}
                   <strong className="asset-name" title={asset.originalFilePath ?? asset.name}>
                     {asset.name}
                   </strong>
@@ -135,9 +155,15 @@ export const MediaPool = memo(function MediaPool({
                   })()}
                 </div>
                 <div className="asset-actions">
-                  <button className="btn-xs primary" onClick={() => onAddToTimeline(asset)}>
-                    入轨
-                  </button>
+                  {offlineAssetIds.has(asset.id) ? (
+                    <button className="btn-xs primary" onClick={() => onRelinkAsset(asset)} title="选择移动 / 改名后的文件">
+                      重新链接
+                    </button>
+                  ) : (
+                    <button className="btn-xs primary" onClick={() => onAddToTimeline(asset)}>
+                      入轨
+                    </button>
+                  )}
                   {(asset.kind === "video" || asset.kind === "audio") && (
                     <button
                       className="btn-xs"

@@ -4,11 +4,13 @@ pub mod cache;
 pub mod decode;
 pub mod face_detect;
 pub mod proxy;
+pub mod relink;
 pub mod stream_decoder;
 
 pub use cache::DerivativeCache;
 pub use face_detect::{detect_faces_at, detect_faces_in_frames, face_track, FaceBox, FaceSample};
 pub use proxy::{needs_proxy, ProxyEvent, ProxyQueue, ProxyStatus, ProxyStore};
+pub use relink::{check_paths_exist, file_fingerprint, find_relink_candidates, RelinkMatch, RelinkReport, RelinkTarget};
 pub use stream_decoder::VideoStreamDecoder;
 pub use decode::{
     compute_energy_envelope, compute_waveform_peaks, decode_frame_rgba, detect_audio_silences, encode_rgba_to_png,
@@ -219,7 +221,8 @@ pub fn register_local_media(path: &Path) -> MediaIoResult<MediaAsset> {
             MediaKind::Video => probe.as_ref().and_then(|p| p.fps),
             _ => None,
         },
-        source_content_hash: None,
+        // 内容指纹：文件被移动 / 改名后可据此找回（素材重新链接）
+        source_content_hash: relink::file_fingerprint(&canonical),
     })
 }
 

@@ -30,6 +30,12 @@ import { findNextAdjacent } from "./editor/transitions";
 import { createPlayheadStore, WithPlayhead } from "./editor/playheadStore";
 import { waveformBucketsFor, type WaveformData } from "./editor/timelineView";
 import type { TranscriptView } from "./editor/transcriptView";
+import {
+  durationMismatchSec,
+  localAssetPath,
+  offlineAssetsInUse,
+  relinkTargets,
+} from "./editor/relink";
 import { TranscriptPanel } from "./components/TranscriptPanel";
 import { CaptionListPanel } from "./components/CaptionListPanel";
 import {
@@ -141,6 +147,8 @@ export function App() {
     () => localStorage.getItem("opencut.useEditProxies") !== "0"
   );
   const requestedProxyPathsRef = useRef<Set<string>>(new Set());
+  // 离线素材（文件被移动 / 改名 / 删除）
+  const [offlineAssetIds, setOfflineAssetIds] = useState<Set<string>>(new Set());
   const [exportSummary, setExportSummary] = useState<ExportSummary | null>(null);
   const [rightTab, setRightTab] = useState<"inspector" | "agent" | "transcript" | "captions">("agent");
   const [pendingProposal, setPendingProposal] = useState<DraftProposal | null>(null);
@@ -186,8 +194,10 @@ export function App() {
     for (const asset of doc.assets) {
       if (asset.kind !== "audio" && asset.kind !== "video") continue;
       const path = asset.originalFilePath || asset.src;
-      if (!path || requestedWaveformsRef.current.has(asset.id)) continue;
-      requestedWaveformsRef.current.add(asset.id);
+      // 按「素材 + 路径」记录：重新链接到新文件后会重新生成波形
+      const waveKey = `${asset.id}|${path}`;
+      if (!path || requestedWaveformsRef.current.has(waveKey)) continue;
+      requestedWaveformsRef.current.add(waveKey);
       desktopBridge
         .getAssetWaveform(path, waveformBucketsFor(asset.durationSec))
         .then((peaks) => {
@@ -397,6 +407,82 @@ export function App() {
       .catch(() => {});
     return () => unlisten?.();
   }, [doc.id, refreshDraftProposal]);
+
+  // 素材离线检测：素材变化与窗口重新获得焦点时检查文件是否还在
+  const refreshOfflineAssets = useCallback(async (): Promise<Set<string>> => {
+    const locals = doc.assets
+      .map((a) => ({ id: a.id, path: localAssetPath(a) }))
+      .filter((x): x is { id: string; path: string } => Boolean(x.path));
+    let exists: boolean[];
+    try {
+      exists = await desktopBridge.checkMediaPaths(locals.map((x) => x.path));
+    } catch {
+      return new Set();
+    }
+    const next = new Set(locals.filter((_, i) => !exists[i]).map((x) => x.id));
+    setOfflineAssetIds((prev) =>
+      prev.size === next.size && Array.from(next).every((id) => prev.has(id)) ? prev : next
+    );
+    return next;
+  }, [doc.assets]);
+
+  useEffect(() => {
+    void refreshOfflineAssets();
+    const onFocus = () => void refreshOfflineAssets();
+    window.addEventListener("focus", onFocus);
+    return () => window.removeEventListener("focus", onFocus);
+  }, [refreshOfflineAssets]);
+
+  const handleRelinkAsset = useCallback(
+    async (asset: MediaAsset) => {
+      try {
+        const path = await desktopBridge.pickRelinkFile(asset.name);
+        if (!path) return;
+        const probed = await desktopBridge.probeRelinkFile(path);
+        const diff = durationMismatchSec(asset, probed);
+        if (
+          diff > 0.5 &&
+          !window.confirm(
+            `新文件时长与原素材相差 ${diff.toFixed(1)} 秒，可能不是同一个文件，时间轴上的片段会错位。仍要链接吗？`
+          )
+        ) {
+          return;
+        }
+        dispatch({ type: "asset.relink", relinks: [{ assetId: asset.id, path, probed }] });
+        setStatusMessage(`已重新链接「${asset.name}」（⌘Z 可撤回）`);
+      } catch (err) {
+        setStatusMessage(`重新链接失败: ${String(err)}`);
+      }
+    },
+    [dispatch]
+  );
+
+  const handleRelinkFromFolder = useCallback(async () => {
+    try {
+      const offline = await refreshOfflineAssets();
+      if (offline.size === 0) return;
+      const folder = await desktopBridge.pickFolder("选择包含离线素材的文件夹（会递归查找子文件夹）");
+      if (!folder) return;
+      setStatusMessage("正在查找离线素材…");
+      const report = await desktopBridge.findRelinkCandidates(folder, relinkTargets(doc.assets, offline));
+      const relinks = await Promise.all(
+        report.matches.map(async (m) => ({
+          assetId: m.assetId,
+          path: m.path,
+          probed: await desktopBridge.probeRelinkFile(m.path).catch(() => undefined),
+        }))
+      );
+      if (relinks.length > 0) dispatch({ type: "asset.relink", relinks });
+      const left = offline.size - relinks.length;
+      setStatusMessage(
+        `扫描 ${report.scannedFiles} 个文件，重新链接 ${relinks.length} 个素材` +
+          (left > 0 ? `，仍有 ${left} 个找不到（可单独点「重新链接」）` : "") +
+          (report.truncated ? "；文件夹过大只扫描了一部分" : "")
+      );
+    } catch (err) {
+      setStatusMessage(`查找离线素材失败: ${String(err)}`);
+    }
+  }, [dispatch, doc.assets, refreshOfflineAssets]);
 
   // 剪辑代理：开关同步到后端（Rust wgpu 预览同样改用代理）
   useEffect(() => {
@@ -1263,6 +1349,17 @@ export function App() {
 
   const handleStartExport = async () => {
     try {
+      // 时间轴用到离线素材时导出会失败或缺画面：先拦住并提示重新链接
+      const missing = offlineAssetsInUse(doc, await refreshOfflineAssets());
+      if (missing.length > 0) {
+        setStatusMessage(
+          `有 ${missing.length} 个素材离线，无法导出：${missing
+            .slice(0, 3)
+            .map((a) => a.name)
+            .join("、")}${missing.length > 3 ? " 等" : ""}。请在素材池重新链接后再导出`
+        );
+        return;
+      }
       const dest = await desktopBridge.pickExportMp4Path(`${doc.name || "opencut"}.mp4`);
       if (!dest) return;
       const dims =
@@ -1378,6 +1475,9 @@ export function App() {
           importing={importing}
           transcribingAssetId={transcribingAssetId}
           proxyStatuses={proxyStatuses}
+          offlineAssetIds={offlineAssetIds}
+          onRelinkAsset={handleRelinkAsset}
+          onRelinkFromFolder={handleRelinkFromFolder}
           onGenerateProxy={(asset) =>
             desktopBridge.requestEditProxies([assetSourcePath(asset)], true).then(mergeProxyStatuses).catch(() => {})
           }

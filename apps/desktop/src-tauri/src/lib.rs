@@ -18,6 +18,7 @@ use opencut_mcp_server::{
 };
 use opencut_media_io::{
     detect_ffmpeg_version, register_local_media, DerivativeCache, ProxyQueue, ProxyStatus, ProxyStore,
+    check_paths_exist, find_relink_candidates, RelinkReport, RelinkTarget,
 };
 use opencut_pal::{current_hw_codec, current_platform, AppPaths, HardwareProfile};
 use opencut_storage::ProjectStore;
@@ -442,6 +443,28 @@ async fn get_edit_proxy_statuses(
     .map_err(|e| format!("代理任务异常: {e}"))
 }
 
+/// 素材离线检测：返回每个路径的文件是否存在
+#[tauri::command]
+fn check_media_paths(paths: Vec<String>) -> Vec<bool> {
+    check_paths_exist(&paths)
+}
+
+/// 在文件夹中为离线素材查找替代文件（指纹 / 同名 + 时长）
+#[tauri::command]
+async fn find_relink_candidates_in(folder: String, targets: Vec<RelinkTarget>) -> Result<RelinkReport, String> {
+    tokio::task::spawn_blocking(move || find_relink_candidates(std::path::Path::new(&folder), &targets))
+        .await
+        .map_err(|e| format!("查找素材任务异常: {e}"))
+}
+
+/// 重新链接前探测新文件（时长 / 分辨率 / 指纹），供前端校验与更新素材信息
+#[tauri::command]
+async fn probe_relink_file(path: String) -> Result<MediaAsset, String> {
+    tokio::task::spawn_blocking(move || register_local_media(std::path::Path::new(&path)).map_err(|e| e.to_string()))
+        .await
+        .map_err(|e| format!("探测素材任务异常: {e}"))?
+}
+
 #[tauri::command]
 fn delete_edit_proxy(state: State<'_, AppState>, path: String) {
     state.proxies.delete(std::path::Path::new(&path));
@@ -769,6 +792,9 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             get_system_diagnostics,
             request_edit_proxies,
+            check_media_paths,
+            find_relink_candidates_in,
+            probe_relink_file,
             get_edit_proxy_statuses,
             delete_edit_proxy,
             cancel_edit_proxy,

@@ -534,6 +534,36 @@ export const desktopBridge = {
   },
 
   /** 选择 3D LUT（.cube）文件，返回本地路径 */
+  /** 素材离线检测：每个路径的文件是否存在 */
+  async checkMediaPaths(paths: string[]): Promise<boolean[]> {
+    if (!isTauriRuntime() || paths.length === 0) return paths.map(() => true);
+    return invoke<boolean[]>("check_media_paths", { paths });
+  },
+
+  async findRelinkCandidates(
+    folder: string,
+    targets: Array<{ assetId: string; name: string; kind: string; durationSec: number | null; fingerprint: string | null }>
+  ): Promise<{ matches: Array<{ assetId: string; path: string; method: string }>; scannedFiles: number; truncated: boolean }> {
+    return invoke("find_relink_candidates_in", { folder, targets });
+  },
+
+  /** 探测新文件（时长 / 分辨率 / 指纹） */
+  async probeRelinkFile(path: string): Promise<MediaAsset> {
+    return invoke<MediaAsset>("probe_relink_file", { path });
+  },
+
+  async pickRelinkFile(name: string): Promise<string | null> {
+    if (!isTauriRuntime()) return null;
+    const selected = await open({ multiple: false, title: `重新链接「${name}」：选择移动 / 改名后的文件` });
+    return !selected || Array.isArray(selected) ? null : selected;
+  },
+
+  async pickFolder(title: string): Promise<string | null> {
+    if (!isTauriRuntime()) return null;
+    const selected = await open({ directory: true, multiple: false, title });
+    return !selected || Array.isArray(selected) ? null : selected;
+  },
+
   async pickLutFile(): Promise<string | null> {
     if (!isTauriRuntime()) return null;
     const selected = await open({

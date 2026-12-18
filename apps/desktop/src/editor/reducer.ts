@@ -11,6 +11,7 @@ import {
 } from "./types.ts";
 import { captionPreset, captionStyleOf } from "./captions.ts";
 import { magnetize } from "./magnetic.ts";
+import { relinkedAsset } from "./relink.ts";
 import {
   detachAudio,
   expandLinkedMoves,
@@ -29,6 +30,8 @@ export type AtomicAction =
   | { type: "project.rename"; name: string }
   | { type: "asset.add"; assets: MediaAsset[] }
   | { type: "asset.remove"; assetId: string }
+  /** 素材重新链接：换成新文件路径（素材 ID 不变，时间轴引用随之生效） */
+  | { type: "asset.relink"; relinks: Array<{ assetId: string; path: string; probed?: Partial<MediaAsset> }> }
   | { type: "track.add"; kind: TrackKind }
   | { type: "track.remove"; trackId: string }
   | { type: "track.toggleFlag"; trackId: string; flag: "hidden" | "muted" | "locked" | "ducking" }
@@ -91,6 +94,7 @@ export const MUTATING_ACTION_TYPES = new Set<AtomicAction["type"]>([
   "project.rename",
   "asset.add",
   "asset.remove",
+  "asset.relink",
   "track.add",
   "track.remove",
   "track.toggleFlag",
@@ -213,6 +217,18 @@ function reduceAction(doc: ProjectDoc, action: AtomicAction): ProjectDoc {
         updatedAt: new Date().toISOString(),
         assets: [...doc.assets, ...fresh],
       };
+    }
+
+    case "asset.relink": {
+      const byId = new Map(action.relinks.map((r) => [r.assetId, r]));
+      let changed = false;
+      const assets = doc.assets.map((a) => {
+        const r = byId.get(a.id);
+        if (!r || r.path === (a.originalFilePath || a.src)) return a;
+        changed = true;
+        return relinkedAsset(a, r.path, r.probed);
+      });
+      return changed ? { ...doc, updatedAt: new Date().toISOString(), assets } : doc;
     }
 
     case "asset.remove": {

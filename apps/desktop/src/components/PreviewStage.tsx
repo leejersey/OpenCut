@@ -207,6 +207,32 @@ export const PreviewStage = memo(function PreviewStage({
 
   const assetMap = useMemo(() => new Map(assets.map((a) => [a.id, a])), [assets]);
 
+  // 素材重新链接（路径变化）后清掉旧文件的失败标记与播放代理，按新文件重新尝试硬件直出
+  const assetPathRef = useRef<Map<string, string>>(new Map());
+  useEffect(() => {
+    const changed: string[] = [];
+    for (const a of assets) {
+      const p = a.originalFilePath || a.src;
+      const prev = assetPathRef.current.get(a.id);
+      if (prev !== undefined && prev !== p) changed.push(a.id);
+      assetPathRef.current.set(a.id, p);
+    }
+    if (changed.length === 0) return;
+    for (const id of changed) requestedVideoProxyRef.current.delete(id);
+    setUnsupportedVideoAssets((prev) => {
+      if (!changed.some((id) => prev.has(id))) return prev;
+      const next = new Set(prev);
+      changed.forEach((id) => next.delete(id));
+      return next;
+    });
+    setVideoProxyMap((prev) => {
+      if (!changed.some((id) => id in prev)) return prev;
+      const next = { ...prev };
+      changed.forEach((id) => delete next[id]);
+      return next;
+    });
+  }, [assets]);
+
   const activeItems = useMemo(() => {
     const orderIdx = new Map(timeline.trackOrder.map((id, idx) => [id, idx]));
     return timeline.items
