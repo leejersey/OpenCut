@@ -12,7 +12,7 @@ use opencut_mcp_server::{
     auto_connect_agent as auto_connect_agent_impl, bind_affinity_listener, build_router,
     cancel_running_agent, discover_agents as discover_agents_impl,
     list_skills as list_skills_fs, load_or_create_mcp_token, load_skill as load_skill_fs,
-    run_external_agent_turn as run_external_agent_turn_impl, AgentProviderInfo, AutoConnectResult,
+    AgentProviderInfo, AutoConnectResult,
     ExternalAgentTurnRequest, ExternalAgentTurnResponse, LoadedSkill, McpConnectionInfo,
     McpServerState, SkillSummary, DEFAULT_MCP_PORT,
 };
@@ -470,11 +470,39 @@ fn auto_connect_agent(
 
 #[tauri::command]
 async fn run_external_agent_turn(
+    app: tauri::AppHandle,
     state: State<'_, AppState>,
     req: ExternalAgentTurnRequest,
 ) -> Result<ExternalAgentTurnResponse, String> {
     let pid_slot = Arc::clone(&state.agent_pid);
-    run_external_agent_turn_impl(&state.mcp, req, pid_slot).await
+    // 内置 Agent 的执行步骤（「调用工具 xxx」）实时推给前端
+    let progress: Arc<opencut_mcp_server::builtin_agent::ProgressFn> = Arc::new(move |step: &str| {
+        let _ = app.emit("agent-progress", step.to_string());
+    });
+    opencut_mcp_server::agent_bridge::run_external_agent_turn_with_progress(&state.mcp, req, pid_slot, progress).await
+}
+
+#[tauri::command]
+fn get_builtin_agent_settings(
+    state: State<'_, AppState>,
+) -> opencut_mcp_server::builtin_agent::BuiltinAgentSettingsView {
+    opencut_mcp_server::builtin_agent::settings_view(&state.mcp)
+}
+
+/// 保存内置 Agent 设置；api_key 为 null 表示不修改，空字符串表示删除（存于 macOS 钥匙串）
+#[tauri::command]
+async fn save_builtin_agent_settings(
+    state: State<'_, AppState>,
+    settings: opencut_mcp_server::builtin_agent::BuiltinAgentSettings,
+    api_key: Option<String>,
+) -> Result<opencut_mcp_server::builtin_agent::BuiltinAgentSettingsView, String> {
+    let mcp = state.mcp.clone();
+    tokio::task::spawn_blocking(move || {
+        opencut_mcp_server::builtin_agent::save_settings(&mcp, &settings, api_key.as_deref())?;
+        Ok(opencut_mcp_server::builtin_agent::settings_view(&mcp))
+    })
+    .await
+    .map_err(|e| format!("保存设置异常: {e}"))?
 }
 
 #[tauri::command]
@@ -637,6 +665,8 @@ pub fn run() {
             discover_agents,
             auto_connect_agent,
             run_external_agent_turn,
+            get_builtin_agent_settings,
+            save_builtin_agent_settings,
             cancel_external_agent_turn,
             list_skills,
             load_skill,

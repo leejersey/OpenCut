@@ -652,7 +652,46 @@ pub async fn discover_agents(state: &McpServerState, force_refresh: bool) -> Vec
             models: agy_models,
             efforts: agy_efforts,
         },
+        builtin_provider_info(state),
     ]
+}
+
+/// 内置 Agent（API Key 直连模型）：始终可选；未设置 API Key 时 detected=false，界面引导去设置
+fn builtin_provider_info(state: &McpServerState) -> AgentProviderInfo {
+    let view = crate::builtin_agent::settings_view(state);
+    let s = &view.settings;
+    let model = |id: &str, label: &str| AgentModelOption {
+        id: id.into(),
+        label: label.into(),
+        is_new: false,
+        default_effort: "High".into(),
+        efforts: vec!["Low".into(), "Medium".into(), "High".into(), "XHigh".into(), "Max".into()],
+        effort_slugs: Default::default(),
+    };
+    let models = if s.provider == "anthropic" {
+        let mut m = vec![
+            model("claude-opus-5-5", "Claude Opus 5.5"),
+            model("claude-sonnet-5-5", "Claude Sonnet 5.5"),
+            model("claude-haiku-5-5", "Claude Haiku 5.5"),
+        ];
+        if !m.iter().any(|x| x.id == s.model) {
+            m.insert(0, model(&s.model, &s.model));
+        }
+        m
+    } else {
+        vec![AgentModelOption { efforts: vec!["Default".into()], default_effort: "Default".into(), ..model(&s.model, &s.model) }]
+    };
+    AgentProviderInfo {
+        id: "builtin".into(),
+        name: if s.provider == "anthropic" { "内置 · Anthropic".into() } else { "内置 · OpenAI 兼容".into() },
+        detected: view.has_api_key,
+        binary_path: None,
+        mcp_connected: true,
+        default_model: s.model.clone(),
+        default_effort: if s.provider == "anthropic" { "High".into() } else { "Default".into() },
+        efforts: models[0].efforts.clone(),
+        models,
+    }
 }
 
 /// 自动将 OpenCut 本地 MCP Server 注入 Codex 或 Antigravity 配置文件
@@ -739,9 +778,11 @@ async fn run_cancellable_command(
 
 /// 终止当前正在运行的外部 Agent CLI 进程
 pub fn cancel_running_agent(running_pid: &std::sync::Arc<std::sync::Mutex<Option<u32>>>) -> bool {
+    // 内置 Agent 在两步之间检查该标记；正在进行的模型请求由下面结束 curl 进程中断
+    crate::builtin_agent::request_cancel();
     let pid_opt = { running_pid.lock().expect("pid lock").take() };
     let Some(pid) = pid_opt else {
-        return false;
+        return true;
     };
     #[cfg(unix)]
     {
@@ -756,6 +797,33 @@ pub fn cancel_running_agent(running_pid: &std::sync::Arc<std::sync::Mutex<Option
             .status();
     }
     true
+}
+
+/// AI 剪辑规范（外部 CLI 与内置 Agent 共用；内置 Agent 放在 system 中，每轮不变以命中提示缓存）
+pub(crate) const AGENT_RULES: &str = "【核心 AI 剪辑规范（对齐 OpenChatCut）】\n\
+        1. 口播粗剪 / 去气口 / 删口误重拍 / 去口癖 / 挑高光 / 调语序：必须依赖 ASR 逐字稿与文档式剪辑！\n\
+           - 先调 `read_script`（若提示未转写则先调 `transcribe_asset_local`）；\n\
+           - 批量去固定语气词（呃/额/um/uh）和压长气口先调 `clean_script`（`silence: \"compress:300\"` 为分档压缩，保留句内短、句间长的节奏；不要用 `max:` 统一封顶），清理后必须重新 `read_script` 拿到最新 `timeline.md`；\n\
+           - 下刀规则：只在停顿处下刀、优先整句整短语删除；不删与前后字连读的词；重拍只留最后完整的一遍，不拼接两遍；保留新句前的换气；\n\
+           - 语义删口误、去重拍、提炼高光或调语序，直接在 `timeline.md` 中用 `~~删词/删行~~` 或调整 `[sN]` 行顺序，再调用 `apply_script` 原子重建多段并自动同步 C1 字幕（严禁手算浮点秒数乱切，严禁编造/改写原台词）。\n\
+        2. 字幕校对/同步用 `read_captions` / `edit_captions`；定位口播锚点贴 B-Roll 或文字卡用 `find_transcript`。\n\
+        3. 【改完必自查再汇报】：完成剪辑后，必须调用 `validate_timeline` 确认零黑缝、零重叠、字幕对齐，并检查 `audioCutStats` 切点声音质量（`CUT_IN_SPEECH` → 调 `refine_cuts`；`CUT_IN_CONNECTED_SPEECH` → 把删除扩展到完整短语再 `apply_script`；`CUT_PAUSE_TOO_SHORT` → 放宽停顿），并调用 `view_timeline_frames({\"cuts\": true})` 抽检切点画面（结果分页时按 cutOffset 继续，直到覆盖全部切点）；若有阻断问题先修再汇报。\n\
+        4. 【用户友好汇报】：用简洁中文说明删改了哪些具体口播内容、时长变化与自查结果，不要向用户展示 `[s3]`、`clip_xxx` 等内部 ID。\n";
+
+/// 本轮上下文：已加载的技能、本工程最近对话与用户需求
+pub(crate) fn agent_turn_context(state: &McpServerState, req: &ExternalAgentTurnRequest) -> String {
+    let mut out = String::new();
+    if let Some(ref skill) = req.skill_content {
+        if !skill.trim().is_empty() {
+            out.push_str("\n当前已加载剪辑技能参考：\n");
+            out.push_str(skill);
+            out.push('\n');
+        }
+    }
+    out.push_str(&format_agent_history(&load_agent_history(&state.store, &req.project_id)));
+    out.push_str("\n用户剪辑需求：\n");
+    out.push_str(&req.prompt);
+    out
 }
 
 /// 每个工程保留的最近对话轮数（外部 CLI 以 --ephemeral 冷启动，由 OpenCut 负责跨轮上下文）
@@ -819,9 +887,28 @@ pub async fn run_external_agent_turn(
     req: ExternalAgentTurnRequest,
     running_pid: std::sync::Arc<std::sync::Mutex<Option<u32>>>,
 ) -> Result<ExternalAgentTurnResponse, String> {
+    run_external_agent_turn_with_progress(state, req, running_pid, std::sync::Arc::new(|_: &str| {})).await
+}
+
+/// 同上，并通过 `progress` 回报进度（内置 Agent 会回报「调用工具 xxx」等步骤）
+pub async fn run_external_agent_turn_with_progress(
+    state: &McpServerState,
+    req: ExternalAgentTurnRequest,
+    running_pid: std::sync::Arc<std::sync::Mutex<Option<u32>>>,
+    progress: std::sync::Arc<crate::builtin_agent::ProgressFn>,
+) -> Result<ExternalAgentTurnResponse, String> {
     let project_id = req.project_id.clone();
     let prompt = req.prompt.clone();
-    let res = run_external_agent_turn_inner(state, req, running_pid).await;
+    let res = if req.agent_id == "builtin" {
+        let st = state.clone();
+        tokio::task::spawn_blocking(move || {
+            crate::builtin_agent::run_builtin_agent_turn(&st, &req, running_pid, &*progress)
+        })
+        .await
+        .map_err(|e| format!("内置 Agent 任务异常: {e}"))?
+    } else {
+        run_external_agent_turn_inner(state, req, running_pid).await
+    };
     if let Ok(ref r) = res {
         record_agent_turn(&state.store, &project_id, &prompt, &r.reply);
     }
@@ -859,28 +946,11 @@ async fn run_external_agent_turn_inner(
 
     let mut full_prompt = format!(
         "你正在通过名为 `opencut` 的 MCP Server 直接协助用户剪辑视频工程（projectId={}，当前播放头在第 {} 帧）。\n\
-        只操作 `opencut` MCP 工具，不要扫描本地代码或运行无关命令。\n\
-        【核心 AI 剪辑规范（对齐 OpenChatCut）】\n\
-        1. 口播粗剪 / 去气口 / 删口误重拍 / 去口癖 / 挑高光 / 调语序：必须依赖 ASR 逐字稿与文档式剪辑！\n\
-           - 先调 `read_script`（若提示未转写则先调 `transcribe_asset_local`）；\n\
-           - 批量去固定语气词（呃/额/um/uh）和压长气口先调 `clean_script`（`silence: \"compress:300\"` 为分档压缩，保留句内短、句间长的节奏；不要用 `max:` 统一封顶），清理后必须重新 `read_script` 拿到最新 `timeline.md`；\n\
-           - 下刀规则：只在停顿处下刀、优先整句整短语删除；不删与前后字连读的词；重拍只留最后完整的一遍，不拼接两遍；保留新句前的换气；\n\
-           - 语义删口误、去重拍、提炼高光或调语序，直接在 `timeline.md` 中用 `~~删词/删行~~` 或调整 `[sN]` 行顺序，再调用 `apply_script` 原子重建多段并自动同步 C1 字幕（严禁手算浮点秒数乱切，严禁编造/改写原台词）。\n\
-        2. 字幕校对/同步用 `read_captions` / `edit_captions`；定位口播锚点贴 B-Roll 或文字卡用 `find_transcript`。\n\
-        3. 【改完必自查再汇报】：完成剪辑后，必须调用 `validate_timeline` 确认零黑缝、零重叠、字幕对齐，并检查 `audioCutStats` 切点声音质量（`CUT_IN_SPEECH` → 调 `refine_cuts`；`CUT_IN_CONNECTED_SPEECH` → 把删除扩展到完整短语再 `apply_script`；`CUT_PAUSE_TOO_SHORT` → 放宽停顿），并调用 `view_timeline_frames({{\"cuts\": true}})` 抽检切点画面（结果分页时按 cutOffset 继续，直到覆盖全部切点）；若有阻断问题先修再汇报。\n\
-        4. 【用户友好汇报】：用简洁中文说明删改了哪些具体口播内容、时长变化与自查结果，不要向用户展示 `[s3]`、`clip_xxx` 等内部 ID。\n",
+        只操作 `opencut` MCP 工具，不要扫描本地代码或运行无关命令。\n",
         req.project_id, req.playhead_frame
     );
-    if let Some(ref skill) = req.skill_content {
-        if !skill.trim().is_empty() {
-            full_prompt.push_str("\n当前已加载剪辑技能参考：\n");
-            full_prompt.push_str(skill);
-            full_prompt.push('\n');
-        }
-    }
-    full_prompt.push_str(&format_agent_history(&load_agent_history(&state.store, &req.project_id)));
-    full_prompt.push_str("\n用户剪辑需求：\n");
-    full_prompt.push_str(&req.prompt);
+    full_prompt.push_str(AGENT_RULES);
+    full_prompt.push_str(&agent_turn_context(state, &req));
 
     match req.agent_id.as_str() {
         "antigravity" => {
@@ -1100,5 +1170,14 @@ mod tests {
         assert!(block.contains("需求7") && !block.contains("别的工程"));
         clear_agent_history(&store, "p1");
         assert!(load_agent_history(&store, "p1").is_empty());
+    }
+
+    #[test]
+    fn agent_rules_text_is_clean() {
+        assert!(AGENT_RULES.starts_with("【核心 AI 剪辑规范"));
+        assert!(AGENT_RULES.contains("\n1. 口播粗剪"), "续行后不应残留缩进空格");
+        assert!(AGENT_RULES.contains("view_timeline_frames({\"cuts\": true})"));
+        assert!(!AGENT_RULES.contains("{{"));
+        assert!(AGENT_RULES.ends_with("内部 ID。\n"));
     }
 }

@@ -2497,3 +2497,44 @@ body,
 .caption-face-btn {
   margin-top: 8px;
 }
+
+/* 内置 Agent 设置面板 */
+.builtin-settings {
+  margin: 8px 10px;
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--bg-1);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  font-size: 12px;
+}
+.builtin-settings label {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.builtin-settings label.builtin-check {
+  flex-direction: row;
+  align-items: center;
+  gap: 6px;
+}
+.builtin-settings input:not([type="checkbox"]),
+.builtin-settings select {
+  padding: 4px 6px;
+  font-size: 12px;
+}
+.builtin-settings-head,
+.builtin-actions {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+}
+.builtin-actions {
+  justify-content: flex-end;
+}
+.builtin-error {
+  color: #f87171;
+}

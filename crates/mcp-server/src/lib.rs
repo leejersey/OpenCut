@@ -5,6 +5,7 @@
 
 pub mod agent_bridge;
 pub mod auth;
+pub mod builtin_agent;
 pub mod cut_snap;
 pub mod ripple;
 pub mod script_editor;

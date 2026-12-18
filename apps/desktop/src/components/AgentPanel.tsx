@@ -1,4 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { listen } from "@tauri-apps/api/event";
+import { BuiltinAgentSettingsPanel } from "./BuiltinAgentSettings";
 import { runLocalIntentTurn, type DraftProposal } from "../agent/planner";
 import {
   desktopBridge,
@@ -58,6 +60,15 @@ function loadSavedSelection(): SavedAgentSelection | null {
 }
 
 function AgentBrandIcon({ id }: { id: string }) {
+  if (id === "builtin") {
+    // 内置 Agent：OpenCut 自身直连模型
+    return (
+      <svg className="agent-brand-svg" viewBox="0 0 24 24" aria-hidden="true">
+        <circle cx="12" cy="12" r="9" fill="none" stroke="#a78bfa" strokeWidth="2" />
+        <path d="M12 6.5l1.6 3.9 3.9 1.6-3.9 1.6L12 17.5l-1.6-3.9L6.5 12l3.9-1.6z" fill="#a78bfa" />
+      </svg>
+    );
+  }
   if (id === "antigravity") {
     return (
       <svg className="agent-brand-svg" viewBox="0 0 24 24" aria-hidden="true">
@@ -110,6 +121,22 @@ export function AgentPanel({
   const [running, setRunning] = useState(false);
   const [elapsedSec, setElapsedSec] = useState(0);
   const [cancelling, setCancelling] = useState(false);
+  const [builtinSettingsOpen, setBuiltinSettingsOpen] = useState(false);
+  /** 内置 Agent 当前步骤（如「调用工具 apply_script」） */
+  const [progressStep, setProgressStep] = useState<string | null>(null);
+  useEffect(() => {
+    if (!running || !isTauriRuntime()) {
+      setProgressStep(null);
+      return;
+    }
+    let unlisten: (() => void) | null = null;
+    listen<string>("agent-progress", (e) => setProgressStep(e.payload))
+      .then((fn) => {
+        unlisten = fn;
+      })
+      .catch(() => {});
+    return () => unlisten?.();
+  }, [running]);
   useEffect(() => {
     onRunningChange?.(running);
   }, [onRunningChange, running]);
@@ -246,6 +273,12 @@ export function AgentPanel({
   }, [popoverOpen]);
 
   const handleSelectAgent = async (provider: AgentProviderInfo) => {
+    // 内置 Agent 未设置 API Key 时打开设置
+    if (provider.id === "builtin" && !provider.detected) {
+      setBuiltinSettingsOpen(true);
+      setPopoverOpen(false);
+      return;
+    }
     if (!provider.detected) return;
     const nextModel = provider.defaultModel;
     const nextEffort = provider.defaultEffort;
@@ -254,6 +287,10 @@ export function AgentPanel({
     setSelectedEffort(nextEffort);
     setActiveSubmenu("model");
     persistSelection(provider.id, nextModel, nextEffort);
+    if (provider.id === "builtin") {
+      setConnectNotice(`已切换到 ${provider.name}（OpenCut 直接调用模型，无需外部 CLI）`);
+      return;
+    }
 
     try {
       const res = await desktopBridge.autoConnectAgent(provider.id);
@@ -426,12 +463,32 @@ export function AgentPanel({
         ))}
       </div>
 
+      {builtinSettingsOpen && (
+        <BuiltinAgentSettingsPanel
+          onClose={() => setBuiltinSettingsOpen(false)}
+          onSaved={async (view) => {
+            const list = await desktopBridge.discoverAgents(false);
+            setAgents(list);
+            const builtin = list.find((a) => a.id === "builtin");
+            if (builtin && view.hasApiKey) {
+              setSelectedAgentId("builtin");
+              setSelectedModel(builtin.defaultModel);
+              setSelectedEffort(builtin.defaultEffort);
+              persistSelection("builtin", builtin.defaultModel, builtin.defaultEffort);
+              setConnectNotice(`已保存并切换到 ${builtin.name}`);
+              setBuiltinSettingsOpen(false);
+            }
+          }}
+        />
+      )}
+
       {running && (
         <div className="agent-running-bar">
           <span className="running-pulse-dot" />
           <span className="running-label">
-            {activeProvider?.name ?? "Agent"} · {activeModelOption?.label ?? selectedModel} 正在通过
-            MCP 剪辑… 已耗时 {elapsedSec}s
+            {activeProvider?.name ?? "Agent"} · {activeModelOption?.label ?? selectedModel}{" "}
+            {selectedAgentId === "builtin" ? `正在剪辑…${progressStep ? `（${progressStep}）` : ""}` : "正在通过 MCP 剪辑…"} 已耗时{" "}
+            {elapsedSec}s
           </span>
           <button
             type="button"
@@ -512,7 +569,7 @@ export function AgentPanel({
                     <button
                       key={provider.id}
                       type="button"
-                      disabled={!provider.detected}
+                      disabled={!provider.detected && provider.id !== "builtin"}
                       className={`agent-menu-row ${isSelected ? "selected" : ""}`}
                       onClick={() => handleSelectAgent(provider)}
                       title={
@@ -529,7 +586,7 @@ export function AgentPanel({
                       </span>
                       <span className="menu-row-right">
                         {!provider.detected ? (
-                          <span className="not-found-tag">未安装</span>
+                          <span className="not-found-tag">{provider.id === "builtin" ? "设置 Key" : "未安装"}</span>
                         ) : isSelected ? (
                           <span className="amber-dot" />
                         ) : provider.mcpConnected ? (
@@ -540,6 +597,20 @@ export function AgentPanel({
                   );
                 })}
               </div>
+
+              <button
+                type="button"
+                className="agent-setting-row"
+                onClick={() => {
+                  setBuiltinSettingsOpen(true);
+                  setPopoverOpen(false);
+                }}
+              >
+                <span>内置 Agent（API Key）设置</span>
+                <span className="setting-value">
+                  <span className="chevron">›</span>
+                </span>
+              </button>
 
               <div className="agent-menu-divider" />
 

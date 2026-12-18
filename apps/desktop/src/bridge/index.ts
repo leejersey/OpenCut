@@ -93,6 +93,24 @@ export interface AgentProviderInfo {
   efforts: string[];
 }
 
+export interface BuiltinAgentSettings {
+  /** anthropic | openai */
+  provider: string;
+  model: string;
+  /** OpenAI 兼容接口地址；Anthropic 留空使用官方地址 */
+  baseUrl: string;
+  effort: string;
+  /** OpenAI 兼容模型是否支持看图 */
+  vision: boolean;
+  maxSteps: number;
+  /** Anthropic 服务端拒答回退 */
+  fallbacks: boolean;
+}
+
+export interface BuiltinAgentSettingsView extends BuiltinAgentSettings {
+  hasApiKey: boolean;
+}
+
 export interface AutoConnectResult {
   agentId: string;
   connected: boolean;
@@ -640,6 +658,19 @@ export const desktopBridge = {
       throw new Error("浏览器预览模式无法调用本机 CLI，请在 Tauri 桌面端中使用");
     }
     return invoke<ExternalAgentTurnResponse>("run_external_agent_turn", { req });
+  },
+
+  async getBuiltinAgentSettings(): Promise<BuiltinAgentSettingsView | null> {
+    if (!isTauriRuntime()) return null;
+    return invoke<BuiltinAgentSettingsView>("get_builtin_agent_settings");
+  },
+
+  /** apiKey 为 null 表示不修改已保存的 Key，空字符串表示删除（保存在 macOS 钥匙串） */
+  async saveBuiltinAgentSettings(
+    settings: BuiltinAgentSettings,
+    apiKey: string | null
+  ): Promise<BuiltinAgentSettingsView> {
+    return invoke<BuiltinAgentSettingsView>("save_builtin_agent_settings", { settings, apiKey });
   },
 
   async cancelExternalAgentTurn(): Promise<boolean> {
