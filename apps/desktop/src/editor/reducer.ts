@@ -31,6 +31,8 @@ export type AtomicAction =
   | { type: "project.rename"; name: string }
   | { type: "asset.add"; assets: MediaAsset[] }
   | { type: "asset.remove"; assetId: string }
+  /** 补记素材内容指纹（后台自动，不进撤销栈） */
+  | { type: "asset.setFingerprints"; fingerprints: Record<string, string> }
   /** 素材重新链接：换成新文件路径（素材 ID 不变，时间轴引用随之生效） */
   | { type: "asset.relink"; relinks: Array<{ assetId: string; path: string; probed?: Partial<MediaAsset> }> }
   | { type: "track.add"; kind: TrackKind }
@@ -221,6 +223,17 @@ function reduceAction(doc: ProjectDoc, action: AtomicAction): ProjectDoc {
         updatedAt: new Date().toISOString(),
         assets: [...doc.assets, ...fresh],
       };
+    }
+
+    case "asset.setFingerprints": {
+      let changed = false;
+      const assets = doc.assets.map((a) => {
+        const fp = action.fingerprints[a.id];
+        if (!fp || a.sourceContentHash === fp) return a;
+        changed = true;
+        return { ...a, sourceContentHash: fp };
+      });
+      return changed ? { ...doc, assets } : doc;
     }
 
     case "asset.relink": {

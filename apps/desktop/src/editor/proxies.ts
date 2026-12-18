@@ -9,6 +9,15 @@ export type ProxyStatus =
   | { state: "ready"; proxyPath: string }
   | { state: "failed"; error: string };
 
+/** 代理自动生成规则 */
+export type ProxyMode = "auto" | "all" | "manual";
+
+export const PROXY_MODES: { value: ProxyMode; label: string; hint: string }[] = [
+  { value: "auto", label: "自动", hint: "只为 4K / HEVC / ProRes / 高帧率等拖动不流畅的素材生成（推荐）" },
+  { value: "all", label: "所有视频", hint: "为所有视频生成代理（占用更多磁盘空间）" },
+  { value: "manual", label: "仅手动", hint: "不自动生成，只在素材池点「生成代理」" },
+];
+
 export function assetSourcePath(asset: MediaAsset): string {
   return asset.originalFilePath || asset.src;
 }

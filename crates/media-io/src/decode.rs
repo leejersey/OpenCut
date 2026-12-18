@@ -204,41 +204,94 @@ pub fn extract_pcm_f32_range(
     Ok(samples)
 }
 
-/// 计算归一化波形峰值数组（0.0..=1.0），用于时间轴音频块可视化
+/// 计算归一化波形峰值数组（0.0..=1.0），用于时间轴音频块可视化。
+///
+/// 流式读取 ffmpeg 输出的 8kHz 单声道 PCM 边读边算峰值，内存只占峰值数组本身
+/// （此前整段解码进内存，1 小时素材约 115MB）。
 pub fn compute_waveform_peaks(path: &Path, buckets: usize) -> MediaIoResult<Vec<f32>> {
-    // 时间轴按每秒固定密度请求（片段按源区间切片显示），长素材需要更多桶
+    use std::io::Read;
+    const RATE: f64 = 8_000.0;
     let buckets = buckets.clamp(16, 200_000);
-    let samples = extract_pcm_f32(path, 8_000, 1)?;
-    if samples.is_empty() {
+    let duration = crate::probe_media_file(path).ok().and_then(|p| p.duration_sec).filter(|d| *d > 0.0);
+    let Some(duration) = duration else {
+        // 时长未知：退回整段解码
+        let samples = extract_pcm_f32(path, RATE as u32, 1)?;
+        return Ok(peaks_from_samples(&samples, buckets));
+    };
+    let samples_per_bucket = (duration * RATE / buckets as f64).max(1.0);
+    let file_url = format!("file:{}", path.display());
+    let mut child = Command::new(resolve_ffmpeg_bin())
+        .args(["-v", "error", "-nostdin", "-protocol_whitelist", "file", "-i", &file_url])
+        .args(["-vn", "-acodec", "pcm_f32le", "-ar", "8000", "-ac", "1", "-f", "f32le", "pipe:1"])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()?;
+    let mut stdout = child.stdout.take().expect("stdout piped");
+    let mut peaks = vec![0.0_f32; buckets];
+    let mut buf = vec![0u8; 64 * 1024];
+    let mut carry: Vec<u8> = Vec::with_capacity(4);
+    let mut index: u64 = 0;
+    loop {
+        let n = stdout.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        let mut chunk: &[u8] = &buf[..n];
+        // 上一块末尾不足 4 字节的残留与本块拼起来
+        if !carry.is_empty() {
+            let need = 4 - carry.len();
+            if chunk.len() < need {
+                carry.extend_from_slice(chunk);
+                continue;
+            }
+            carry.extend_from_slice(&chunk[..need]);
+            chunk = &chunk[need..];
+            let v = f32::from_le_bytes([carry[0], carry[1], carry[2], carry[3]]).abs();
+            let b = ((index as f64 / samples_per_bucket) as usize).min(buckets - 1);
+            peaks[b] = peaks[b].max(v);
+            index += 1;
+            carry.clear();
+        }
+        let whole = chunk.len() / 4 * 4;
+        for c in chunk[..whole].chunks_exact(4) {
+            let v = f32::from_le_bytes([c[0], c[1], c[2], c[3]]).abs();
+            let b = ((index as f64 / samples_per_bucket) as usize).min(buckets - 1);
+            if v > peaks[b] {
+                peaks[b] = v;
+            }
+            index += 1;
+        }
+        carry.extend_from_slice(&chunk[whole..]);
+    }
+    let _ = child.wait();
+    if index == 0 {
         return Ok(vec![0.0; buckets]);
     }
-    let step = (samples.len() as f64) / (buckets as f64);
-    let mut peaks = Vec::with_capacity(buckets);
-    let mut global_max = 0.0001_f32;
-
-    for i in 0..buckets {
-        let start = (i as f64 * step).floor() as usize;
-        let end = (((i + 1) as f64 * step).ceil() as usize)
-            .min(samples.len())
-            .max(start + 1)
-            .min(samples.len());
-        let mut peak = 0.0_f32;
-        for &s in &samples[start..end] {
-            let a = s.abs();
-            if a > peak {
-                peak = a;
-            }
-        }
-        if peak > global_max {
-            global_max = peak;
-        }
-        peaks.push(peak);
-    }
-
+    let max = peaks.iter().cloned().fold(0.0001_f32, f32::max);
     for p in &mut peaks {
-        *p = (*p / global_max).clamp(0.0, 1.0);
+        *p = (*p / max).clamp(0.0, 1.0);
     }
     Ok(peaks)
+}
+
+fn peaks_from_samples(samples: &[f32], buckets: usize) -> Vec<f32> {
+    if samples.is_empty() {
+        return vec![0.0; buckets];
+    }
+    let step = samples.len() as f64 / buckets as f64;
+    let mut peaks: Vec<f32> = (0..buckets)
+        .map(|i| {
+            let start = (i as f64 * step).floor() as usize;
+            let end = (((i + 1) as f64 * step).ceil() as usize).min(samples.len()).max(start + 1).min(samples.len());
+            samples[start.min(samples.len() - 1)..end].iter().fold(0.0_f32, |m, s| m.max(s.abs()))
+        })
+        .collect();
+    let max = peaks.iter().cloned().fold(0.0001_f32, f32::max);
+    for p in &mut peaks {
+        *p = (*p / max).clamp(0.0, 1.0);
+    }
+    peaks
 }
 
 /// 将 RGBA 帧编码为 PNG 字节流
@@ -429,5 +482,32 @@ mod silence_tests {
         assert!((report.speech_segments[1].start_sec - 6.0).abs() < 1e-6);
         assert!((report.speech_segments[1].end_sec - 9.2).abs() < 1e-6);
         assert!((report.removable_silence_sec - 3.5).abs() < 1e-6);
+    }
+}
+
+#[cfg(test)]
+mod waveform_tests {
+    use super::*;
+
+    #[test]
+    fn streaming_peaks_match_full_decode() {
+        let p = std::env::temp_dir().join(format!("opencut_wave_{}.m4a", uuid::Uuid::new_v4().simple()));
+        // 前 1 秒静音、后 1 秒 440Hz 正弦
+        let ok = Command::new(resolve_ffmpeg_bin())
+            .args(["-v", "error", "-y", "-f", "lavfi", "-i", "anullsrc=r=48000:cl=mono", "-f", "lavfi", "-i", "sine=frequency=440:duration=1"])
+            .args(["-filter_complex", "[0]atrim=duration=1[s];[s][1]concat=n=2:v=0:a=1"])
+            .arg(&p)
+            .status()
+            .unwrap()
+            .success();
+        assert!(ok);
+        let streamed = compute_waveform_peaks(&p, 40).unwrap();
+        assert_eq!(streamed.len(), 40);
+        assert!(streamed[..18].iter().all(|v| *v < 0.05), "前半段静音: {:?}", &streamed[..20]);
+        assert!(streamed[22..].iter().all(|v| *v > 0.8), "后半段有声: {:?}", &streamed[20..]);
+        let full = peaks_from_samples(&extract_pcm_f32(&p, 8000, 1).unwrap(), 40);
+        let diff: f32 = streamed.iter().zip(&full).map(|(a, b)| (a - b).abs()).fold(0.0, f32::max);
+        assert!(diff < 0.15, "与整段解码结果一致（最大差 {diff}）");
+        let _ = std::fs::remove_file(&p);
     }
 }

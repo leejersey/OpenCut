@@ -18,7 +18,7 @@ use opencut_mcp_server::{
 };
 use opencut_media_io::{
     detect_ffmpeg_version, register_local_media, DerivativeCache, ProxyQueue, ProxyStatus, ProxyStore,
-    check_paths_exist, find_relink_candidates, RelinkReport, RelinkTarget,
+    check_paths_exist, file_fingerprint, find_relink_candidates, RelinkReport, RelinkTarget,
 };
 use opencut_pal::{current_hw_codec, current_platform, AppPaths, HardwareProfile};
 use opencut_storage::ProjectStore;
@@ -450,6 +450,14 @@ fn check_media_paths(paths: Vec<String>) -> Vec<bool> {
     check_paths_exist(&paths)
 }
 
+/// 为旧工程素材补算内容指纹（只读首尾各 1MB）
+#[tauri::command]
+async fn fingerprint_files(paths: Vec<String>) -> Result<Vec<Option<String>>, String> {
+    tokio::task::spawn_blocking(move || paths.iter().map(|p| file_fingerprint(std::path::Path::new(p))).collect())
+        .await
+        .map_err(|e| format!("计算指纹任务异常: {e}"))
+}
+
 /// 在文件夹中为离线素材查找替代文件（指纹 / 同名 + 时长）
 #[tauri::command]
 async fn find_relink_candidates_in(folder: String, targets: Vec<RelinkTarget>) -> Result<RelinkReport, String> {
@@ -794,6 +802,7 @@ pub fn run() {
             get_system_diagnostics,
             request_edit_proxies,
             check_media_paths,
+            fingerprint_files,
             find_relink_candidates_in,
             probe_relink_file,
             get_edit_proxy_statuses,

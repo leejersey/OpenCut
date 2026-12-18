@@ -42,6 +42,7 @@ import {
   assetSourcePath,
   editProxyMap,
   pendingProxyCount,
+  type ProxyMode,
   type ProxyStatus,
 } from "./editor/proxies";
 import {
@@ -147,6 +148,11 @@ export function App() {
     () => localStorage.getItem("opencut.useEditProxies") !== "0"
   );
   const requestedProxyPathsRef = useRef<Set<string>>(new Set());
+  // 代理自动生成规则：auto 只为拖动不流畅的素材生成；all 为所有视频生成；manual 只在素材池手动生成
+  const [proxyMode, setProxyMode] = useState<ProxyMode>(() => {
+    const v = localStorage.getItem("opencut.proxyMode");
+    return v === "all" || v === "manual" ? v : "auto";
+  });
   // 离线素材（文件被移动 / 改名 / 删除）
   const [offlineAssetIds, setOfflineAssetIds] = useState<Set<string>>(new Set());
   const [exportSummary, setExportSummary] = useState<ExportSummary | null>(null);
@@ -420,6 +426,22 @@ export function App() {
       return new Set();
     }
     const next = new Set(locals.filter((_, i) => !exists[i]).map((x) => x.id));
+    // 旧工程素材没有指纹：在线时后台补算，以后文件被改名也能找回
+    const missingFp = locals.filter(
+      (x, i) => exists[i] && !doc.assets.find((a) => a.id === x.id)?.sourceContentHash
+    );
+    if (missingFp.length > 0) {
+      desktopBridge
+        .fingerprintFiles(missingFp.map((x) => x.path))
+        .then((fps) => {
+          const fingerprints: Record<string, string> = {};
+          missingFp.forEach((x, i) => {
+            if (fps[i]) fingerprints[x.id] = fps[i] as string;
+          });
+          if (Object.keys(fingerprints).length > 0) dispatch({ type: "asset.setFingerprints", fingerprints });
+        })
+        .catch(() => {});
+    }
     setOfflineAssetIds((prev) =>
       prev.size === next.size && Array.from(next).every((id) => prev.has(id)) ? prev : next
     );
@@ -521,17 +543,23 @@ export function App() {
     });
   }, []);
 
-  // 开启代理时，为新导入的拖动不流畅的视频（4K / HEVC / ProRes / 高帧率）自动排队生成
   useEffect(() => {
-    if (!isTauriRuntime() || !useEditProxies) return;
+    localStorage.setItem("opencut.proxyMode", proxyMode);
+    // 规则变了：重新评估所有素材
+    requestedProxyPathsRef.current.clear();
+  }, [proxyMode]);
+
+  // 开启代理时按规则自动排队生成：auto 只为拖动不流畅的视频（4K / HEVC / ProRes / 高帧率），all 为所有视频
+  useEffect(() => {
+    if (!isTauriRuntime() || !useEditProxies || proxyMode === "manual") return;
     const paths = doc.assets
       .filter((a) => a.kind === "video")
       .map(assetSourcePath)
       .filter((p) => p && !requestedProxyPathsRef.current.has(p));
     if (paths.length === 0) return;
     paths.forEach((p) => requestedProxyPathsRef.current.add(p));
-    desktopBridge.requestEditProxies(paths, false).then(mergeProxyStatuses).catch(() => {});
-  }, [doc.assets, mergeProxyStatuses, useEditProxies]);
+    desktopBridge.requestEditProxies(paths, proxyMode === "all").then(mergeProxyStatuses).catch(() => {});
+  }, [doc.assets, mergeProxyStatuses, proxyMode, useEditProxies]);
 
   const previewEditProxies = useMemo(
     () => editProxyMap(previewDoc.assets, proxyStatuses, useEditProxies),
@@ -1520,6 +1548,8 @@ export function App() {
               useEditProxies={useEditProxies}
               pendingProxyCount={pendingProxyCount(proxyStatuses)}
               onToggleEditProxies={() => setUseEditProxies((v) => !v)}
+              proxyMode={proxyMode}
+              onChangeProxyMode={setProxyMode}
               onTogglePlay={() => {
                 setPlaybackSpeed(1);
                 setIsPlaying((p) => !p);

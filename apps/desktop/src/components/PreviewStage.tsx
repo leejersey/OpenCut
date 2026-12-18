@@ -10,6 +10,7 @@ import {
 } from "react";
 import { captionCss, captionStyleOf } from "../editor/captions";
 import { evalFilters, evalTransform, setPropValue, valueAt } from "../editor/keyframes";
+import { PROXY_MODES, type ProxyMode } from "../editor/proxies";
 import { resolveTransitions } from "../editor/transitions";
 import { PreviewAudioEngine } from "../audio/previewAudioEngine";
 import {
@@ -49,6 +50,8 @@ interface PreviewStageProps {
   useEditProxies?: boolean;
   pendingProxyCount?: number;
   onToggleEditProxies?: () => void;
+  proxyMode?: ProxyMode;
+  onChangeProxyMode?: (mode: ProxyMode) => void;
 }
 
 const NO_PROXIES: Record<string, string> = {};
@@ -127,6 +130,8 @@ export const PreviewStage = memo(function PreviewStage({
   useEditProxies = false,
   pendingProxyCount = 0,
   onToggleEditProxies,
+  proxyMode = "auto",
+  onChangeProxyMode,
 }: PreviewStageProps) {
   // 暂停时拖动播放头：上一次 seek 尚未完成时只记下最新目标，seeked 后再跳过去（不打断正在进行的解码）
   const pendingSeekRef = useRef<WeakMap<HTMLVideoElement, number>>(new WeakMap());
@@ -1183,6 +1188,20 @@ export const PreviewStage = memo(function PreviewStage({
               {useEditProxies ? "代理 开" : "代理 关"}
               {pendingProxyCount > 0 ? ` · 生成中 ${pendingProxyCount}` : ""}
             </button>
+          )}
+          {isTauriRuntime() && onChangeProxyMode && useEditProxies && (
+            <select
+              className="quality-select"
+              value={proxyMode}
+              onChange={(e) => onChangeProxyMode(e.target.value as ProxyMode)}
+              title={PROXY_MODES.find((m) => m.value === proxyMode)?.hint}
+            >
+              {PROXY_MODES.map((m) => (
+                <option key={m.value} value={m.value} title={m.hint}>
+                  代理：{m.label}
+                </option>
+              ))}
+            </select>
           )}
           {isTauriRuntime() && (
             <button

@@ -44,3 +44,13 @@ test("relink keeps the asset id so timeline clips follow the new file", () => {
   assert.ok(durationMismatchSec(a, { durationSec: 12 }) > 1.9);
   assert.equal(durationMismatchSec(a, { durationSec: null }), 0);
 });
+
+test("fingerprint backfill is not an undo step", async () => {
+  const { createEditorHistory, historyReduce } = await import("./reducer.ts");
+  const draft = makeDraft(createLocalProjectDoc("指纹"));
+  draft.dispatch({ type: "asset.add", assets: [asset("a", "/m/a.mov")] });
+  let h = createEditorHistory(draft.doc);
+  h = historyReduce(h, { type: "asset.setFingerprints", fingerprints: { a: "v1:10:ff" } });
+  assert.equal(h.present.assets[0].sourceContentHash, "v1:10:ff");
+  assert.equal(h.past.length, 0, "后台补算不进撤销栈");
+});

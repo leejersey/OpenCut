@@ -60,7 +60,8 @@ impl ProxyStore {
                 dur.as_secs().hash(&mut hasher);
             }
         }
-        self.dir.join(format!("{:016x}_edit{PROXY_SHORT_SIDE}.mp4", hasher.finish()))
+        // v2：HDR 素材的代理改为色调映射后的 SDR，旧代理自动失效重建
+        self.dir.join(format!("{:016x}_edit{PROXY_SHORT_SIDE}_v2.mp4", hasher.finish()))
     }
 
     /// 已生成的代理（顺便刷新修改时间，LRU 按最近使用保留）
@@ -95,11 +96,13 @@ impl ProxyStore {
             return Err(MediaIoError::Parse("素材没有视频流，无需代理".into()));
         }
         let duration_us = probe.duration_sec.unwrap_or(0.0) * 1_000_000.0;
+        // HDR 素材：生成代理时做色调映射（LUT 放在代理目录，生成一次复用）
+        let hdr_lut = hdr_transfer(src).and_then(|k| ensure_hdr_lut(&self.dir, k).ok());
         let tmp = out.with_extension("tmp.mp4");
         let mut last_err = String::new();
         for encoder in ["h264_videotoolbox", "libx264"] {
             let _ = std::fs::remove_file(&tmp);
-            match run_ffmpeg(src, &tmp, encoder, duration_us, cancel, &mut progress) {
+            match run_ffmpeg(src, &tmp, encoder, duration_us, hdr_lut.as_deref(), cancel, &mut progress) {
                 Ok(()) if tmp.is_file() => {
                     std::fs::rename(&tmp, &out)?;
                     progress(1.0);
@@ -124,7 +127,8 @@ impl ProxyStore {
         for entry in std::fs::read_dir(&self.dir)? {
             let entry = entry?;
             let meta = entry.metadata()?;
-            if !meta.is_file() {
+            let is_proxy = entry.path().extension().is_some_and(|e| e == "mp4");
+            if !meta.is_file() || !is_proxy {
                 continue;
             }
             total += meta.len();
@@ -148,24 +152,130 @@ impl ProxyStore {
     }
 }
 
+/// HDR 传递函数
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HdrTransfer {
+    Pq,
+    Hlg,
+}
+
+/// 读取视频流的传递函数，PQ（smpte2084）/ HLG（arib-std-b67）视为 HDR
+pub fn hdr_transfer(path: &Path) -> Option<HdrTransfer> {
+    let out = Command::new(crate::resolve_ffprobe_bin())
+        .args(["-v", "error", "-select_streams", "v:0", "-show_entries", "stream=color_transfer", "-of", "csv=p=0"])
+        .arg(path)
+        .output()
+        .ok()?;
+    match String::from_utf8_lossy(&out.stdout).trim().trim_end_matches(',') {
+        "smpte2084" => Some(HdrTransfer::Pq),
+        "arib-std-b67" => Some(HdrTransfer::Hlg),
+        _ => None,
+    }
+}
+
+/// HDR（BT.2020 PQ / HLG）→ SDR（BT.709）的色调映射：输入 / 输出均为 0~1 的 R'G'B'
+pub fn hdr_to_sdr(kind: HdrTransfer, rgb: [f64; 3]) -> [f64; 3] {
+    // 1) 解码到线性亮度（尼特）
+    let lin: [f64; 3] = match kind {
+        HdrTransfer::Pq => {
+            let (m1, m2) = (2610.0 / 16384.0, 2523.0 / 4096.0 * 128.0);
+            let (c1, c2, c3) = (3424.0 / 4096.0, 2413.0 / 4096.0 * 32.0, 2392.0 / 4096.0 * 32.0);
+            rgb.map(|e: f64| {
+                let p = e.clamp(0.0, 1.0).powf(1.0 / m2);
+                ((p - c1).max(0.0) / (c2 - c3 * p)).powf(1.0 / m1) * 10_000.0
+            })
+        }
+        HdrTransfer::Hlg => {
+            let (a, b, c) = (0.178_832_77, 0.284_668_92, 0.559_910_73);
+            let scene = rgb.map(|e: f64| {
+                let e = e.clamp(0.0, 1.0);
+                if e <= 0.5 { e * e / 3.0 } else { (((e - c) / a).exp() + b) / 12.0 }
+            });
+            // 1000 尼特显示器上的 OOTF（系统 gamma 1.2）
+            let ys = 0.2627 * scene[0] + 0.6780 * scene[1] + 0.0593 * scene[2];
+            let gain = 1000.0 * ys.max(1e-6).powf(0.2);
+            scene.map(|v| v * gain)
+        }
+    };
+    // 2) 以 203 尼特（BT.2408 参考白）为 SDR 白，按亮度做 Reinhard 扩展色调映射（保持色相）
+    let white = 203.0;
+    let rel = lin.map(|v| v / white);
+    let y = 0.2627 * rel[0] + 0.6780 * rel[1] + 0.0593 * rel[2];
+    let lw = 1000.0 / white;
+    let mapped = if y > 1e-9 { y * (1.0 + y / (lw * lw)) / (1.0 + y) } else { 0.0 };
+    let scale = if y > 1e-9 { mapped / y } else { 0.0 };
+    let t = rel.map(|v| v * scale);
+    // 3) BT.2020 → BT.709 色域
+    let m = [
+        [1.6605, -0.5876, -0.0728],
+        [-0.1246, 1.1329, -0.0083],
+        [-0.0182, -0.1006, 1.1187],
+    ];
+    let c709 = [0, 1, 2].map(|i| (m[i][0] * t[0] + m[i][1] * t[1] + m[i][2] * t[2]).clamp(0.0, 1.0));
+    // 4) 按 2.4 gamma 编码（BT.1886 显示）
+    c709.map(|v| v.powf(1.0 / 2.4))
+}
+
+/// 生成（或复用）HDR→SDR 的 33³ 3D LUT（.cube）
+pub fn ensure_hdr_lut(dir: &Path, kind: HdrTransfer) -> std::io::Result<PathBuf> {
+    let path = dir.join(match kind {
+        HdrTransfer::Pq => "hdr_pq_to_bt709_v1.cube",
+        HdrTransfer::Hlg => "hdr_hlg_to_bt709_v1.cube",
+    });
+    if path.is_file() {
+        return Ok(path);
+    }
+    const N: usize = 33;
+    let mut out = String::with_capacity(N * N * N * 28);
+    out.push_str("TITLE \"OpenCut HDR to SDR\"\nLUT_3D_SIZE 33\n");
+    // .cube 约定：R 变化最快，其次 G，最后 B
+    for b in 0..N {
+        for g in 0..N {
+            for r in 0..N {
+                let f = |i: usize| i as f64 / (N - 1) as f64;
+                let o = hdr_to_sdr(kind, [f(r), f(g), f(b)]);
+                out.push_str(&format!("{:.6} {:.6} {:.6}\n", o[0], o[1], o[2]));
+            }
+        }
+    }
+    let tmp = path.with_extension("tmp");
+    std::fs::write(&tmp, out)?;
+    std::fs::rename(&tmp, &path)?;
+    Ok(path)
+}
+
 fn run_ffmpeg(
     src: &Path,
     tmp: &Path,
     encoder: &str,
     duration_us: f64,
+    hdr_lut: Option<&Path>,
     cancel: &AtomicBool,
     progress: &mut impl FnMut(f32),
 ) -> Result<(), String> {
-    let scale = format!(
-        "scale='if(gte(iw,ih),-2,min({s},iw))':'if(gte(iw,ih),min({s},ih),-2)',format=yuv420p",
+    let dims = format!(
+        "scale='if(gte(iw,ih),-2,min({s},iw))':'if(gte(iw,ih),min({s},ih),-2)'",
         s = PROXY_SHORT_SIDE
     );
+    let scale = match hdr_lut {
+        // HDR：按 BT.2020 转成 RGB → 套色调映射 LUT → 转回 BT.709 YUV（代理在 SDR 预览里色彩正常）
+        Some(lut) => {
+            let escaped = lut.to_string_lossy().replace('\\', "\\\\").replace(':', "\\:").replace('\'', "\\'");
+            format!(
+                "{dims}:in_color_matrix=bt2020:in_range=tv,format=gbrp16le,lut3d=file='{escaped}':interp=tetrahedral,scale=out_color_matrix=bt709:out_range=tv,format=yuv420p,setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709:range=tv"
+            )
+        }
+        None => format!("{dims},format=yuv420p"),
+    };
     let gop = PROXY_GOP.to_string();
     let mut cmd = Command::new(resolve_ffmpeg_bin());
     cmd.args(["-v", "error", "-nostdin", "-y", "-i"])
         .arg(src)
         .args(["-map", "0:v:0", "-an", "-sn", "-dn", "-fps_mode", "passthrough", "-vf", &scale, "-c:v", encoder])
         .args(["-g", &gop, "-bf", "0"]);
+    if hdr_lut.is_some() {
+        cmd.args(["-color_primaries", "bt709", "-color_trc", "bt709", "-colorspace", "bt709"]);
+    }
     if encoder == "h264_videotoolbox" {
         cmd.args(["-b:v", "5M", "-allow_sw", "1"]);
     } else {
@@ -469,6 +579,75 @@ mod tests {
 
         assert!(store.delete(&src));
         assert!(store.ready(&src).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn hdr_tonemap_curve_is_sane() {
+        // 黑还是黑；PQ 参考白（203 尼特，约 0.58）落在 SDR 中高亮；越亮越接近 1 但不超过
+        assert_eq!(hdr_to_sdr(HdrTransfer::Pq, [0.0; 3]), [0.0; 3]);
+        let white = hdr_to_sdr(HdrTransfer::Pq, [0.58; 3])[1];
+        assert!((0.6..0.85).contains(&white), "参考白 {white}");
+        let peak = hdr_to_sdr(HdrTransfer::Pq, [0.75; 3])[1]; // 约 1000 尼特
+        assert!(peak > white && peak <= 1.0, "高光压缩 {peak}");
+        let hlg = hdr_to_sdr(HdrTransfer::Hlg, [0.75; 3])[1]; // HLG 75% ≈ 参考白
+        assert!((0.55..0.9).contains(&hlg), "HLG 参考白 {hlg}");
+        // 纯红在色域转换后不会溢出
+        assert!(hdr_to_sdr(HdrTransfer::Pq, [0.6, 0.0, 0.0]).iter().all(|v| (0.0..=1.0).contains(v)));
+    }
+
+    #[test]
+    fn hdr_source_gets_tonemapped_sdr_proxy() {
+        let dir = std::env::temp_dir().join(format!("opencut_proxy_hdr_{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let raw = dir.join("raw.mov");
+        let src = dir.join("pq.mov");
+        let made = Command::new(resolve_ffmpeg_bin())
+            // 纯中灰：PQ 信号 0.5 ≈ 92 尼特，色调映射后应明显变亮（约 0.62）
+            .args(["-v", "error", "-y", "-f", "lavfi", "-i", "color=c=gray:size=1280x720:rate=30:duration=1"])
+            .args(["-pix_fmt", "p010le", "-c:v", "hevc_videotoolbox", "-profile:v", "main10", "-tag:v", "hvc1"])
+            .arg(&raw)
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false)
+            && Command::new(resolve_ffmpeg_bin())
+                .args(["-v", "error", "-y", "-i"])
+                .arg(&raw)
+                .args(["-c", "copy", "-bsf:v", "hevc_metadata=colour_primaries=9:transfer_characteristics=16:matrix_coefficients=9"])
+                .arg(&src)
+                .status()
+                .map(|s| s.success())
+                .unwrap_or(false);
+        if !made {
+            eprintln!("本机无法生成 HEVC 10bit 测试素材，跳过");
+            let _ = std::fs::remove_dir_all(&dir);
+            return;
+        }
+        assert_eq!(hdr_transfer(&src), Some(HdrTransfer::Pq));
+        let store = ProxyStore::new(dir.join("proxies")).unwrap();
+        let out = store.build(&src, &AtomicBool::new(false), |_| {}).unwrap();
+        let tags = Command::new(crate::resolve_ffprobe_bin())
+            .args(["-v", "error", "-select_streams", "v:0", "-show_entries", "stream=color_transfer,pix_fmt", "-of", "csv=p=0"])
+            .arg(&out)
+            .output()
+            .unwrap();
+        let tags = String::from_utf8_lossy(&tags.stdout);
+        assert!(tags.contains("bt709") && tags.contains("yuv420p"), "{tags}");
+        let yavg = |p: &Path| -> f64 {
+            let o = Command::new(resolve_ffmpeg_bin())
+                .args(["-v", "error", "-i"])
+                .arg(p)
+                .args(["-vf", "scale=640:-2,format=yuv420p,signalstats,metadata=print:key=lavfi.signalstats.YAVG:file=-", "-frames:v", "1", "-f", "null", "-"])
+                .output()
+                .unwrap();
+            String::from_utf8_lossy(&o.stdout)
+                .lines()
+                .find_map(|l| l.split("YAVG=").nth(1).and_then(|v| v.trim().parse().ok()))
+                .unwrap_or(0.0)
+        };
+        let (mapped, naive) = (yavg(&out), yavg(&src));
+        assert!(mapped > naive + 15.0, "PQ 中灰应被映射得更亮（映射后 {mapped}，直接截 8bit {naive}）");
+        assert!(dir.join("proxies/hdr_pq_to_bt709_v1.cube").is_file());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
