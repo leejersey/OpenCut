@@ -3,6 +3,7 @@
 //! 一期 Phase 3 落地 `WhisperAsrRuntime`（Sidecar + Silero VAD + `-nlp` + Metal/CPU 回退）；
 //! 二期 Epic B 沿同一 Trait 扩展抠像（RMBG/SAM2）、降噪（DeepFilterNet/Demucs）与离线翻译。
 
+pub mod diarize;
 pub mod cloud_asr;
 pub mod whisper;
 pub mod word_segments;

@@ -2727,4 +2727,93 @@ mod tests {
         assert!(handle_tool_call(&state, "set_caption_style", &serde_json::json!({ "color": "yellow" })).get("isError").is_some());
         assert!(handle_tool_call(&state, "set_caption_style", &serde_json::json!({ "preset": "comic" })).get("isError").is_some());
     }
+
+    #[test]
+    fn find_highlights_and_create_highlight_timeline_tools() {
+        use crate::tools::handle_tool_call;
+        use crate::McpServerState;
+        use std::sync::{Arc, Mutex};
+        let (doc, store) = seed_demo_project_and_store();
+        let store = Arc::new(store);
+        let saved = store.save_project(doc, None).unwrap();
+        let (tx, _rx) = tokio::sync::broadcast::channel(4);
+        let state = McpServerState {
+            store: Arc::clone(&store),
+            compositor: Arc::new(Mutex::new(None)),
+            token: "t".into(),
+            skills_dir: std::env::temp_dir(),
+            bound_port: Arc::new(Mutex::new(0)),
+            active_project_id: Arc::new(Mutex::new(Some(saved.id.clone()))),
+            change_tx: tx,
+        };
+        let res = handle_tool_call(&state, "find_highlights", &serde_json::json!({ "minSec": 2, "maxSec": 6, "count": 2 }));
+        assert!(res.get("isError").is_none(), "{res}");
+        let body: Value = serde_json::from_str(res["content"][0]["text"].as_str().unwrap()).unwrap();
+        let cands = body["candidates"].as_array().unwrap();
+        assert!(!cands.is_empty());
+        assert!(cands[0]["text"].as_str().unwrap().contains("干货") || cands[0]["text"].as_str().unwrap().contains("欢迎"));
+
+        let res = handle_tool_call(&state, "create_highlight_timeline", &serde_json::json!({ "startSec": 9.0, "endSec": 13.0, "name": "干货切片" }));
+        assert!(res.get("isError").is_none(), "{res}");
+        let doc = store.load_project(&saved.id).unwrap().unwrap();
+        assert_eq!(doc.timelines.len(), 2);
+        let tl = doc.timelines.iter().find(|t| t.id == doc.active_timeline_id).unwrap();
+        assert_eq!(tl.name, "干货切片");
+        let clip = tl.items.iter().find(|i| i.kind == ClipKind::Video).unwrap();
+        assert!((clip.src_in_frame - 270).abs() <= 2, "src_in {}", clip.src_in_frame);
+        assert!(tl.items.iter().any(|i| i.track_id == "C1" && i.text.as_deref().unwrap_or("").contains("干货")));
+        // 原时间轴保持不变
+        assert_eq!(doc.timelines[0].items.len(), 1);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn diarize_tool_labels_transcript_segments() {
+        use crate::tools::handle_tool_call;
+        use crate::McpServerState;
+        use std::sync::{Arc, Mutex};
+        let dir = std::env::temp_dir().join(format!("opencut_diar_tool_{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let lines = ["大家好，欢迎收听今天的访谈。", "谢谢邀请，很高兴来到这里。", "先介绍一下你最近的工作吧。", "最近主要在做视频剪辑工具。", "这个方向有什么难点？", "难点是让自动剪辑听起来自然。"];
+        let voices = ["Eddy (中文（中国大陆）)", "Flo (中文（中国大陆）)"];
+        let mut list = String::new();
+        for (i, line) in lines.iter().enumerate() {
+            let f = dir.join(format!("{i}.aiff"));
+            assert!(std::process::Command::new("say").args(["-v", voices[i % 2], "-o"]).arg(&f).arg(line).status().unwrap().success());
+            list.push_str(&format!("file '{}'\nfile '{}'\n", f.display(), dir.join("gap.wav").display()));
+        }
+        assert!(std::process::Command::new(opencut_media_io::resolve_ffmpeg_bin())
+            .args(["-v", "error", "-y", "-f", "lavfi", "-i", "anullsrc=r=22050:cl=mono", "-t", "0.6"])
+            .arg(dir.join("gap.wav")).status().unwrap().success());
+        std::fs::write(dir.join("list.txt"), list).unwrap();
+        let wav = dir.join("dialog.wav");
+        assert!(std::process::Command::new(opencut_media_io::resolve_ffmpeg_bin())
+            .args(["-v", "error", "-y", "-f", "concat", "-safe", "0", "-i"]).arg(dir.join("list.txt"))
+            .args(["-ar", "16000", "-ac", "1"]).arg(&wav).status().unwrap().success());
+        // 用各句实际时长构造逐字稿分段
+        let mut segments = Vec::new();
+        let mut t = 0u64;
+        for (i, line) in lines.iter().enumerate() {
+            let d = (opencut_media_io::probe_media_file(&dir.join(format!("{i}.aiff"))).unwrap().duration_sec.unwrap() * 1000.0) as u64;
+            segments.push(TranscriptSegment { id: format!("s{i}"), start_ms: t, end_ms: t + d, text: line.to_string(), words: vec![] });
+            t += d + 600;
+        }
+        let store = Arc::new(ProjectStore::open_in_memory().unwrap());
+        let mut doc = ProjectDoc::new("访谈");
+        doc.assets.push(MediaAsset { id: "a".into(), name: "dialog.wav".into(), kind: MediaKind::Audio, src: wav.to_string_lossy().into(), original_file_path: Some(wav.to_string_lossy().into()), duration_sec: Some(t as f64 / 1000.0), width: None, height: None, fps: None, source_content_hash: None });
+        doc.timelines[0].items.push(TimelineItem { id: "c".into(), kind: ClipKind::Audio, track_id: "A1".into(), start_frame: 0, duration_in_frames: (t as f64 / 1000.0 * 30.0) as i64, src_in_frame: 0, playback_rate: 1.0, source_asset_id: Some("a".into()), text: None, transform: ClipTransform::default(), filters: ClipFilters::default(), volume: 1.0, fade_in_frames: 0, fade_out_frames: 0, disabled: false, label: None });
+        let tr = LocalTranscribeResponse { used_backend: "test".into(), model_path: "mock".into(), segments, cues: vec![] };
+        store.set_kv("transcript:v2:a", &serde_json::to_string(&tr).unwrap()).unwrap();
+        let saved = store.save_project(doc, None).unwrap();
+        let (tx, _rx) = tokio::sync::broadcast::channel(4);
+        let state = McpServerState { store: Arc::clone(&store), compositor: Arc::new(Mutex::new(None)), token: "t".into(), skills_dir: std::env::temp_dir(), bound_port: Arc::new(Mutex::new(0)), active_project_id: Arc::new(Mutex::new(Some(saved.id.clone()))), change_tx: tx };
+
+        let res = handle_tool_call(&state, "diarize_speakers", &serde_json::json!({ "numSpeakers": 2 }));
+        assert!(res.get("isError").is_none(), "{res}");
+        let res = handle_tool_call(&state, "read_transcript", &serde_json::json!({}));
+        let body: Value = serde_json::from_str(res["content"][0]["text"].as_str().unwrap()).unwrap();
+        let who: Vec<String> = body["segments"].as_array().unwrap().iter().map(|s| s["speaker"].as_str().unwrap_or("").to_string()).collect();
+        assert_eq!(who, vec!["S1", "S2", "S1", "S2", "S1", "S2"], "交替的两个声音应被正确标注");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

@@ -274,6 +274,44 @@ pub fn tool_definitions() -> Value {
             }
         },
         {
+            "name": "diarize_speakers",
+            "description": "说话人识别：按 ASR 分段提取声纹特征聚类，为每段标注 S1 / S2 …（结果缓存，之后 read_transcript / read_script 会带上说话人）。已知人数（如两人访谈）务必传 numSpeakers，自动估计在真人录音上可能误判；音色非常接近的同性别说话人可能被合并。需先完成转写。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "assetId": { "type": "string", "description": "可选素材 ID，默认口播主轨素材" },
+                    "numSpeakers": { "type": "integer", "description": "说话人数（1~6），已知时务必传入" }
+                }
+            }
+        },
+        {
+            "name": "find_highlights",
+            "description": "从素材逐字稿中挑选高光片段候选（按强调词、问句 / 感叹、具体数字、语气强度、语速、句子完整度打分，返回理由与原文）。用于做切片 / 短视频高光：先看候选，再用 create_highlight_timeline 生成。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "assetId": { "type": "string", "description": "可选素材 ID，默认口播主轨素材" },
+                    "minSec": { "type": "number", "description": "最短时长，默认 20" },
+                    "maxSec": { "type": "number", "description": "最长时长，默认 60" },
+                    "count": { "type": "integer", "description": "候选数量，默认 5" }
+                }
+            }
+        },
+        {
+            "name": "create_highlight_timeline",
+            "description": "把素材的一段源时间区间生成为新的时间轴（切点吸附到真实静音，按词级时间戳重建字幕），并切换到该时间轴。适合把 find_highlights 选出的片段做成独立短视频；之后可在新时间轴上继续 read_script / apply_script 精剪。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "startSec": { "type": "number" },
+                    "endSec": { "type": "number" },
+                    "assetId": { "type": "string", "description": "可选素材 ID，默认口播主轨素材" },
+                    "name": { "type": "string", "description": "时间轴名称，默认「高光 N」" }
+                },
+                "required": ["startSec", "endSec"]
+            }
+        },
+        {
             "name": "begin_edit_session",
             "description": "开启草稿编辑会话：之后的所有修改只写入草稿副本、不改动真实工程，直到提交或放弃。mode=manual 时只能由用户在 OpenCut 中确认提交；mode=auto 时你可在自查通过后调用 commit_edit_session。生成 / 导出 / 删除工程不在会话范围内。",
             "inputSchema": {
@@ -718,6 +756,27 @@ fn render_cut_contact_sheets(
         }
     }
     Ok(json!({ "content": content, "totalCuts": cuts.len(), "nextCutOffset": if next_offset < cuts.len() { json!(next_offset) } else { Value::Null } }))
+}
+
+/// 指定素材；未指定时取口播主轨上第一个音视频片段的素材
+fn speech_asset(state: &McpServerState, doc: &ProjectDoc, asset_id: Option<&str>) -> Result<opencut_core::MediaAsset, String> {
+    if let Some(aid) = asset_id.filter(|s| !s.trim().is_empty()) {
+        return doc.assets.iter().find(|a| a.id == aid).cloned().ok_or_else(|| format!("素材池中未找到资产: {aid}"));
+    }
+    let tl = doc
+        .timelines
+        .iter()
+        .find(|t| t.id == doc.active_timeline_id)
+        .ok_or_else(|| "未找到活跃时间轴".to_string())?;
+    let track = resolve_speech_track(doc, tl, &state.store, None).ok();
+    let aid = tl
+        .items
+        .iter()
+        .filter(|i| track.as_deref().is_none_or(|t| i.track_id == t))
+        .find(|i| matches!(i.kind, ClipKind::Video | ClipKind::Audio) && i.source_asset_id.is_some())
+        .and_then(|i| i.source_asset_id.clone())
+        .ok_or_else(|| "时间轴上没有音视频素材".to_string())?;
+    doc.assets.iter().find(|a| a.id == aid).cloned().ok_or_else(|| format!("素材池中未找到资产: {aid}"))
 }
 
 /// 素材整体响度（LUFS），按素材 ID + 文件大小 / 修改时间缓存在 KV 中
@@ -1298,9 +1357,19 @@ fn dispatch_tool(state: &McpServerState, name: &str, args: &Value) -> Result<Val
                 })));
             };
 
-            let formatted_segments = format_transcript_segments_for_agent(&resp);
+            let mut formatted_segments = format_transcript_segments_for_agent(&resp);
+            let speakers = crate::highlights::load_speakers(&state.store, &asset.id);
+            if let Some(spans) = speakers.as_deref() {
+                for seg in formatted_segments.iter_mut() {
+                    let mid = ((seg["startSec"].as_f64().unwrap_or(0.0) + seg["endSec"].as_f64().unwrap_or(0.0)) * 500.0) as u64;
+                    if let Some(who) = crate::highlights::speaker_at(spans, mid) {
+                        seg["speaker"] = json!(who);
+                    }
+                }
+            }
             Ok(text_result(json!({
                 "hasTranscript": true,
+                "hasSpeakers": speakers.is_some(),
                 "assetId": asset.id,
                 "assetName": asset.name,
                 "usedBackend": resp.used_backend,
@@ -1596,7 +1665,19 @@ fn dispatch_tool(state: &McpServerState, name: &str, args: &Value) -> Result<Val
             let show_silence = args["showSilence"].as_bool().unwrap_or(false);
             let built = build_timeline_script(&doc, tl, &state.store, track, show_silence)?;
             let long_pauses = built.rows.iter().filter(|r| r.pause_before_ms >= 800).count();
+            // 已做说话人识别时附上每行的说话人（不写进 timeline.md，避免影响 apply_script 的逐字比对）
+            let row_speakers: Vec<Value> = built
+                .rows
+                .iter()
+                .filter_map(|r| {
+                    let spans = crate::highlights::load_speakers(&state.store, &r.asset_id)?;
+                    let first = r.words.first()?;
+                    let who = crate::highlights::speaker_at(&spans, (first.start_ms + first.end_ms) / 2)?;
+                    Some(json!({ "sn": r.sn, "speaker": who }))
+                })
+                .collect();
             Ok(text_result(json!({
+                "rowSpeakers": row_speakers,
                 "trackId": built.track_id,
                 "stamp": built.stamp,
                 "segmentCount": built.rows.len(),
@@ -1667,6 +1748,141 @@ fn dispatch_tool(state: &McpServerState, name: &str, args: &Value) -> Result<Val
                 obj.insert("projectRevision".into(), json!(saved.revision));
             }
             Ok(text_result(res))
+        }
+
+        "diarize_speakers" => {
+            let doc = load_target_doc(state)?;
+            let asset = speech_asset(state, &doc, args["assetId"].as_str())?;
+            let resp = load_transcript_words(&state.store, &asset.id)
+                .ok_or_else(|| "该素材尚未转写，请先调用 transcribe_asset_local".to_string())?;
+            let segments: Vec<(u64, u64)> = if resp.segments.is_empty() {
+                resp.cues.iter().map(|c| (c.start_ms, c.end_ms)).collect()
+            } else {
+                resp.segments.iter().map(|s| (s.start_ms, s.end_ms)).collect()
+            };
+            let path = PathBuf::from(asset.original_file_path.as_deref().unwrap_or(asset.src.as_str()));
+            let pcm = opencut_media_io::extract_pcm_f32(&path, 16_000, 1).map_err(|e| e.to_string())?;
+            let num = args["numSpeakers"].as_u64().map(|n| n.clamp(1, 6) as usize);
+            let spans = opencut_inference::diarize::diarize_segments(&pcm, &segments, num);
+            crate::highlights::save_speakers(&state.store, &asset.id, &spans)?;
+            let texts: Vec<&str> = if resp.segments.is_empty() {
+                resp.cues.iter().map(|c| c.text.as_str()).collect()
+            } else {
+                resp.segments.iter().map(|s| s.text.as_str()).collect()
+            };
+            let stats: Vec<Value> = opencut_inference::diarize::speaker_stats(&spans)
+                .into_iter()
+                .map(|(who, n, sec)| {
+                    let sample = spans.iter().zip(&texts).find(|(s, _)| s.speaker == who).map(|(_, t)| *t).unwrap_or("");
+                    json!({ "speaker": who, "segments": n, "totalSec": (sec * 10.0).round() / 10.0, "sample": sample.chars().take(40).collect::<String>() })
+                })
+                .collect();
+            Ok(text_result(json!({
+                "assetId": asset.id,
+                "speakerCount": stats.len(),
+                "estimated": num.is_none(),
+                "speakers": stats,
+            })))
+        }
+
+        "find_highlights" => {
+            let doc = load_target_doc(state)?;
+            let asset = speech_asset(state, &doc, args["assetId"].as_str())?;
+            let resp = load_transcript_words(&state.store, &asset.id)
+                .ok_or_else(|| "该素材尚未转写，请先调用 transcribe_asset_local".to_string())?;
+            let sentences: Vec<crate::highlights::Sentence> = if resp.segments.is_empty() {
+                resp.cues.iter().map(|c| crate::highlights::Sentence { start_ms: c.start_ms, end_ms: c.end_ms, text: c.text.clone() }).collect()
+            } else {
+                resp.segments.iter().map(|s| crate::highlights::Sentence { start_ms: s.start_ms, end_ms: s.end_ms, text: s.text.clone() }).collect()
+            };
+            let path = PathBuf::from(asset.original_file_path.as_deref().unwrap_or(asset.src.as_str()));
+            let envelope = path.is_file().then(|| EnergyEnvelope::load(&path)).flatten();
+            let speakers = crate::highlights::load_speakers(&state.store, &asset.id);
+            let min_sec = args["minSec"].as_f64().unwrap_or(20.0).max(3.0);
+            let max_sec = args["maxSec"].as_f64().unwrap_or(60.0).max(min_sec + 1.0);
+            let count = args["count"].as_u64().unwrap_or(5).clamp(1, 20) as usize;
+            let hs = crate::highlights::find_highlights(&sentences, envelope.as_deref(), speakers.as_deref(), min_sec, max_sec, count);
+            Ok(text_result(json!({ "assetId": asset.id, "candidates": hs })))
+        }
+
+        "create_highlight_timeline" => {
+            let start = args["startSec"].as_f64().ok_or_else(|| "缺少 startSec".to_string())?;
+            let end = args["endSec"].as_f64().ok_or_else(|| "缺少 endSec".to_string())?;
+            if end <= start + 0.5 {
+                return Err("endSec 需大于 startSec 至少 0.5 秒".into());
+            }
+            let mut doc = load_target_doc(state)?;
+            let expected = doc.revision;
+            let asset = speech_asset(state, &doc, args["assetId"].as_str())?;
+            let active = doc
+                .timelines
+                .iter()
+                .find(|t| t.id == doc.active_timeline_id)
+                .ok_or_else(|| "未找到活跃时间轴".to_string())?
+                .clone();
+            let fps = active.fps.max(1) as f64;
+            // 首尾吸附到真实静音（修正 ASR 时间戳偏早）
+            let (mut s_ms, mut e_ms) = ((start * 1000.0).max(0.0) as u64, (end * 1000.0) as u64);
+            let path = PathBuf::from(asset.original_file_path.as_deref().unwrap_or(asset.src.as_str()));
+            if let Some(env) = path.is_file().then(|| EnergyEnvelope::load(&path)).flatten() {
+                let bounds = load_transcript_words(&state.store, &asset.id).map(|r| {
+                    WordBounds::new(r.segments.iter().flat_map(|seg| seg.words.iter().map(|w| (w.start_ms, w.end_ms))).collect())
+                });
+                (s_ms, e_ms) = snap_span(&env, bounds.as_ref(), s_ms, e_ms);
+            }
+            let (src_in, src_frames) = frames_covering(s_ms, e_ms, fps);
+            let n = doc.timelines.len() + 1;
+            let name = args["name"].as_str().map(str::to_string).unwrap_or_else(|| format!("高光 {n}"));
+            let mut tl = opencut_core::Timeline::new_default(format!("tl_{}", uuid::Uuid::new_v4().simple()), name.clone());
+            tl.fps = active.fps;
+            tl.width = active.width;
+            tl.height = active.height;
+            tl.caption_style = active.caption_style.clone();
+            tl.order = doc.timelines.iter().map(|t| t.order).max().unwrap_or(0) + 1;
+            let is_video = matches!(asset.kind, MediaKind::Video);
+            tl.items.push(TimelineItem {
+                id: format!("clip_{}", uuid::Uuid::new_v4().simple()),
+                kind: if is_video { ClipKind::Video } else { ClipKind::Audio },
+                track_id: if is_video { "V1".into() } else { "A1".into() },
+                start_frame: 0,
+                duration_in_frames: src_frames,
+                src_in_frame: src_in,
+                playback_rate: 1.0,
+                source_asset_id: Some(asset.id.clone()),
+                text: None,
+                transform: ClipTransform::default(),
+                filters: ClipFilters::default(),
+                volume: 1.0,
+                fade_in_frames: 0,
+                fade_out_frames: 0,
+                disabled: false,
+                label: Some(name.clone()),
+            });
+            let mut mapping = std::collections::HashMap::new();
+            mapping.insert(
+                asset.id.clone(),
+                vec![(
+                    ((src_in as f64) / fps * 1000.0).round() as u64,
+                    (((src_in + src_frames) as f64) / fps * 1000.0).round() as u64,
+                    0_i64,
+                    1.0_f64,
+                )],
+            );
+            let captions = rebuild_synced_captions(&mut tl, &state.store, &mapping);
+            let tl_id = tl.id.clone();
+            doc.timelines.push(tl);
+            doc.active_timeline_id = tl_id.clone();
+            let saved = save_and_notify(state, doc, expected)?;
+            Ok(text_result(json!({
+                "created": true,
+                "timelineId": tl_id,
+                "name": name,
+                "durationSec": ((src_frames as f64 / fps) * 100.0).round() / 100.0,
+                "sourceStartSec": (s_ms as f64 / 10.0).round() / 100.0,
+                "sourceEndSec": (e_ms as f64 / 10.0).round() / 100.0,
+                "captionCount": captions,
+                "projectRevision": saved.revision,
+            })))
         }
 
         "begin_edit_session" => {

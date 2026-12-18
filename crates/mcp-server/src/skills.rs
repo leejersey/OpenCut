@@ -63,6 +63,7 @@ const BUILTIN_SKILLS: &[BuiltinSkill] = &[
    - 重剪会重建口播片段并清除旧转场与缩放动画，所以这些包装要在剪辑定稿后再加。
    - 需要统一色调时用 `update_clip({ itemId, lutPath, lutStrength })` 套 `.cube` LUT，强度一般 0.6~0.9。
    - 用户提供了背景音乐时用 `add_background_music({ assetId })`：自动铺满、循环、首尾淡化并开启自动闪避（人声出现时压低 12dB）；不要手动把音乐压到很小的固定音量。
+   - 多人访谈需要区分说话人时先调用 `diarize_speakers({ numSpeakers })`；要做短视频切片时参考 `highlight-clips` 技能。
    - 字幕：用 `set_caption_style` 选预设（竖屏短视频常用 `big-center`，横屏口播常用 `clean` / `boxed`），再调用 `auto_place_captions()` 让字幕避开人脸（画中画 / 摄像头小窗也会被检测）。
    - **最后一步**调用 `normalize_loudness()`：人声统一到 -16 LUFS、背景音乐到 -28 LUFS，避免成片忽大忽小或人声被音乐盖住。
 6. **改完必须自查（最多 3 轮修复）**：
@@ -88,6 +89,23 @@ const BUILTIN_SKILLS: &[BuiltinSkill] = &[
 2. 有长气口或 `呃/额/um/uh` 时：`clean_script({ only: "fillers,silence", silence: "compress:300" })`（分档压缩，保留句内短、句间长的节奏；不要用 `max:` 统一封顶），然后重新 `read_script`。
 3. 在 `timeline.md` 中用 `~~...~~` 删口误与失败重拍：只在停顿处下刀、优先整句整短语、重拍只留最后完整的一遍、保留新句前的换气；`apply_script({ timelineMd, syncCaptions: true })`。
 4. `validate_timeline` 自查：`CUT_IN_SPEECH` → `refine_cuts`；`CUT_IN_CONNECTED_SPEECH` → 把删除扩到完整短语再 `apply_script`；`CUT_PAUSE_TOO_SHORT` → 放宽停顿；再 `view_timeline_frames({ cuts: true })` 翻页抽检全部切点，达标后白话汇报。
+"#,
+    },
+    BuiltinSkill {
+        slug: "highlight-clips",
+        title: "访谈 / 长视频高光切片",
+        description: "说话人识别 + 高光候选挑选，把长口播 / 访谈切成多条独立短视频，并按口播规范精剪与自查。",
+        content: r#"# 访谈 / 长视频高光切片（highlight-clips）
+
+1. **逐字稿**：`read_transcript`；未转写先 `transcribe_asset_local`。
+2. **多人访谈先做说话人识别**：`diarize_speakers({ numSpeakers })`——已知人数务必传入（两人访谈传 2）；之后 `read_transcript` 每段带 `speaker`，`read_script` 返回 `rowSpeakers`。音色很接近的同性别说话人可能被合并，结果明显不对时告知用户。
+3. **挑高光**：`find_highlights({ minSec, maxSec, count })`（竖屏短视频常用 20~60s）。逐条阅读候选的 `text` 与 `reasons`，结合语义自行判断：
+   - 要有完整的观点 / 故事 / 金句，开头 3 秒能抓人；不要选半截话、纯寒暄、需要上下文才看得懂的片段；
+   - 访谈优先「问题 + 完整回答」，或嘉宾独立成段的观点；
+   - 候选不理想时调整时长范围或从逐字稿里自己定位更好的区间。
+4. **生成切片**：对每个选中的片段调用 `create_highlight_timeline({ startSec, endSec, name })`，名称用一句话概括内容（例：「为什么剪辑要先删口误」）。每次调用会切换到新时间轴。
+5. **逐条精剪**：在每条新时间轴上按 `talking-head-guide` 规范做 `clean_script` / `apply_script` 精剪、字幕样式与避脸、需要时跳剪推近，最后 `validate_timeline` 自查。
+6. **汇报**：列出生成了哪几条切片（名称、时长、一句话内容），说明用户可在时间轴工具栏的下拉框切换查看。
 "#,
     },
     BuiltinSkill {

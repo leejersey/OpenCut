@@ -59,6 +59,29 @@ impl EnergyEnvelope {
         Some(env)
     }
 
+    /// 全片能量中位数（dB）
+    pub fn median_db(&self) -> f32 {
+        let mut v: Vec<f32> = self.db.iter().copied().filter(|x| x.is_finite()).collect();
+        if v.is_empty() {
+            return self.floor_db;
+        }
+        v.sort_by(|a, b| a.total_cmp(b));
+        v[v.len() / 2]
+    }
+
+    /// `[lo, hi)` 毫秒内的平均能量（dB，只统计高于底噪的发音部分）
+    pub fn mean_db(&self, lo: u64, hi: u64) -> f32 {
+        let floor = self.floor_db + 10.0;
+        let vals: Vec<f32> = (lo / BIN_MS..hi / BIN_MS)
+            .filter_map(|b| self.db.get(b as usize).copied())
+            .filter(|v| *v > floor)
+            .collect();
+        if vals.is_empty() {
+            return self.floor_db;
+        }
+        vals.iter().sum::<f32>() / vals.len() as f32
+    }
+
     fn db_at(&self, ms: u64) -> f32 {
         self.db
             .get((ms / BIN_MS) as usize)

@@ -1428,6 +1428,8 @@ export function App() {
               onRefineCuts={handleRefineCuts}
               onZoomJumpCuts={handleZoomJumpCuts}
               onNormalizeLoudness={handleNormalizeLoudness}
+              timelineList={doc.timelines.map((t) => ({ id: t.id, name: t.name }))}
+              onSwitchTimeline={(timelineId) => dispatch({ type: "tl.switch", timelineId })}
               onSplitAtPlayhead={(allTracks = false) =>
                 dispatch({ type: "item.splitAtPlayhead", frame: playheadFrameRef.current, allTracks })
               }

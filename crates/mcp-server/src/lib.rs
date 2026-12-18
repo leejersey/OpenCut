@@ -8,6 +8,7 @@ pub mod auth;
 pub mod builtin_agent;
 pub mod cut_snap;
 pub mod edit_session;
+pub mod highlights;
 pub mod ripple;
 pub mod script_editor;
 pub mod skills;

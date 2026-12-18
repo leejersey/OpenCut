@@ -65,6 +65,9 @@ interface TimelinePanelProps {
   onZoomJumpCuts?: () => void;
   /** 响度标准化（EBU R128） */
   onNormalizeLoudness?: () => void;
+  /** 工程内全部时间轴（多于一条时显示切换器，如 AI 生成的高光切片） */
+  timelineList?: { id: string; name: string }[];
+  onSwitchTimeline?: (timelineId: string) => void;
   onTrimToPlayheadLeft: () => void;
   onTrimToPlayheadRight: () => void;
   onToggleDisabledSelected: () => void;
@@ -198,6 +201,8 @@ export const TimelinePanel = memo(function TimelinePanel({
   onRefineCuts,
   onZoomJumpCuts,
   onNormalizeLoudness,
+  timelineList,
+  onSwitchTimeline,
   onTrimToPlayheadLeft,
   onTrimToPlayheadRight,
   onToggleDisabledSelected,
@@ -930,6 +935,20 @@ export const TimelinePanel = memo(function TimelinePanel({
           >
             分割 (⌘B)
           </button>
+          {timelineList && timelineList.length > 1 && onSwitchTimeline && (
+            <select
+              className="quality-select timeline-switcher"
+              value={timeline.id}
+              onChange={(e) => onSwitchTimeline(e.target.value)}
+              title="切换时间轴（如 AI 生成的高光切片）"
+            >
+              {timelineList.map((t) => (
+                <option key={t.id} value={t.id}>
+                  {t.name}
+                </option>
+              ))}
+            </select>
+          )}
           {onNormalizeLoudness && (
             <button
               className="btn-xs"
