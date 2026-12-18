@@ -1415,6 +1415,9 @@ export function App() {
               onChangeToolMode={setToolMode}
               onAssetDropPreviewChange={handleAssetDropPreviewChange}
               onToggleSnap={() => setSnapEnabled((s) => !s)}
+              onToggleMagnetic={() =>
+                dispatch({ type: "tl.setMagnetic", enabled: getActiveTimeline(doc).magnetic === false })
+              }
               onSeekFrame={(f) => {
                 setIsPlaying(false);
                 setPlaybackSpeed(1);

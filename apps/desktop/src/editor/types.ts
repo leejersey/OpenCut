@@ -146,6 +146,8 @@ export interface Timeline {
   captionStyle?: CaptionStyle;
   markers: MarkerItem[];
   captionsHidden: boolean;
+  /** 主轨磁吸（缺省视为开启）：主轨片段首尾相接，其他轨道跟随主轨内容移动 */
+  magnetic?: boolean;
   selectedId?: string | null;
   selectedIds: string[];
 }

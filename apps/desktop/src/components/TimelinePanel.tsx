@@ -47,6 +47,8 @@ interface TimelinePanelProps {
   onChangeToolMode: (mode: EditorToolMode) => void;
   onAssetDropPreviewChange: (preview: AssetDropPreview | null) => void;
   onToggleSnap: () => void;
+  /** 主轨磁吸：主轨片段首尾相接，其他轨道跟随主轨内容 */
+  onToggleMagnetic: () => void;
   onSeekFrame: (frame: number) => void;
   onSelectItems: (itemIds: string[]) => void;
   onBeginGesture: () => void;
@@ -188,6 +190,7 @@ export const TimelinePanel = memo(function TimelinePanel({
   onChangeToolMode,
   onAssetDropPreviewChange,
   onToggleSnap,
+  onToggleMagnetic,
   onSeekFrame,
   onSelectItems,
   onBeginGesture,
@@ -1031,6 +1034,13 @@ export const TimelinePanel = memo(function TimelinePanel({
             title="开启 / 关闭磁性吸附 (N)"
           >
             🧲 吸附 (N)
+          </button>
+          <button
+            className={`btn-xs ${timeline.magnetic !== false ? "active" : ""}`}
+            onClick={onToggleMagnetic}
+            title="主轨磁吸：最底层视频轨的片段自动首尾相接，B-Roll / 字幕 / 音乐跟随主轨内容移动（可 ⌘Z 撤回）"
+          >
+            主轨磁吸
           </button>
         </div>
 

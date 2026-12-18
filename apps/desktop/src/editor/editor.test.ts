@@ -47,6 +47,7 @@ test("split preserves srcInFrame and duration across playbackRate", () => {
 test("trimLeft updates srcInFrame and refuses negative source frame", () => {
   const base = createLocalProjectDoc("测试修剪");
   const draft = makeDraft(base);
+  draft.dispatch({ type: "tl.setMagnetic", enabled: false }); // 测试自由摆放语义
   const clip = draft.addAssetToTimeline(sampleVideo, { trackId: "V1", startFrame: 30 });
   draft.dispatch({ type: "item.trimLeft", itemId: clip.id, newStartFrame: 60 });
 
@@ -65,6 +66,7 @@ test("trimLeft updates srcInFrame and refuses negative source frame", () => {
 test("history gesture merges continuous drag into a single undo step", () => {
   const base = createLocalProjectDoc("测试手势历史");
   const draft = makeDraft(base);
+  draft.dispatch({ type: "tl.setMagnetic", enabled: false }); // 测试自由摆放语义
   const clip = draft.addAssetToTimeline(sampleVideo, { trackId: "V1", startFrame: 0 });
   const initialDoc = draft.doc;
 
@@ -123,6 +125,7 @@ test("draft commit replays atomically as single undoable batch", () => {
 test("cross-track move, moveBatch, rippleDelete and paste work like a pro NLE", () => {
   const base = createLocalProjectDoc("自由剪辑交互测试");
   const draft = makeDraft(base);
+  draft.dispatch({ type: "tl.setMagnetic", enabled: false }); // 测试自由摆放语义
   const c1 = draft.addAssetToTimeline(sampleVideo, { trackId: "V1", startFrame: 0 });
   const c2 = draft.addAssetToTimeline(sampleVideo, { trackId: "V1", startFrame: 300 });
 
@@ -234,6 +237,7 @@ test("external MCP edits push into undo history and revert cleanly with Cmd+Z", 
 test("tl.setFps rescales clip frames and markers proportionally from 30fps to 60fps", () => {
   const base = createLocalProjectDoc("帧率切换测试");
   const draft = makeDraft(base);
+  draft.dispatch({ type: "tl.setMagnetic", enabled: false }); // 测试自由摆放语义
   const clip = draft.addAssetToTimeline(sampleVideo, { trackId: "V1", startFrame: 30 });
   draft.dispatch({ type: "marker.add", fromFrame: 90, label: "节点" });
 

@@ -10,6 +10,7 @@ import {
   type CaptionStyle,
 } from "./types.ts";
 import { captionPreset, captionStyleOf } from "./captions.ts";
+import { magnetize } from "./magnetic.ts";
 import { applyZoomPreset, planJumpCutZoom, shiftTransform, splitTransform, ZOOM_PRESETS } from "./keyframes.ts";
 import { findNextAdjacent, pruneTransitions } from "./transitions.ts";
 
@@ -53,6 +54,8 @@ export type AtomicAction =
   | { type: "select"; itemIds: string[] }
   | { type: "selectAll" }
   | { type: "tl.switch"; timelineId: string }
+  /** 主轨磁吸开关 */
+  | { type: "tl.setMagnetic"; enabled: boolean }
   | { type: "tl.setFps"; fps: number };
 
 export type AnyAction = AtomicAction | { type: "batch"; actions: AtomicAction[] };
@@ -88,6 +91,7 @@ export const MUTATING_ACTION_TYPES = new Set<AtomicAction["type"]>([
   "item.update",
   "transition.set",
   "captionStyle.set",
+  "tl.setMagnetic",
   "zoom.apply",
   "zoom.jumpCuts",
   "item.remove",
@@ -133,6 +137,19 @@ function nextTrackId(tl: Timeline, kind: TrackKind): string {
 }
 
 export function projectReduce(doc: ProjectDoc, action: AtomicAction): ProjectDoc {
+  const next = reduceAction(doc, action);
+  if (next === doc || !MUTATING_ACTION_TYPES.has(action.type)) return next;
+  // 主轨磁吸：编辑后主轨首尾相接，其他轨道跟随主轨内容
+  const prevTl = getActiveTimeline(doc);
+  const nextTl = getActiveTimeline(next);
+  if (prevTl.id !== nextTl.id || prevTl === nextTl) return next;
+  const enabling = action.type === "tl.setMagnetic" && action.enabled;
+  const magnetized = magnetize(prevTl, nextTl, enabling);
+  if (magnetized === nextTl) return next;
+  return { ...next, timelines: next.timelines.map((t) => (t.id === magnetized.id ? magnetized : t)) };
+}
+
+function reduceAction(doc: ProjectDoc, action: AtomicAction): ProjectDoc {
   switch (action.type) {
     case "project.rename": {
       const name = action.name.trim();
@@ -667,6 +684,11 @@ export function projectReduce(doc: ProjectDoc, action: AtomicAction): ProjectDoc
         const base = action.preset ? captionPreset(action.preset) : captionStyleOf(tl);
         return { ...tl, captionStyle: { ...base, ...(action.patch ?? {}) } };
       });
+
+    case "tl.setMagnetic":
+      return updateActiveTimeline(doc, (tl) =>
+        (tl.magnetic !== false) === action.enabled ? tl : { ...tl, magnetic: action.enabled }
+      );
 
     case "zoom.apply":
     case "zoom.jumpCuts":

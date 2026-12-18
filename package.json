@@ -9,7 +9,7 @@
   "scripts": {
     "dev": "npm --workspace @opencut/desktop run dev",
     "build": "npm --workspace @opencut/desktop run build",
-    "test": "node --test apps/desktop/src/editor/editor.test.ts apps/desktop/src/agent/planner.test.ts",
+    "test": "node --test apps/desktop/src/editor/editor.test.ts apps/desktop/src/editor/magnetic.test.ts apps/desktop/src/agent/planner.test.ts",
     "typecheck": "npm --workspace @opencut/desktop run typecheck",
     "tauri": "npm --workspace @opencut/desktop run tauri",
     "tauri:dev": "npm --workspace @opencut/desktop run tauri dev",
