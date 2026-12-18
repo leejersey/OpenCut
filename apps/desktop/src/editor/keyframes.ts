@@ -1,8 +1,9 @@
-import type { ClipTransform, Timeline, TimelineItem, TransformKeyframe } from "./types.ts";
+import type { ClipFilters, ClipTransform, Timeline, TimelineItem, TransformKeyframe } from "./types.ts";
 
 /** 镜像 Rust `opencut_core::keyframes`：关键帧求值、拆分、平移与镜头缩放预设 */
 
-export const KEYFRAME_PROPS = ["x", "y", "scale", "rotation", "opacity"] as const;
+/** 可动画的属性：画面变换 + 调色 + 音量（关键帧统一存放在 transform.keyframes） */
+export const KEYFRAME_PROPS = ["x", "y", "scale", "rotation", "opacity", "brightness", "contrast", "saturation", "volume"] as const;
 
 export const ZOOM_PRESETS: { value: string; label: string; amount: number }[] = [
   { value: "punch-in", label: "推近", amount: 0.12 },
@@ -15,6 +16,32 @@ export const ZOOM_PRESETS: { value: string; label: string; amount: number }[] = 
 /** 人脸常在画面上中部 */
 export const DEFAULT_ZOOM_ANCHOR: [number, number] = [0.5, 0.42];
 
+/** 解析 `cubic-bezier(x1,y1,x2,y2)`（x 限制在 0~1） */
+export function parseCubicBezier(kind: string): [number, number, number, number] | null {
+  const m = /^cubic-bezier\(([^)]*)\)$/.exec(kind.trim());
+  if (!m) return null;
+  const v = m[1].split(",").map((x) => Number(x.trim()));
+  if (v.length !== 4 || v.some((x) => !Number.isFinite(x))) return null;
+  const c = (x: number) => Math.max(0, Math.min(1, x));
+  return [c(v[0]), v[1], c(v[2]), v[3]];
+}
+
+/** 三次贝塞尔缓动（与 CSS 一致，镜像 Rust 实现） */
+export function cubicBezierEase(p: [number, number, number, number], x: number): number {
+  const bez = (a: number, b: number, t: number) => {
+    const u = 1 - t;
+    return 3 * u * u * t * a + 3 * u * t * t * b + t * t * t;
+  };
+  let lo = 0;
+  let hi = 1;
+  for (let i = 0; i < 30; i += 1) {
+    const mid = (lo + hi) / 2;
+    if (bez(p[0], p[2], mid) < x) lo = mid;
+    else hi = mid;
+  }
+  return bez(p[1], p[3], (lo + hi) / 2);
+}
+
 function ease(kind: string, t: number): number {
   const x = Math.max(0, Math.min(1, t));
   switch (kind) {
@@ -24,8 +51,10 @@ function ease(kind: string, t: number): number {
       return 0;
     case "ease-out":
       return 1 - (1 - x) * (1 - x);
-    default:
-      return x * x * (3 - 2 * x);
+    default: {
+      const p = kind.startsWith("cubic-bezier(") ? parseCubicBezier(kind) : null;
+      return p ? cubicBezierEase(p, x) : x * x * (3 - 2 * x);
+    }
   }
 }
 
@@ -174,11 +203,28 @@ export const KEYFRAME_EASINGS: { value: string; label: string }[] = [
   { value: "ease", label: "缓入缓出" },
   { value: "linear", label: "线性" },
   { value: "ease-out", label: "缓出" },
+  { value: "cubic-bezier(0.42,0,1,1)", label: "缓入" },
+  { value: "cubic-bezier(0.34,1.56,0.64,1)", label: "回弹" },
   { value: "hold", label: "定格" },
 ];
 
+/** 片段内第 local 帧的调色（亮度 / 对比度 / 饱和度关键帧已求值） */
+export function evalFilters(item: TimelineItem, local: number): ClipFilters {
+  const keys = item.transform.keyframes ?? [];
+  if (keys.length === 0) return item.filters;
+  const out = { ...item.filters };
+  const b = evalProp(keys, "brightness", local);
+  const c = evalProp(keys, "contrast", local);
+  const sat = evalProp(keys, "saturation", local);
+  if (b !== null) out.brightness = Math.max(0, b);
+  if (c !== null) out.contrast = Math.max(0, c);
+  if (sat !== null) out.saturation = Math.max(0, sat);
+  return out;
+}
+
 /** 静态（无动画时）的属性值 */
-export function staticValue(t: ClipTransform, prop: KeyframeProp): number {
+export function staticValue(item: TimelineItem, prop: KeyframeProp): number {
+  const t = item.transform;
   switch (prop) {
     case "x":
       return t.x;
@@ -190,97 +236,110 @@ export function staticValue(t: ClipTransform, prop: KeyframeProp): number {
       return t.rotation;
     case "opacity":
       return t.opacity;
+    case "brightness":
+      return item.filters.brightness;
+    case "contrast":
+      return item.filters.contrast;
+    case "saturation":
+      return item.filters.saturation;
+    case "volume":
+      return item.volume;
   }
 }
 
-function withStatic(t: ClipTransform, prop: KeyframeProp, v: number): ClipTransform {
+function withStatic(item: TimelineItem, prop: KeyframeProp, v: number): TimelineItem {
+  const t = item.transform;
   switch (prop) {
     case "x":
-      return { ...t, x: v };
+      return { ...item, transform: { ...t, x: v } };
     case "y":
-      return { ...t, y: v };
+      return { ...item, transform: { ...t, y: v } };
     case "scale":
-      return { ...t, scaleX: v, scaleY: v };
+      return { ...item, transform: { ...t, scaleX: v, scaleY: v } };
     case "rotation":
-      return { ...t, rotation: v };
+      return { ...item, transform: { ...t, rotation: v } };
     case "opacity":
-      return { ...t, opacity: v };
+      return { ...item, transform: { ...t, opacity: v } };
+    case "brightness":
+    case "contrast":
+    case "saturation":
+      return { ...item, filters: { ...item.filters, [prop]: v } };
+    case "volume":
+      return { ...item, volume: v };
   }
+}
+
+function withKeys(item: TimelineItem, keyframes: TransformKeyframe[]): TimelineItem {
+  return { ...item, transform: { ...item.transform, keyframes } };
+}
+
+/** 关键帧编辑只会改动这三个字段：交给 item.update 的补丁 */
+export function keyframePatch(item: TimelineItem): Pick<TimelineItem, "transform" | "filters" | "volume"> {
+  return { transform: item.transform, filters: item.filters, volume: item.volume };
 }
 
 const sameFrame = (a: number, b: number) => Math.round(a) === Math.round(b);
 
-export function isAnimated(t: ClipTransform, prop: KeyframeProp): boolean {
-  return (t.keyframes ?? []).some((k) => k.prop === prop);
+export function isAnimated(item: TimelineItem, prop: KeyframeProp): boolean {
+  return (item.transform.keyframes ?? []).some((k) => k.prop === prop);
 }
 
 /** 片段内第 local 帧上该属性的关键帧 */
-export function keyframeAt(t: ClipTransform, prop: KeyframeProp, local: number): TransformKeyframe | undefined {
-  return (t.keyframes ?? []).find((k) => k.prop === prop && sameFrame(k.frame, local));
+export function keyframeAt(item: TimelineItem, prop: KeyframeProp, local: number): TransformKeyframe | undefined {
+  return (item.transform.keyframes ?? []).find((k) => k.prop === prop && sameFrame(k.frame, local));
 }
 
 /** 第 local 帧上该属性的实际值（有动画时按关键帧求值） */
-export function valueAt(t: ClipTransform, prop: KeyframeProp, local: number): number {
-  return evalProp(t.keyframes ?? [], prop, local) ?? staticValue(t, prop);
+export function valueAt(item: TimelineItem, prop: KeyframeProp, local: number): number {
+  return evalProp(item.transform.keyframes ?? [], prop, local) ?? staticValue(item, prop);
 }
 
 /**
  * 设置属性值：该属性已有动画时在 local 帧打点（已有关键帧则更新），否则改静态值。
  * 属性面板滑杆与画布拖拽都走这里，保证有动画的属性「改了就生效」。
  */
-export function setPropValue(t: ClipTransform, prop: KeyframeProp, value: number, local: number): ClipTransform {
-  if (!isAnimated(t, prop)) return withStatic(t, prop, value);
+export function setPropValue(item: TimelineItem, prop: KeyframeProp, value: number, local: number): TimelineItem {
+  if (!isAnimated(item, prop)) return withStatic(item, prop, value);
   const frame = Math.max(0, Math.round(local));
-  const keys = t.keyframes ?? [];
-  const existing = keyframeAt(t, prop, frame);
-  if (existing) {
-    return { ...t, keyframes: keys.map((k) => (k === existing ? { ...k, value } : k)) };
-  }
+  const keys = item.transform.keyframes ?? [];
+  const existing = keyframeAt(item, prop, frame);
+  if (existing) return withKeys(item, keys.map((k) => (k === existing ? { ...k, value } : k)));
   // 新关键帧沿用前一个关键帧的缓动
-  const prev = keys
-    .filter((k) => k.prop === prop && k.frame < frame)
-    .sort((a, b) => b.frame - a.frame)[0];
-  return { ...t, keyframes: [...keys, { frame, prop, value, easing: prev?.easing ?? "ease" }] };
+  const prev = keys.filter((k) => k.prop === prop && k.frame < frame).sort((a, b) => b.frame - a.frame)[0];
+  return withKeys(item, [...keys, { frame, prop, value, easing: prev?.easing ?? "ease" }]);
 }
 
 /** ◆ 按钮：local 帧有关键帧则删除，否则以当前值打点（删掉最后一个关键帧时把当前值留作静态值，画面不跳） */
-export function toggleKeyframe(t: ClipTransform, prop: KeyframeProp, local: number): ClipTransform {
+export function toggleKeyframe(item: TimelineItem, prop: KeyframeProp, local: number): TimelineItem {
   const frame = Math.max(0, Math.round(local));
-  const current = valueAt(t, prop, frame);
-  const existing = keyframeAt(t, prop, frame);
-  const keys = t.keyframes ?? [];
+  const current = valueAt(item, prop, frame);
+  const existing = keyframeAt(item, prop, frame);
+  const keys = item.transform.keyframes ?? [];
   if (existing) {
     const rest = keys.filter((k) => k !== existing);
-    const next = { ...t, keyframes: rest };
+    const next = withKeys(item, rest);
     return rest.some((k) => k.prop === prop) ? next : withStatic(next, prop, current);
   }
-  return { ...t, keyframes: [...keys, { frame, prop, value: current, easing: "ease" }] };
+  return withKeys(item, [...keys, { frame, prop, value: current, easing: "ease" }]);
 }
 
 /** 清除某属性的全部关键帧，保留 local 帧的值作为静态值 */
-export function clearPropAnimation(t: ClipTransform, prop: KeyframeProp, local: number): ClipTransform {
-  if (!isAnimated(t, prop)) return t;
-  const current = valueAt(t, prop, local);
-  return withStatic({ ...t, keyframes: (t.keyframes ?? []).filter((k) => k.prop !== prop) }, prop, current);
+export function clearPropAnimation(item: TimelineItem, prop: KeyframeProp, local: number): TimelineItem {
+  if (!isAnimated(item, prop)) return item;
+  const current = valueAt(item, prop, local);
+  return withStatic(withKeys(item, (item.transform.keyframes ?? []).filter((k) => k.prop !== prop)), prop, current);
 }
 
 /** 设置 local 帧上关键帧的缓动（影响到下一个关键帧之间的过渡） */
-export function setKeyframeEasing(t: ClipTransform, prop: KeyframeProp, local: number, easing: string): ClipTransform {
-  const existing = keyframeAt(t, prop, local);
-  if (!existing) return t;
-  return { ...t, keyframes: (t.keyframes ?? []).map((k) => (k === existing ? { ...k, easing } : k)) };
+export function setKeyframeEasing(item: TimelineItem, prop: KeyframeProp, local: number, easing: string): TimelineItem {
+  const existing = keyframeAt(item, prop, local);
+  if (!existing) return item;
+  return withKeys(item, (item.transform.keyframes ?? []).map((k) => (k === existing ? { ...k, easing } : k)));
 }
 
 /** 上一个 / 下一个关键帧所在帧（prop 省略时看全部属性） */
-export function adjacentKeyframe(
-  t: ClipTransform,
-  local: number,
-  dir: -1 | 1,
-  prop?: KeyframeProp
-): number | null {
-  const frames = (t.keyframes ?? [])
-    .filter((k) => !prop || k.prop === prop)
-    .map((k) => Math.round(k.frame));
+export function adjacentKeyframe(item: TimelineItem, local: number, dir: -1 | 1, prop?: KeyframeProp): number | null {
+  const frames = (item.transform.keyframes ?? []).filter((k) => !prop || k.prop === prop).map((k) => Math.round(k.frame));
   const cand = dir > 0 ? frames.filter((f) => f > local) : frames.filter((f) => f < local);
   if (cand.length === 0) return null;
   return dir > 0 ? Math.min(...cand) : Math.max(...cand);
@@ -289,6 +348,29 @@ export function adjacentKeyframe(
 /** 片段上所有有关键帧的帧（时间轴上画菱形） */
 export function keyframeFrames(t: ClipTransform): number[] {
   return Array.from(new Set((t.keyframes ?? []).map((k) => Math.round(k.frame)))).sort((a, b) => a - b);
+}
+
+/**
+ * 批量移动关键帧：frames 上所有属性的关键帧整体平移 delta 帧（整体受片段范围约束，保持相对间隔），
+ * 覆盖目标位置上已有的同属性关键帧。返回新变换与实际位移。
+ */
+export function moveKeyframeFrames(
+  t: ClipTransform,
+  frames: number[],
+  delta: number,
+  duration: number
+): { transform: ClipTransform; delta: number } {
+  const set = new Set(frames.map((f) => Math.round(f)));
+  if (set.size === 0 || Math.round(delta) === 0) return { transform: t, delta: 0 };
+  const min = Math.min(...set);
+  const max = Math.max(...set);
+  const d = Math.max(-min, Math.min(Math.max(0, duration - 1) - max, Math.round(delta)));
+  if (d === 0) return { transform: t, delta: 0 };
+  const keys = t.keyframes ?? [];
+  const moving = keys.filter((k) => set.has(Math.round(k.frame)));
+  const targets = new Set(moving.map((k) => `${k.prop}@${Math.round(k.frame) + d}`));
+  const rest = keys.filter((k) => !set.has(Math.round(k.frame)) && !targets.has(`${k.prop}@${Math.round(k.frame)}`));
+  return { transform: { ...t, keyframes: [...rest, ...moving.map((k) => ({ ...k, frame: Math.round(k.frame) + d }))] }, delta: d };
 }
 
 /** 拖动时间轴上的关键帧：把 from 帧上所有属性的关键帧移到 to 帧（覆盖 to 帧上已有的同属性关键帧） */

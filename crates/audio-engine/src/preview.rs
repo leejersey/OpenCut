@@ -68,7 +68,9 @@ impl PreviewAudioMixer {
             if !item.emits_audio() {
                 continue;
             }
-            if tl.tracks.get(&item.track_id).is_none_or(|t| t.muted) || item.volume <= 0.0001 {
+            if tl.tracks.get(&item.track_id).is_none_or(|t| t.muted)
+                || opencut_core::VolumeEnvelope::new(item).max() <= 0.0001
+            {
                 continue;
             }
             let Some(asset_id) = item.source_asset_id.as_deref() else {

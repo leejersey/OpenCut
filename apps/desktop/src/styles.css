@@ -2830,3 +2830,18 @@ body,
 .cap-error-bar {
   padding: 4px 10px;
 }
+.clip-kf.selected {
+  color: #fff;
+  text-shadow: 0 0 3px #facc15, 0 0 2px rgba(0, 0, 0, 0.9);
+}
+.kf-bezier {
+  display: flex;
+  gap: 4px;
+  align-items: center;
+  margin: 0 0 6px;
+}
+.kf-bezier input {
+  width: 46px;
+  font-size: 11px;
+  padding: 1px 3px;
+}

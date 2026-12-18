@@ -130,7 +130,8 @@ fn layer_input(
     CompositeLayerInput {
         frame,
         transform,
-        filters: item.filters.clone(),
+        // 亮度 / 对比度 / 饱和度关键帧
+        filters: item.filters.at(&item.transform.keyframes, local.max(0.0)),
         lut_strength: if lut_path.is_some() { item.filters.lut_strength.clamp(0.0, 1.0) } else { 0.0 },
         blur_sigma_px: item.filters.blur.max(0.0) * blur_scale,
         clip_rect: FULL_CLIP_RECT,

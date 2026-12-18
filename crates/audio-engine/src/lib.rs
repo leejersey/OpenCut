@@ -336,7 +336,9 @@ where
         let Some(track) = timeline.tracks.get(&item.track_id) else {
             continue;
         };
-        if track.muted || item.volume <= 0.0001 {
+        // 音量包络（有音量关键帧时逐采样求值）
+        let envelope = opencut_core::VolumeEnvelope::new(item);
+        if track.muted || envelope.max() <= 0.0001 {
             continue;
         }
         let Some(ref asset_id) = item.source_asset_id else {
@@ -382,7 +384,11 @@ where
             }
             let dist_to_end = item_duration_samples - local_sample;
 
-            let mut gain = item.volume;
+            let mut gain = if envelope.is_animated() {
+                envelope.at((local_sample / samples_per_frame) as f32)
+            } else {
+                item.volume
+            };
             if fade_in_samples > 1.0 {
                 if local_sample < 0.0 {
                     continue;
@@ -592,6 +598,36 @@ mod tests {
         tl.tracks.get_mut("A1").unwrap().muted = true;
         let muted = mix_timeline_window(&tl, &map, 0, 15, &AudioEngineSpec::default());
         assert!(muted.iter().all(|&s| s == 0.0));
+    }
+
+    #[test]
+    fn volume_keyframes_shape_the_gain_even_when_static_volume_is_zero() {
+        let mut tl = Timeline::new_default("tl_v", "音量");
+        tl.fps = 30;
+        let mut c = clip("v", 0, 60, 0);
+        c.volume = 0.0; // 静态音量为 0，但关键帧从 0 渐强到 1：不能被当成静音跳过
+        c.transform.keyframes = vec![
+            opencut_core::TransformKeyframe { frame: 0, prop: "volume".into(), value: 0.0, easing: "linear".into() },
+            opencut_core::TransformKeyframe { frame: 30, prop: "volume".into(), value: 1.0, easing: "linear".into() },
+        ];
+        tl.items.push(c);
+        let mut map = HashMap::new();
+        map.insert(
+            "asset_a".to_string(),
+            DecodedAudioSource {
+                sample_rate: 48_000,
+                channels: 2,
+                interleaved: vec![0.5_f32; 48_000 * 2 * 2],
+                src_offset_frames: 0,
+                extra_spans: Vec::new(),
+                kept_segments: None,
+            },
+        );
+        let mixed = mix_timeline_window(&tl, &map, 0, 60, &AudioEngineSpec::default());
+        let at = |frame: usize| mixed[frame * 1600 * 2];
+        assert!(at(1).abs() < 0.05, "开头接近静音: {}", at(1));
+        assert!((at(15) - 0.25).abs() < 0.03, "第 15 帧约 0.5 × 0.5: {}", at(15));
+        assert!((at(45) - 0.5).abs() < 0.03, "关键帧之后保持 1.0: {}", at(45));
     }
 
     fn clip(id: &str, start: i64, dur: i64, src_in: i64) -> TimelineItem {

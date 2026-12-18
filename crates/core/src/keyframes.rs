@@ -3,11 +3,11 @@
 //! 关键帧按属性独立记录，帧号相对片段开头；无关键帧的属性取 `ClipTransform` 的静态值。
 //! 导出 / wgpu 精绘 / 前端 DOM 预览共用同一套求值规则（前端 `editor/keyframes.ts` 为镜像实现）。
 
-use crate::ClipTransform;
+use crate::{ClipFilters, ClipTransform, TimelineItem};
 use serde::{Deserialize, Serialize};
 
-/// 可动画的属性
-pub const KEYFRAME_PROPS: &[&str] = &["x", "y", "scale", "rotation", "opacity"];
+/// 可动画的属性（画面变换 + 调色 + 音量；关键帧统一存放在 `ClipTransform.keyframes`）
+pub const KEYFRAME_PROPS: &[&str] = &["x", "y", "scale", "rotation", "opacity", "brightness", "contrast", "saturation", "volume"];
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
@@ -17,7 +17,7 @@ pub struct TransformKeyframe {
     /// x | y | scale（等比，同时作用于 scaleX / scaleY）| rotation | opacity
     pub prop: String,
     pub value: f32,
-    /// 从本关键帧到下一关键帧的缓动：linear | ease | ease-out | hold
+    /// 从本关键帧到下一关键帧的缓动：linear | ease | ease-out | hold | cubic-bezier(x1,y1,x2,y2)
     #[serde(default = "default_easing")]
     pub easing: String,
 }
@@ -26,13 +26,91 @@ fn default_easing() -> String {
     "ease".into()
 }
 
+/// 解析 `cubic-bezier(x1,y1,x2,y2)`（x 限制在 0~1）
+pub fn parse_cubic_bezier(kind: &str) -> Option<[f32; 4]> {
+    let inner = kind.trim().strip_prefix("cubic-bezier(")?.strip_suffix(')')?;
+    let v: Vec<f32> = inner.split(',').filter_map(|x| x.trim().parse().ok()).collect();
+    (v.len() == 4).then(|| [v[0].clamp(0.0, 1.0), v[1], v[2].clamp(0.0, 1.0), v[3]])
+}
+
+/// 三次贝塞尔缓动（与 CSS 一致）：先按 x 二分求参数，再取 y
+fn cubic_bezier(p: [f32; 4], x: f32) -> f32 {
+    let bez = |a: f32, b: f32, t: f32| {
+        let u = 1.0 - t;
+        3.0 * u * u * t * a + 3.0 * u * t * t * b + t * t * t
+    };
+    let (mut lo, mut hi) = (0.0_f32, 1.0_f32);
+    for _ in 0..30 {
+        let mid = (lo + hi) / 2.0;
+        if bez(p[0], p[2], mid) < x {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    bez(p[1], p[3], (lo + hi) / 2.0)
+}
+
 fn ease(kind: &str, t: f32) -> f32 {
     let t = t.clamp(0.0, 1.0);
     match kind {
         "linear" => t,
         "hold" => 0.0,
         "ease-out" => 1.0 - (1.0 - t) * (1.0 - t),
+        k if k.starts_with("cubic-bezier(") => parse_cubic_bezier(k).map_or(t, |p| cubic_bezier(p, t)),
         _ => t * t * (3.0 - 2.0 * t),
+    }
+}
+
+impl ClipFilters {
+    /// 片段内第 `local_frame` 帧的调色（亮度 / 对比度 / 饱和度可打关键帧）
+    pub fn at(&self, keys: &[TransformKeyframe], local_frame: f32) -> ClipFilters {
+        let mut out = self.clone();
+        if keys.is_empty() {
+            return out;
+        }
+        if let Some(v) = eval_prop(keys, "brightness", local_frame) {
+            out.brightness = v.max(0.0);
+        }
+        if let Some(v) = eval_prop(keys, "contrast", local_frame) {
+            out.contrast = v.max(0.0);
+        }
+        if let Some(v) = eval_prop(keys, "saturation", local_frame) {
+            out.saturation = v.max(0.0);
+        }
+        out
+    }
+}
+
+/// 预先排好序的音量关键帧：混音时逐采样求值，避免每个采样都重新筛选排序
+pub struct VolumeEnvelope {
+    keys: Vec<TransformKeyframe>,
+    base: f32,
+}
+
+impl VolumeEnvelope {
+    pub fn new(item: &TimelineItem) -> Self {
+        let mut keys: Vec<TransformKeyframe> =
+            item.transform.keyframes.iter().filter(|k| k.prop == "volume").cloned().collect();
+        keys.sort_by_key(|k| k.frame);
+        Self { keys, base: item.volume }
+    }
+
+    pub fn is_animated(&self) -> bool {
+        !self.keys.is_empty()
+    }
+
+    /// 片段内第 `local_frame`（可为小数）帧的音量
+    pub fn at(&self, local_frame: f32) -> f32 {
+        if self.keys.is_empty() {
+            return self.base;
+        }
+        eval_prop(&self.keys, "volume", local_frame).unwrap_or(self.base).max(0.0)
+    }
+
+    /// 整个片段可能出现的最大音量（判断是否完全静音）
+    pub fn max(&self) -> f32 {
+        self.keys.iter().map(|k| k.value).fold(self.base, f32::max)
     }
 }
 
@@ -193,6 +271,23 @@ pub fn apply_zoom_preset(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cubic_bezier_easing_and_filter_keyframes() {
+        assert_eq!(parse_cubic_bezier("cubic-bezier(0.42, 0, 0.58, 1)"), Some([0.42, 0.0, 0.58, 1.0]));
+        assert!(parse_cubic_bezier("cubic-bezier(1,2)").is_none());
+        // 线性贝塞尔 = 线性
+        assert!((ease("cubic-bezier(0,0,1,1)", 0.3) - 0.3).abs() < 1e-3);
+        // ease-in（0.42,0,1,1）前段慢
+        assert!(ease("cubic-bezier(0.42,0,1,1)", 0.25) < 0.1);
+        let keys = vec![
+            TransformKeyframe { frame: 0, prop: "brightness".into(), value: 1.0, easing: "linear".into() },
+            TransformKeyframe { frame: 10, prop: "brightness".into(), value: 2.0, easing: "linear".into() },
+        ];
+        let f = ClipFilters { brightness: 1.0, contrast: 1.0, saturation: 1.0, blur: 0.0, lut_path: None, lut_strength: 1.0 };
+        assert!((f.at(&keys, 5.0).brightness - 1.5).abs() < 1e-4);
+        assert_eq!(f.at(&keys, 5.0).contrast, 1.0, "没有关键帧的属性保持静态值");
+    }
 
     #[test]
     fn keyframes_interpolate_with_easing_and_hold_ends() {

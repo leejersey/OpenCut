@@ -9,6 +9,6 @@ pub mod project;
 pub mod srt;
 
 pub use captions::{caption_preset, parse_hex_color, CaptionStyle, CAPTION_PRESETS};
-pub use keyframes::{apply_zoom_preset, TransformKeyframe, KEYFRAME_PROPS, ZOOM_PRESETS};
+pub use keyframes::{apply_zoom_preset, TransformKeyframe, VolumeEnvelope, KEYFRAME_PROPS, ZOOM_PRESETS};
 pub use project::*;
 pub use srt::{format_srt, parse_srt, CaptionCue};

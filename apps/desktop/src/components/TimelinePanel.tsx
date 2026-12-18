@@ -3,7 +3,7 @@ import { resolveTransitions, transitionLabel } from "../editor/transitions";
 import { defaultTrackKindForClip, isClipCompatibleWithTrack } from "../editor/reducer";
 import type { EditorToolMode } from "../editor/shortcuts";
 import { usePlayheadFrame, type PlayheadStore } from "../editor/playheadStore";
-import { keyframeFrames, moveKeyframesAt } from "../editor/keyframes";
+import { keyframeFrames, moveKeyframeFrames } from "../editor/keyframes";
 import {
   rangeIntersects,
   rulerStepSec,
@@ -342,7 +342,9 @@ export const TimelinePanel = memo(function TimelinePanel({
   const [contextMenu, setContextMenu] = useState<ContextMenuState | null>(null);
   const [assetPreview, setAssetPreview] = useState<AssetDropPreview | null>(null);
   // 拖动片段上的关键帧菱形（松手才提交）
-  const [kfDrag, setKfDrag] = useState<{ itemId: string; from: number; to: number } | null>(null);
+  const [kfDrag, setKfDrag] = useState<{ itemId: string; frames: Set<number>; delta: number } | null>(null);
+  // 选中的关键帧（⇧ / ⌘ 点击加选），键为 `片段ID:帧`
+  const [kfSel, setKfSel] = useState<Set<string>>(new Set());
 
   const tracksContainerRef = useRef<HTMLDivElement | null>(null);
   const trackHeadersRef = useRef<HTMLDivElement | null>(null);
@@ -1568,34 +1570,55 @@ export const TimelinePanel = memo(function TimelinePanel({
 
                         {item.transform.keyframes?.length
                           ? keyframeFrames(item.transform).map((f) => {
-                              const shown = kfDrag && kfDrag.itemId === item.id && kfDrag.from === f ? kfDrag.to : f;
+                              const dragging = kfDrag && kfDrag.itemId === item.id && kfDrag.frames.has(f);
+                              const shown = dragging ? f + kfDrag.delta : f;
+                              const selKey = `${item.id}:${f}`;
                               return (
                                 <span
                                   key={f}
-                                  className="clip-kf"
+                                  className={`clip-kf${kfSel.has(selKey) ? " selected" : ""}`}
                                   style={{ left: `${shown * pxPerFrame}px` }}
-                                  title="关键帧：点击跳转，拖动调整时间"
+                                  title="关键帧：点击跳转，拖动调整时间；⇧ / ⌘ 点击多选后一起拖动"
                                   onPointerDown={(e) => {
                                     if (e.button !== 0) return;
                                     e.stopPropagation();
+                                    const additive = e.shiftKey || e.metaKey || e.ctrlKey;
+                                    let sel = kfSel;
+                                    if (additive) {
+                                      sel = new Set(kfSel);
+                                      if (sel.has(selKey)) sel.delete(selKey);
+                                      else sel.add(selKey);
+                                    } else if (!kfSel.has(selKey)) {
+                                      sel = new Set([selKey]);
+                                    }
+                                    setKfSel(sel);
+                                    // 一起拖动同一片段里选中的关键帧
+                                    const frames = new Set(
+                                      Array.from(sel)
+                                        .filter((k) => k.startsWith(`${item.id}:`))
+                                        .map((k) => Number(k.slice(item.id.length + 1)))
+                                    );
+                                    if (!frames.has(f)) return;
                                     const startX = e.clientX;
-                                    let to = f;
+                                    let delta = 0;
                                     const onMove = (ev: PointerEvent) => {
-                                      to = Math.max(
-                                        0,
-                                        Math.min(item.durationInFrames - 1, f + Math.round((ev.clientX - startX) / pxPerFrame))
-                                      );
-                                      setKfDrag({ itemId: item.id, from: f, to });
+                                      delta = moveKeyframeFrames(
+                                        item.transform,
+                                        Array.from(frames),
+                                        Math.round((ev.clientX - startX) / pxPerFrame),
+                                        item.durationInFrames
+                                      ).delta;
+                                      setKfDrag({ itemId: item.id, frames, delta });
                                     };
                                     const onUp = () => {
                                       window.removeEventListener("pointermove", onMove);
                                       window.removeEventListener("pointerup", onUp);
                                       setKfDrag(null);
-                                      if (to !== f) {
-                                        onUpdateItem(item.id, {
-                                          transform: moveKeyframesAt(item.transform, f, to, item.durationInFrames),
-                                        });
-                                      } else {
+                                      if (delta !== 0) {
+                                        const moved = moveKeyframeFrames(item.transform, Array.from(frames), delta, item.durationInFrames);
+                                        onUpdateItem(item.id, { transform: moved.transform });
+                                        setKfSel(new Set(Array.from(frames).map((fr) => `${item.id}:${fr + moved.delta}`)));
+                                      } else if (!additive) {
                                         onSeekFrame(item.startFrame + f);
                                       }
                                     };

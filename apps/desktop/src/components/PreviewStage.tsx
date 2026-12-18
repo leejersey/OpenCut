@@ -9,7 +9,7 @@ import {
   type MutableRefObject,
 } from "react";
 import { captionCss, captionStyleOf } from "../editor/captions";
-import { evalTransform, setPropValue, valueAt } from "../editor/keyframes";
+import { evalFilters, evalTransform, setPropValue, valueAt } from "../editor/keyframes";
 import { resolveTransitions } from "../editor/transitions";
 import { PreviewAudioEngine } from "../audio/previewAudioEngine";
 import {
@@ -580,9 +580,11 @@ export const PreviewStage = memo(function PreviewStage({
             return [t.x.toFixed(2), t.y.toFixed(2), t.scaleX.toFixed(4), t.scaleY.toFixed(4), t.rotation, t.opacity];
           })(),
           Math.round(fadeFactor * 100),
-          item.filters.brightness,
-          item.filters.contrast,
-          item.filters.saturation,
+          ...(() => {
+            // 调色关键帧同样逐帧求值
+            const f = evalFilters(item, Math.max(0, localFrames));
+            return [f.brightness.toFixed(3), f.contrast.toFixed(3), f.saturation.toFixed(3)];
+          })(),
           item.filters.blur,
           item.filters.lutPath ?? "",
           item.filters.lutStrength ?? 1,
@@ -986,8 +988,8 @@ export const PreviewStage = memo(function PreviewStage({
     const originY = e.clientY;
     // 有关键帧动画时以播放头处的实际值为起点，并在播放头处自动打点
     const local = Math.max(0, Math.min(item.durationInFrames - 1, playheadFrame - item.startFrame));
-    const baseTx = valueAt(item.transform, "x", local);
-    const baseTy = valueAt(item.transform, "y", local);
+    const baseTx = valueAt(item, "x", local);
+    const baseTy = valueAt(item, "y", local);
     let rafId = 0;
     let latestEv: PointerEvent | null = null;
 
@@ -1001,9 +1003,9 @@ export const PreviewStage = memo(function PreviewStage({
       let nextY = Math.max(-100, Math.min(100, baseTy + dyPct));
       if (Math.abs(nextX) < 1.5) nextX = 0;
       if (Math.abs(nextY) < 1.5) nextY = 0;
-      const withX = setPropValue(item.transform, "x", Math.round(nextX * 10) / 10, local);
+      const withX = setPropValue(item, "x", Math.round(nextX * 10) / 10, local);
       onUpdateItem(item.id, {
-        transform: setPropValue(withX, "y", Math.round(nextY * 10) / 10, local),
+        transform: setPropValue(withX, "y", Math.round(nextY * 10) / 10, local).transform,
       });
     };
 
@@ -1033,10 +1035,10 @@ export const PreviewStage = memo(function PreviewStage({
     onBeginGesture();
 
     const local = Math.max(0, Math.min(item.durationInFrames - 1, playheadFrame - item.startFrame));
-    const cx = rect.left + rect.width * (0.5 + valueAt(item.transform, "x", local) / 100);
-    const cy = rect.top + rect.height * (0.5 + valueAt(item.transform, "y", local) / 100);
+    const cx = rect.left + rect.width * (0.5 + valueAt(item, "x", local) / 100);
+    const cy = rect.top + rect.height * (0.5 + valueAt(item, "y", local) / 100);
     const baseDist = Math.max(12, Math.hypot(e.clientX - cx, e.clientY - cy));
-    const baseScale = valueAt(item.transform, "scale", local);
+    const baseScale = valueAt(item, "scale", local);
     let rafId = 0;
     let latestEv: PointerEvent | null = null;
 
@@ -1050,7 +1052,7 @@ export const PreviewStage = memo(function PreviewStage({
         Math.min(3.5, Math.round(baseScale * (curDist / baseDist) * 100) / 100)
       );
       onUpdateItem(item.id, {
-        transform: setPropValue(item.transform, "scale", nextScale, local),
+        transform: setPropValue(item, "scale", nextScale, local).transform,
       });
     };
 
@@ -1092,11 +1094,9 @@ export const PreviewStage = memo(function PreviewStage({
       tr.scaleX !== 1 ||
       tr.scaleY !== 1 ||
       tr.rotation !== 0;
-    const hasFilter =
-      item.filters.brightness !== 1 ||
-      item.filters.contrast !== 1 ||
-      item.filters.saturation !== 1 ||
-      item.filters.blur !== 0;
+    // 亮度 / 对比度 / 饱和度关键帧按当前帧求值
+    const fl = evalFilters(item, Math.max(0, localFrames));
+    const hasFilter = fl.brightness !== 1 || fl.contrast !== 1 || fl.saturation !== 1 || fl.blur !== 0;
 
     // 默认无滤镜/无变换时不挂载 CSS filter/transform，确保 WKWebView 走零拷贝硬件直通图层
     return {
@@ -1108,10 +1108,8 @@ export const PreviewStage = memo(function PreviewStage({
       ...(finalOpacity < 0.999 ? { opacity: finalOpacity } : {}),
       ...(hasFilter
         ? {
-            filter: `brightness(${item.filters.brightness}) contrast(${item.filters.contrast}) saturate(${item.filters.saturation}) blur(${
-              canvasDisplayWidth > 0
-                ? (item.filters.blur * canvasDisplayWidth) / Math.max(1, timeline.width)
-                : item.filters.blur
+            filter: `brightness(${fl.brightness}) contrast(${fl.contrast}) saturate(${fl.saturation}) blur(${
+              canvasDisplayWidth > 0 ? (fl.blur * canvasDisplayWidth) / Math.max(1, timeline.width) : fl.blur
             }px)`,
           }
         : {}),
