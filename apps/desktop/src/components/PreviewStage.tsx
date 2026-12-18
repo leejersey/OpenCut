@@ -8,6 +8,7 @@ import {
   useState,
   type MutableRefObject,
 } from "react";
+import { captionCss, captionStyleOf } from "../editor/captions";
 import { evalTransform } from "../editor/keyframes";
 import { resolveTransitions } from "../editor/transitions";
 import { PreviewAudioEngine } from "../audio/previewAudioEngine";
@@ -326,6 +327,8 @@ export const PreviewStage = memo(function PreviewStage({
     isTauriRuntime() &&
     !effectiveUseGpu &&
     (activeTransitions.length > 0 ||
+      // 暂停在有字幕的画面上：显示精绘帧，所见即导出
+      (!isPlaying && activeItems.some((i) => i.kind === "text" && i.trackId === "C1")) ||
       visualLayers.some((i) => Boolean(i.filters.lutPath) && (i.filters.lutStrength ?? 1) > 0.001));
   // 精绘帧落后播放头太多时（播放中渲染跟不上）先显示底层视频，避免画面冻住
   const showGpuOverlay =
@@ -1233,7 +1236,19 @@ export const PreviewStage = memo(function PreviewStage({
           {!(effectiveUseGpu && gpuFrame) &&
             !showGpuOverlay &&
             textOverlays.map((item) => (
-              <div key={item.id} className="preview-text-overlay" style={mediaStyle(item)}>
+              <div
+                key={item.id}
+                className="preview-text-overlay"
+                style={
+                  item.trackId === "C1"
+                    ? {
+                        // C1 字幕按时间轴字幕样式绘制（字号按画布实际高度换算，与导出一致）
+                        ...captionCss(captionStyleOf(timeline), canvasDisplayWidth * (timeline.height / Math.max(1, timeline.width))),
+                        opacity: mediaStyle(item).opacity ?? 1,
+                      }
+                    : mediaStyle(item)
+                }
+              >
                 {item.text || item.label || "文字层"}
               </div>
             ))}

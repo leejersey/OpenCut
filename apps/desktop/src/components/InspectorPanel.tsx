@@ -1,6 +1,7 @@
+import { CAPTION_PRESETS } from "../editor/captions";
 import { ZOOM_PRESETS } from "../editor/keyframes";
 import { TRANSITION_OPTIONS } from "../editor/transitions";
-import type { TimelineItem } from "../editor/types";
+import type { CaptionStyle, TimelineItem } from "../editor/types";
 
 interface InspectorPanelProps {
   item: TimelineItem | null;
@@ -20,6 +21,10 @@ interface InspectorPanelProps {
   onSetTransition?: (itemId: string, kind: string | null, durationInFrames: number) => void;
   onPickLut?: () => Promise<string | null>;
   onApplyZoom?: (itemId: string, preset: string) => void;
+  /** 时间轴字幕样式（选中 C1 字幕时编辑，作用于全部字幕） */
+  captionStyle?: CaptionStyle;
+  onSetCaptionStyle?: (preset: string | null, patch?: Partial<CaptionStyle>) => void;
+  onAutoPlaceCaptions?: () => void;
 }
 
 export function InspectorPanel({
@@ -38,6 +43,9 @@ export function InspectorPanel({
   onSetTransition,
   onPickLut,
   onApplyZoom,
+  captionStyle,
+  onSetCaptionStyle,
+  onAutoPlaceCaptions,
 }: InspectorPanelProps) {
   if (!item) {
     return (
@@ -385,6 +393,110 @@ export function InspectorPanel({
               </div>
             )}
           </>
+        )}
+
+        {item.kind === "text" && item.trackId === "C1" && captionStyle && onSetCaptionStyle && (
+          <div className="field-section">
+            <h3>字幕样式（作用于全部字幕）</h3>
+            <label className="slider-row">
+              <span>预设</span>
+              <select
+                className="quality-select"
+                value={captionStyle.preset}
+                onChange={(e) => onSetCaptionStyle(e.target.value)}
+              >
+                {CAPTION_PRESETS.map((p) => (
+                  <option key={p.value} value={p.value}>
+                    {p.label}
+                  </option>
+                ))}
+              </select>
+            </label>
+            <label className="slider-row">
+              <span>字号 ({(captionStyle.fontScale * 100).toFixed(1)}% 画面高)</span>
+              <input
+                type="range"
+                min={0.03}
+                max={0.1}
+                step={0.002}
+                value={captionStyle.fontScale}
+                onPointerDown={onBeginGesture}
+                onPointerUp={onEndGesture}
+                onChange={(e) => onSetCaptionStyle(null, { fontScale: Number(e.target.value) })}
+              />
+            </label>
+            <label className="slider-row">
+              <span>垂直位置 ({Math.round(captionStyle.positionY * 100)}%)</span>
+              <input
+                type="range"
+                min={0.1}
+                max={0.95}
+                step={0.01}
+                value={captionStyle.positionY}
+                onPointerDown={onBeginGesture}
+                onPointerUp={onEndGesture}
+                onChange={(e) => onSetCaptionStyle(null, { positionY: Number(e.target.value) })}
+              />
+            </label>
+            <label className="slider-row">
+              <span>描边 ({Math.round(captionStyle.strokeWidth * 100)}%)</span>
+              <input
+                type="range"
+                min={0}
+                max={0.25}
+                step={0.01}
+                value={captionStyle.strokeWidth}
+                onPointerDown={onBeginGesture}
+                onPointerUp={onEndGesture}
+                onChange={(e) => onSetCaptionStyle(null, { strokeWidth: Number(e.target.value) })}
+              />
+            </label>
+            <div className="caption-color-row">
+              <label>
+                文字
+                <input
+                  type="color"
+                  value={captionStyle.color.slice(0, 7)}
+                  onChange={(e) => onSetCaptionStyle(null, { color: e.target.value.toUpperCase() })}
+                />
+              </label>
+              <label>
+                描边
+                <input
+                  type="color"
+                  value={captionStyle.strokeColor.slice(0, 7)}
+                  onChange={(e) => onSetCaptionStyle(null, { strokeColor: e.target.value.toUpperCase() })}
+                />
+              </label>
+              <label>
+                <input
+                  type="checkbox"
+                  checked={Boolean(captionStyle.background)}
+                  onChange={(e) =>
+                    onSetCaptionStyle(null, { background: e.target.checked ? "#080A10B2" : null })
+                  }
+                />
+                底框
+              </label>
+              <label>
+                <input
+                  type="checkbox"
+                  checked={captionStyle.bold}
+                  onChange={(e) => onSetCaptionStyle(null, { bold: e.target.checked })}
+                />
+                加粗
+              </label>
+            </div>
+            {onAutoPlaceCaptions && (
+              <button
+                className="btn-xs caption-face-btn"
+                onClick={onAutoPlaceCaptions}
+                title="抽样渲染最终画面并用 macOS Vision 检测人脸，把字幕移到不压脸的统一高度（可 ⌘Z 撤回）"
+              >
+                🙂 自动避开人脸
+              </button>
+            )}
+          </div>
         )}
 
         {(item.kind === "video" || item.kind === "audio") && (

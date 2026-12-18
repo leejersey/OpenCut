@@ -309,3 +309,15 @@ test("zoom.jumpCuts alternates punch-in only across real jump cuts", () => {
   const scale = (id: string) => getActiveTimeline(draft.doc).items.find((i) => i.id === id)!.transform.scaleX;
   assert.deepEqual(ids.map((id) => Number(scale(id).toFixed(2))), [1, 1, 1.12, 1]);
 });
+
+test("captionStyle.set applies presets and patches, defaulting to boxed", async () => {
+  const { captionStyleOf } = await import("./captions.ts");
+  const draft = makeDraft(createLocalProjectDoc("测试字幕样式"));
+  assert.equal(captionStyleOf(getActiveTimeline(draft.doc)).preset, "boxed");
+  draft.dispatch({ type: "captionStyle.set", preset: "bold-yellow" });
+  draft.dispatch({ type: "captionStyle.set", patch: { positionY: 0.7 } });
+  const style = captionStyleOf(getActiveTimeline(draft.doc));
+  assert.equal(style.color, "#FFD400");
+  assert.equal(style.positionY, 0.7);
+  assert.equal(style.strokeWidth, 0.14);
+});

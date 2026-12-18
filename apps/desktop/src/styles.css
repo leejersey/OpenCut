@@ -2476,3 +2476,24 @@ body,
   gap: 6px;
   margin-bottom: 4px;
 }
+
+/* 属性面板字幕颜色 / 开关行 */
+.caption-color-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+  align-items: center;
+  font-size: 12px;
+}
+.caption-color-row input[type="color"] {
+  width: 28px;
+  height: 20px;
+  padding: 0;
+  border: none;
+  background: none;
+  vertical-align: middle;
+  margin-left: 4px;
+}
+.caption-face-btn {
+  margin-top: 8px;
+}

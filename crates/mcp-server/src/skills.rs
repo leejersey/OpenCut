@@ -63,6 +63,7 @@ const BUILTIN_SKILLS: &[BuiltinSkill] = &[
    - 重剪会重建口播片段并清除旧转场与缩放动画，所以这些包装要在剪辑定稿后再加。
    - 需要统一色调时用 `update_clip({ itemId, lutPath, lutStrength })` 套 `.cube` LUT，强度一般 0.6~0.9。
    - 用户提供了背景音乐时用 `add_background_music({ assetId })`：自动铺满、循环、首尾淡化并开启自动闪避（人声出现时压低 12dB）；不要手动把音乐压到很小的固定音量。
+   - 字幕：用 `set_caption_style` 选预设（竖屏短视频常用 `big-center`，横屏口播常用 `clean` / `boxed`），再调用 `auto_place_captions()` 让字幕避开人脸（画中画 / 摄像头小窗也会被检测）。
    - **最后一步**调用 `normalize_loudness()`：人声统一到 -16 LUFS、背景音乐到 -28 LUFS，避免成片忽大忽小或人声被音乐盖住。
 6. **改完必须自查（最多 3 轮修复）**：
    - `validate_timeline`，重点看 `audioCutStats` 与 `issues`：

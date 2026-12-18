@@ -110,6 +110,9 @@ pub struct Timeline {
     pub items: Vec<TimelineItem>,
     #[serde(default)]
     pub transitions: Vec<TransitionItem>,
+    /// C1 字幕轨的字幕样式
+    #[serde(default)]
+    pub caption_style: crate::captions::CaptionStyle,
     #[serde(default)]
     pub markers: Vec<MarkerItem>,
     #[serde(default)]
@@ -146,6 +149,7 @@ impl Timeline {
             tracks,
             items: Vec::new(),
             transitions: Vec::new(),
+            caption_style: crate::captions::CaptionStyle::default(),
             markers: Vec::new(),
             captions_hidden: false,
             selected_id: None,

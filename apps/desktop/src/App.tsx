@@ -24,6 +24,7 @@ import {
   type DraggingAssetState,
 } from "./components/TimelinePanel";
 import { buildClipFromAsset, buildTextClip } from "./editor/commands";
+import { captionStyleOf } from "./editor/captions";
 import { docContentChanged } from "./editor/docIdentity";
 import { findNextAdjacent } from "./editor/transitions";
 import { createPlayheadStore, WithPlayhead } from "./editor/playheadStore";
@@ -846,6 +847,31 @@ export function App() {
     }
   }, [doc.id, flushSaveNow]);
 
+  const handleAutoPlaceCaptions = useCallback(async () => {
+    try {
+      await flushSaveNow();
+      setStatusMessage("正在抽样画面检测人脸…");
+      const raw = await desktopBridge.runProjectTool(doc.id, "auto_place_captions");
+      if (!raw) return;
+      const res = JSON.parse(raw) as {
+        changed?: boolean;
+        positionY?: number;
+        conflictsBefore?: number;
+        conflictsAfter?: number;
+        framesWithFaces?: number;
+      };
+      setStatusMessage(
+        res.framesWithFaces === 0
+          ? "抽样画面中未检测到人脸，字幕位置保持不变"
+          : res.changed
+            ? `字幕已移到 ${Math.round((res.positionY ?? 0) * 100)}% 高度，压脸处 ${res.conflictsBefore} → ${res.conflictsAfter}（⌘Z 可撤回）`
+            : `当前字幕位置已不压脸（冲突 ${res.conflictsAfter ?? 0} 处）`
+      );
+    } catch (err) {
+      setStatusMessage(`字幕避脸失败: ${String(err)}`);
+    }
+  }, [doc.id, flushSaveNow]);
+
   const handleRefineCuts = useCallback(async () => {
     try {
       await flushSaveNow();
@@ -1280,6 +1306,11 @@ export function App() {
                   }
                   onPickLut={() => desktopBridge.pickLutFile()}
                   onApplyZoom={(itemId, preset) => dispatch({ type: "zoom.apply", itemIds: [itemId], preset })}
+                  captionStyle={captionStyleOf(timeline)}
+                  onAutoPlaceCaptions={handleAutoPlaceCaptions}
+                  onSetCaptionStyle={(preset, patch) =>
+                    dispatch({ type: "captionStyle.set", preset: preset ?? undefined, patch })
+                  }
                   playheadFrame={frame}
                   onBeginGesture={() => dispatch({ type: "history.beginGesture" })}
                   onEndGesture={() => dispatch({ type: "history.endGesture" })}

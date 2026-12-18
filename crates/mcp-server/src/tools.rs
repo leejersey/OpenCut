@@ -274,6 +274,33 @@ pub fn tool_definitions() -> Value {
             }
         },
         {
+            "name": "set_caption_style",
+            "description": "设置 C1 字幕轨的字幕样式（作用于全部字幕，预览与导出一致）。preset: clean(简洁描边) | boxed(底框) | bold-yellow(醒目黄字) | minimal(极简) | big-center(短视频大字，位置偏上避开平台按钮区)；可在预设基础上微调其余字段。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "preset": { "type": "string" },
+                    "fontScale": { "type": "number", "description": "字号占画面高度比例，0.03~0.1，默认 0.058" },
+                    "positionY": { "type": "number", "description": "字幕块垂直中心 0(顶)~1(底)，默认 0.86" },
+                    "color": { "type": "string", "description": "文字颜色 #RRGGBB" },
+                    "strokeColor": { "type": "string", "description": "描边颜色 #RRGGBB" },
+                    "strokeWidth": { "type": "number", "description": "描边粗细占字号比例，0~0.25" },
+                    "background": { "type": ["string", "null"], "description": "背景框颜色 #RRGGBBAA，null 为无底框" },
+                    "bold": { "type": "boolean" }
+                }
+            }
+        },
+        {
+            "name": "auto_place_captions",
+            "description": "字幕自动避开人脸：在时间轴上按字幕位置抽样渲染最终画面（含画中画 / 缩放），用 macOS Vision 检测人脸，为 C1 字幕选一个绝大多数时刻都不压脸的统一高度（优先靠下，必要时移到画面上方）。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "samples": { "type": "integer", "description": "抽样字幕数，默认 24（越多越准、越慢）" }
+                }
+            }
+        },
+        {
             "name": "normalize_loudness",
             "description": "响度标准化（EBU R128）：测量每个素材的整体响度并自动设置片段音量——人声轨到 speechLufs（默认 -16 LUFS，短视频平台常用），开启闪避的背景音乐轨到 musicLufs（默认 -28 LUFS）。每个素材只测一次并缓存。",
             "inputSchema": {
@@ -1600,6 +1627,160 @@ fn dispatch_tool(state: &McpServerState, name: &str, args: &Value) -> Result<Val
                 obj.insert("projectRevision".into(), json!(saved.revision));
             }
             Ok(text_result(res))
+        }
+
+        "set_caption_style" => {
+            let mut doc = load_target_doc(state)?;
+            let expected = doc.revision;
+            let active_id = doc.active_timeline_id.clone();
+            let tl = doc
+                .timelines
+                .iter_mut()
+                .find(|t| t.id == active_id)
+                .ok_or_else(|| "未找到活跃时间轴".to_string())?;
+            let mut style = match args["preset"].as_str() {
+                Some(p) => opencut_core::caption_preset(p).ok_or_else(|| {
+                    format!("不支持的字幕预设 {p}，可选: {}", opencut_core::CAPTION_PRESETS.join(" / "))
+                })?,
+                None => tl.caption_style.clone(),
+            };
+            if let Some(v) = args["fontScale"].as_f64() {
+                style.font_scale = (v as f32).clamp(0.02, 0.2);
+            }
+            if let Some(v) = args["positionY"].as_f64() {
+                style.position_y = (v as f32).clamp(0.0, 1.0);
+            }
+            if let Some(v) = args["strokeWidth"].as_f64() {
+                style.stroke_width = (v as f32).clamp(0.0, 0.3);
+            }
+            for (key, slot) in [("color", &mut style.color), ("strokeColor", &mut style.stroke_color)] {
+                if let Some(v) = args[key].as_str() {
+                    if opencut_core::parse_hex_color(v).is_none() {
+                        return Err(format!("{key} 颜色格式应为 #RRGGBB 或 #RRGGBBAA: {v}"));
+                    }
+                    *slot = v.to_string();
+                }
+            }
+            if let Some(v) = args.get("background") {
+                style.background = match v.as_str() {
+                    Some(c) if opencut_core::parse_hex_color(c).is_some() => Some(c.to_string()),
+                    Some(c) => return Err(format!("background 颜色格式错误: {c}")),
+                    None => None,
+                };
+            }
+            if let Some(v) = args["bold"].as_bool() {
+                style.bold = v;
+            }
+            tl.caption_style = style.clone();
+            let saved = save_and_notify(state, doc, expected)?;
+            Ok(text_result(json!({ "changed": true, "captionStyle": style, "projectRevision": saved.revision })))
+        }
+
+        "auto_place_captions" => {
+            let samples = args["samples"].as_u64().unwrap_or(24).clamp(4, 80) as usize;
+            let mut doc = load_target_doc(state)?;
+            let expected = doc.revision;
+            let active_id = doc.active_timeline_id.clone();
+            let tl = doc
+                .timelines
+                .iter()
+                .find(|t| t.id == active_id)
+                .ok_or_else(|| "未找到活跃时间轴".to_string())?
+                .clone();
+            let mut captions: Vec<&TimelineItem> = tl
+                .items
+                .iter()
+                .filter(|i| i.track_id == "C1" && i.kind == ClipKind::Text && !i.disabled)
+                .collect();
+            if captions.is_empty() {
+                return Err("时间轴上没有 C1 字幕".into());
+            }
+            captions.sort_by_key(|c| c.start_frame);
+            let step = (captions.len() as f64 / samples as f64).max(1.0);
+            let picked: Vec<&TimelineItem> = (0..samples.min(captions.len()))
+                .map(|k| captions[((k as f64 * step) as usize).min(captions.len() - 1)])
+                .collect();
+
+            // 渲染去掉字幕后的最终画面（小尺寸即可）并检测人脸
+            let aspect = tl.height.max(1) as f64 / tl.width.max(1) as f64;
+            let (rw, rh) = (640_u32, ((640.0 * aspect / 2.0).round() as u32 * 2).max(2));
+            let mut no_caps = doc.clone();
+            if let Some(t) = no_caps.timelines.iter_mut().find(|t| t.id == active_id) {
+                t.items.retain(|i| i.track_id != "C1");
+            }
+            let frames: Vec<opencut_media_io::RgbaFrame> = {
+                let mut guard = state.compositor.lock().map_err(|_| "GPU 合成器锁异常".to_string())?;
+                if guard.is_none() {
+                    *guard = Some(GpuCompositor::new().map_err(|e| e.to_string())?);
+                }
+                let comp = guard.as_mut().expect("compositor initialized");
+                picked
+                    .iter()
+                    .map(|c| comp.render_timeline_frame(&no_caps, c.start_frame + c.duration_in_frames / 2, rw, rh).map(|r| r.frame))
+                    .collect::<Result<_, _>>()
+                    .map_err(|e| e.to_string())?
+            };
+            let faces = opencut_media_io::detect_faces_in_frames(&frames).map_err(|e| e.to_string())?;
+            let frames_with_faces = faces.iter().filter(|f| !f.is_empty()).count();
+
+            let style = tl.caption_style.clone();
+            // 字幕框估算：宽度按字数（中文约 1 个字号宽、ASCII 约 0.55），高度按行数
+            let band = |text: &str, y: f32| -> (f32, f32, f32, f32) {
+                let units: f32 = text.chars().map(|c| if c.is_ascii() { 0.55 } else { 1.0 }).sum();
+                let est_w = (units * style.font_scale * (1.0 / aspect as f32) * 1.05 + 0.04).min(style.max_width);
+                let lines = (units * style.font_scale * (1.0 / aspect as f32) / style.max_width).ceil().clamp(1.0, 2.0);
+                let half_h = (lines * style.font_scale * 1.32 + if style.background.is_some() { style.font_scale * 0.56 } else { 0.0 }
+                    + style.stroke_width * style.font_scale * 2.0)
+                    / 2.0;
+                (0.5 - est_w / 2.0, y - half_h, 0.5 + est_w / 2.0, y + half_h)
+            };
+            let conflicts = |y: f32| -> usize {
+                picked
+                    .iter()
+                    .zip(&faces)
+                    .filter(|(c, fs)| {
+                        let (x0, y0, x1, y1) = band(c.text.as_deref().unwrap_or(""), y);
+                        fs.iter().any(|f| {
+                            let m = 0.02;
+                            f.x - m < x1 && f.x + f.w + m > x0 && f.y - m < y1 && f.y + f.h + m > y0
+                        })
+                    })
+                    .count()
+            };
+            let before = conflicts(style.position_y);
+            let mut candidates = vec![style.position_y, 0.86, 0.8, 0.74, 0.68, 0.62, 0.16, 0.1];
+            candidates.dedup();
+            let tolerance = (picked.len() as f64 * 0.1).floor() as usize;
+            let chosen = candidates
+                .iter()
+                .copied()
+                .find(|&y| conflicts(y) <= tolerance)
+                .unwrap_or_else(|| {
+                    candidates
+                        .iter()
+                        .copied()
+                        .min_by_key(|&y| conflicts(y))
+                        .unwrap_or(style.position_y)
+                });
+            let after = conflicts(chosen);
+            let changed = (chosen - style.position_y).abs() > 1e-4;
+            let mut revision = doc.revision;
+            if changed {
+                if let Some(t) = doc.timelines.iter_mut().find(|t| t.id == active_id) {
+                    t.caption_style.position_y = chosen;
+                }
+                revision = save_and_notify(state, doc, expected)?.revision;
+            }
+            Ok(text_result(json!({
+                "changed": changed,
+                "sampledCaptions": picked.len(),
+                "framesWithFaces": frames_with_faces,
+                "previousPositionY": style.position_y,
+                "positionY": chosen,
+                "conflictsBefore": before,
+                "conflictsAfter": after,
+                "projectRevision": revision,
+            })))
         }
 
         "normalize_loudness" => {

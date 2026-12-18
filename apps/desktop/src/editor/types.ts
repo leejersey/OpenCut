@@ -96,6 +96,23 @@ export interface TimelineItem {
   label?: string | null;
 }
 
+export interface CaptionStyle {
+  preset: string;
+  /** 字号 = 画面高度 × fontScale */
+  fontScale: number;
+  color: string;
+  strokeColor: string;
+  /** 外描边粗细 = 字号 × strokeWidth */
+  strokeWidth: number;
+  /** 背景框颜色（#RRGGBBAA），null 为无背景 */
+  background: string | null;
+  bold: boolean;
+  shadow: boolean;
+  /** 字幕块垂直中心（0 顶 ~ 1 底） */
+  positionY: number;
+  maxWidth: number;
+}
+
 export interface TransitionItem {
   id: string;
   type: string;
@@ -125,6 +142,8 @@ export interface Timeline {
   tracks: Record<string, TrackFlags>;
   items: TimelineItem[];
   transitions: TransitionItem[];
+  /** C1 字幕轨的字幕样式（缺省为「底框」） */
+  captionStyle?: CaptionStyle;
   markers: MarkerItem[];
   captionsHidden: boolean;
   selectedId?: string | null;

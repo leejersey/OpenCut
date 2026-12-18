@@ -2700,4 +2700,31 @@ mod tests {
         let _ = std::fs::remove_file(&speech);
         let _ = std::fs::remove_file(&music);
     }
+
+    #[test]
+    fn set_caption_style_tool_applies_preset_and_overrides() {
+        use crate::tools::handle_tool_call;
+        use crate::McpServerState;
+        use std::sync::{Arc, Mutex};
+        let (doc, store) = seed_demo_project_and_store();
+        let store = Arc::new(store);
+        let saved = store.save_project(doc, None).unwrap();
+        let (tx, _rx) = tokio::sync::broadcast::channel(4);
+        let state = McpServerState {
+            store: Arc::clone(&store),
+            compositor: Arc::new(Mutex::new(None)),
+            token: "t".into(),
+            skills_dir: std::env::temp_dir(),
+            bound_port: Arc::new(Mutex::new(0)),
+            active_project_id: Arc::new(Mutex::new(Some(saved.id.clone()))),
+            change_tx: tx,
+        };
+        let res = handle_tool_call(&state, "set_caption_style", &serde_json::json!({ "preset": "big-center", "color": "#FFD400", "background": null }));
+        assert!(res.get("isError").is_none(), "{res}");
+        let style = store.load_project(&saved.id).unwrap().unwrap().timelines[0].caption_style.clone();
+        assert_eq!((style.preset.as_str(), style.color.as_str()), ("big-center", "#FFD400"));
+        assert!((style.position_y - 0.72).abs() < 1e-6 && style.background.is_none());
+        assert!(handle_tool_call(&state, "set_caption_style", &serde_json::json!({ "color": "yellow" })).get("isError").is_some());
+        assert!(handle_tool_call(&state, "set_caption_style", &serde_json::json!({ "preset": "comic" })).get("isError").is_some());
+    }
 }

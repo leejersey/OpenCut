@@ -7,7 +7,9 @@ import {
   type TrackFlags,
   type TrackKind,
   type TransitionItem,
+  type CaptionStyle,
 } from "./types.ts";
+import { captionPreset, captionStyleOf } from "./captions.ts";
 import { applyZoomPreset, planJumpCutZoom, shiftTransform, splitTransform, ZOOM_PRESETS } from "./keyframes.ts";
 import { findNextAdjacent, pruneTransitions } from "./transitions.ts";
 
@@ -34,6 +36,8 @@ export type AtomicAction =
   | { type: "item.trimToPlayheadRight"; frame: number; ripple?: boolean }
   | { type: "item.toggleDisabled"; itemIds: string[] }
   | { type: "item.update"; itemId: string; patch: Partial<TimelineItem> }
+  /** 修改字幕样式：preset 先套预设，再叠加 patch */
+  | { type: "captionStyle.set"; preset?: string; patch?: Partial<CaptionStyle> }
   /** 对指定片段套镜头缩放预设 */
   | { type: "zoom.apply"; itemIds: string[]; preset: string; amount?: number }
   /** 口播轨跳剪处交替推近 */
@@ -83,6 +87,7 @@ export const MUTATING_ACTION_TYPES = new Set<AtomicAction["type"]>([
   "item.toggleDisabled",
   "item.update",
   "transition.set",
+  "captionStyle.set",
   "zoom.apply",
   "zoom.jumpCuts",
   "item.remove",
@@ -655,6 +660,12 @@ export function projectReduce(doc: ProjectDoc, action: AtomicAction): ProjectDoc
         const items = tl.items.slice();
         items[idx] = { ...item, ...action.patch, id: item.id };
         return { ...tl, items };
+      });
+
+    case "captionStyle.set":
+      return updateActiveTimeline(doc, (tl) => {
+        const base = action.preset ? captionPreset(action.preset) : captionStyleOf(tl);
+        return { ...tl, captionStyle: { ...base, ...(action.patch ?? {}) } };
       });
 
     case "zoom.apply":
