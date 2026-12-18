@@ -128,6 +128,8 @@ export function App() {
   const [exportSummary, setExportSummary] = useState<ExportSummary | null>(null);
   const [rightTab, setRightTab] = useState<"inspector" | "agent">("agent");
   const [pendingProposal, setPendingProposal] = useState<DraftProposal | null>(null);
+  const pendingProposalRef = useRef<DraftProposal | null>(null);
+  pendingProposalRef.current = pendingProposal;
   const [previewingDraft, setPreviewingDraft] = useState(false);
   const [transcribingAssetId, setTranscribingAssetId] = useState<string | null>(null);
   const [waveforms, setWaveforms] = useState<Record<string, number[]>>({});
@@ -343,6 +345,41 @@ export function App() {
       unlisten?.();
     };
   }, [doc.id, refreshProjectList]);
+
+  // AI 草稿会话变化：把草稿作为待审阅提案展示（预览 / 应用 / 放弃）
+  const refreshDraftProposal = useCallback(async (projectId: string) => {
+    const view = await desktopBridge.getEditSession(projectId).catch(() => null);
+    if (view && view.summary.changed) {
+      setPendingProposal({
+        id: `mcp-draft-${view.baseRevision}`,
+        title: "AI 草稿修改",
+        summary: view.summary.steps.join("；"),
+        steps: view.summary.steps,
+        actions: [],
+        baseRevision: view.baseRevision,
+        resultDoc: view.doc,
+        engine: "mcp-draft",
+      });
+    } else if (pendingProposalRef.current?.engine === "mcp-draft") {
+      // 草稿已被应用 / 放弃：撤下审阅卡片与草稿预览（不影响本地规划器的提案）
+      setPendingProposal(null);
+      setPreviewingDraft(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    if (!isTauriRuntime()) return;
+    void refreshDraftProposal(doc.id);
+    let unlisten: (() => void) | null = null;
+    listen<string>("project-draft-updated", (event) => {
+      if (event.payload === doc.id) void refreshDraftProposal(doc.id);
+    })
+      .then((fn) => {
+        unlisten = fn;
+      })
+      .catch(() => {});
+    return () => unlisten?.();
+  }, [doc.id, refreshDraftProposal]);
 
   // 监听导出进度事件
   useEffect(() => {
@@ -1092,7 +1129,19 @@ export function App() {
 
   const handleOpenMcpModal = () => handleOpenSettingsModal("mcp");
 
-  const handleApproveProposal = (proposal: DraftProposal) => {
+  const handleApproveProposal = async (proposal: DraftProposal) => {
+    if (proposal.engine === "mcp-draft") {
+      // AI 草稿：由后端按开启时的 revision 写回，前端随 project-updated 作为外部修改载入（可 ⌘Z）
+      try {
+        await desktopBridge.commitEditSession(doc.id);
+        setPendingProposal(null);
+        setPreviewingDraft(false);
+        setStatusMessage("已应用 AI 草稿（⌘Z 可撤回）");
+      } catch (err) {
+        setStatusMessage(`应用草稿失败: ${String(err)}`);
+      }
+      return;
+    }
     dispatch({ type: "batch", actions: proposal.actions });
     setPendingProposal(null);
     setPreviewingDraft(false);
@@ -1287,6 +1336,10 @@ export function App() {
               onTogglePreviewDraft={() => setPreviewingDraft((v) => !v)}
               onApproveProposal={handleApproveProposal}
               onDiscardProposal={() => {
+                if (pendingProposal?.engine === "mcp-draft") {
+                  void desktopBridge.discardEditSession(doc.id);
+                  setStatusMessage("已放弃 AI 草稿，工程保持不变");
+                }
                 setPendingProposal(null);
                 setPreviewingDraft(false);
               }}

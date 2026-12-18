@@ -16,7 +16,8 @@ export interface DraftProposal {
   actions: AtomicAction[];
   baseRevision: number;
   resultDoc: ProjectDoc;
-  engine: "llm" | "local-intent";
+  /** mcp-draft：外部 / 内置 Agent 在草稿会话中的修改，应用 / 放弃走后端 */
+  engine: "llm" | "local-intent" | "mcp-draft";
 }
 
 export interface AgentTurnResult {

@@ -122,6 +122,10 @@ export function AgentPanel({
   const [elapsedSec, setElapsedSec] = useState(0);
   const [cancelling, setCancelling] = useState(false);
   const [builtinSettingsOpen, setBuiltinSettingsOpen] = useState(false);
+  const [approvalMode, setApprovalMode] = useState<"auto" | "manual">("auto");
+  useEffect(() => {
+    desktopBridge.getAgentApprovalMode().then(setApprovalMode).catch(() => {});
+  }, []);
   /** 内置 Agent 当前步骤（如「调用工具 apply_script」） */
   const [progressStep, setProgressStep] = useState<string | null>(null);
   useEffect(() => {
@@ -426,8 +430,12 @@ export function AgentPanel({
         {pendingProposal && (
           <div className="draft-card">
             <div className="draft-card-head">
-              <strong>待审阅 Draft 提案</strong>
-              <span className="kind-tag video">{pendingProposal.actions.length} 步改动</span>
+              <strong>{pendingProposal.engine === "mcp-draft" ? "AI 草稿（尚未改动工程）" : "待审阅 Draft 提案"}</strong>
+              <span className="kind-tag video">
+                {pendingProposal.engine === "mcp-draft"
+                  ? `${pendingProposal.steps.length} 项变更`
+                  : `${pendingProposal.actions.length} 步改动`}
+              </span>
             </div>
             <ul className="draft-steps">
               {pendingProposal.steps.map((s, idx) => (
@@ -611,6 +619,19 @@ export function AgentPanel({
                   <span className="chevron">›</span>
                 </span>
               </button>
+
+              <label className="agent-setting-row approval-row" title="开启后 AI 的修改先放进草稿，你预览确认后才写入工程">
+                <span>AI 修改需我确认（草稿审批）</span>
+                <input
+                  type="checkbox"
+                  checked={approvalMode === "manual"}
+                  onChange={(e) => {
+                    const mode = e.target.checked ? "manual" : "auto";
+                    setApprovalMode(mode);
+                    void desktopBridge.setAgentApprovalMode(mode);
+                  }}
+                />
+              </label>
 
               <div className="agent-menu-divider" />
 

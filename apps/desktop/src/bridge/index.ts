@@ -93,6 +93,15 @@ export interface AgentProviderInfo {
   efforts: string[];
 }
 
+export interface EditSessionView {
+  projectId: string;
+  mode: "manual" | "auto";
+  baseRevision: number;
+  toolCalls: string[];
+  summary: { changed: boolean; steps: string[]; durationBeforeSec: number; durationAfterSec: number };
+  doc: ProjectDoc;
+}
+
 export interface BuiltinAgentSettings {
   /** anthropic | openai */
   provider: string;
@@ -658,6 +667,31 @@ export const desktopBridge = {
       throw new Error("浏览器预览模式无法调用本机 CLI，请在 Tauri 桌面端中使用");
     }
     return invoke<ExternalAgentTurnResponse>("run_external_agent_turn", { req });
+  },
+
+  /** 当前工程的 AI 草稿会话（摘要 + 草稿文档） */
+  async getEditSession(projectId: string): Promise<EditSessionView | null> {
+    if (!isTauriRuntime()) return null;
+    return invoke<EditSessionView | null>("get_edit_session", { projectId });
+  },
+
+  async commitEditSession(projectId: string): Promise<number> {
+    return invoke<number>("commit_edit_session", { projectId });
+  },
+
+  async discardEditSession(projectId: string): Promise<boolean> {
+    if (!isTauriRuntime()) return false;
+    return invoke<boolean>("discard_edit_session", { projectId });
+  },
+
+  async getAgentApprovalMode(): Promise<"auto" | "manual"> {
+    if (!isTauriRuntime()) return "auto";
+    return invoke<"auto" | "manual">("get_agent_approval_mode");
+  },
+
+  async setAgentApprovalMode(mode: "auto" | "manual"): Promise<void> {
+    if (!isTauriRuntime()) return;
+    return invoke<void>("set_agent_approval_mode", { mode });
   },
 
   async getBuiltinAgentSettings(): Promise<BuiltinAgentSettingsView | null> {

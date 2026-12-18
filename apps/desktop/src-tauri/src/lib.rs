@@ -482,6 +482,38 @@ async fn run_external_agent_turn(
     opencut_mcp_server::agent_bridge::run_external_agent_turn_with_progress(&state.mcp, req, pid_slot, progress).await
 }
 
+/// 当前工程的草稿会话（摘要 + 草稿文档），没有则为 null
+#[tauri::command]
+fn get_edit_session(state: State<'_, AppState>, project_id: String) -> Option<serde_json::Value> {
+    opencut_mcp_server::edit_session::view(&state.mcp.store, &project_id)
+}
+
+/// 用户确认应用草稿：写回工程并通知前端（前端按外部修改载入，可 ⌘Z 撤回）
+#[tauri::command]
+fn commit_edit_session(state: State<'_, AppState>, project_id: String) -> Result<u64, String> {
+    let saved = opencut_mcp_server::edit_session::commit(&state.mcp.store, &project_id)?;
+    let _ = state.mcp.change_tx.send(saved.id.clone());
+    let _ = state.mcp.change_tx.send(format!("draft:{}", saved.id));
+    Ok(saved.revision)
+}
+
+#[tauri::command]
+fn discard_edit_session(state: State<'_, AppState>, project_id: String) -> bool {
+    let discarded = opencut_mcp_server::edit_session::discard(&project_id);
+    let _ = state.mcp.change_tx.send(format!("draft:{project_id}"));
+    discarded
+}
+
+#[tauri::command]
+fn get_agent_approval_mode(state: State<'_, AppState>) -> String {
+    opencut_mcp_server::edit_session::approval_mode(&state.mcp.store)
+}
+
+#[tauri::command]
+fn set_agent_approval_mode(state: State<'_, AppState>, mode: String) -> Result<(), String> {
+    opencut_mcp_server::edit_session::set_approval_mode(&state.mcp.store, &mode)
+}
+
 #[tauri::command]
 fn get_builtin_agent_settings(
     state: State<'_, AppState>,
@@ -609,8 +641,13 @@ pub fn run() {
             let app_handle = app.handle().clone();
             let mut rx = change_tx.subscribe();
             tauri::async_runtime::spawn(async move {
-                while let Ok(project_id) = rx.recv().await {
-                    let _ = app_handle.emit("project-updated", project_id);
+                while let Ok(msg) = rx.recv().await {
+                    // 草稿会话变化单独通知（真实工程未改动）
+                    if let Some(project_id) = msg.strip_prefix("draft:") {
+                        let _ = app_handle.emit("project-draft-updated", project_id.to_string());
+                    } else {
+                        let _ = app_handle.emit("project-updated", msg);
+                    }
                 }
             });
 
@@ -666,6 +703,11 @@ pub fn run() {
             auto_connect_agent,
             run_external_agent_turn,
             get_builtin_agent_settings,
+            get_edit_session,
+            commit_edit_session,
+            discard_edit_session,
+            get_agent_approval_mode,
+            set_agent_approval_mode,
             save_builtin_agent_settings,
             cancel_external_agent_turn,
             list_skills,

@@ -2538,3 +2538,9 @@ body,
 .builtin-error {
   color: #f87171;
 }
+.agent-setting-row.approval-row {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  cursor: pointer;
+}

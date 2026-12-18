@@ -899,6 +899,11 @@ pub async fn run_external_agent_turn_with_progress(
 ) -> Result<ExternalAgentTurnResponse, String> {
     let project_id = req.project_id.clone();
     let prompt = req.prompt.clone();
+    // 需要用户确认的审批模式：本轮修改全部进入草稿，跑完后由用户在界面应用 / 放弃
+    let manual = crate::edit_session::approval_mode(&state.store) == "manual";
+    if manual {
+        crate::edit_session::begin(&state.store, &project_id, "manual")?;
+    }
     let res = if req.agent_id == "builtin" {
         let st = state.clone();
         tokio::task::spawn_blocking(move || {
@@ -908,6 +913,22 @@ pub async fn run_external_agent_turn_with_progress(
         .map_err(|e| format!("内置 Agent 任务异常: {e}"))?
     } else {
         run_external_agent_turn_inner(state, req, running_pid).await
+    };
+    let res = if manual {
+        let pending = crate::edit_session::view(&state.store, &project_id)
+            .is_some_and(|v| v["summary"]["changed"].as_bool().unwrap_or(false));
+        if !pending {
+            crate::edit_session::discard(&project_id);
+        }
+        let _ = state.change_tx.send(format!("draft:{project_id}"));
+        res.map(|mut r| {
+            if pending {
+                r.reply.push_str("\n\n（以上修改已放入草稿，请在下方审阅后点击「应用」或「放弃」）");
+            }
+            r
+        })
+    } else {
+        res
     };
     if let Ok(ref r) = res {
         record_agent_turn(&state.store, &project_id, &prompt, &r.reply);

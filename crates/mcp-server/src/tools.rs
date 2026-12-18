@@ -274,6 +274,29 @@ pub fn tool_definitions() -> Value {
             }
         },
         {
+            "name": "begin_edit_session",
+            "description": "开启草稿编辑会话：之后的所有修改只写入草稿副本、不改动真实工程，直到提交或放弃。mode=manual 时只能由用户在 OpenCut 中确认提交；mode=auto 时你可在自查通过后调用 commit_edit_session。生成 / 导出 / 删除工程不在会话范围内。",
+            "inputSchema": {
+                "type": "object",
+                "properties": { "mode": { "type": "string", "description": "manual | auto，默认 manual" } }
+            }
+        },
+        {
+            "name": "review_edit_session",
+            "description": "查看当前草稿相对真实工程的变更摘要（时长变化、增删改片段、转场 / 字幕样式 / 轨道变化）。",
+            "inputSchema": { "type": "object", "properties": {} }
+        },
+        {
+            "name": "commit_edit_session",
+            "description": "提交草稿（仅 auto 模式允许；manual 模式需用户在界面确认）。若草稿期间工程被他人修改会拒绝覆盖。",
+            "inputSchema": { "type": "object", "properties": {} }
+        },
+        {
+            "name": "discard_edit_session",
+            "description": "放弃当前草稿，真实工程保持不变。",
+            "inputSchema": { "type": "object", "properties": {} }
+        },
+        {
             "name": "set_caption_style",
             "description": "设置 C1 字幕轨的字幕样式（作用于全部字幕，预览与导出一致）。preset: clean(简洁描边) | boxed(底框) | bold-yellow(醒目黄字) | minimal(极简) | big-center(短视频大字，位置偏上避开平台按钮区)；可在预设基础上微调其余字段。",
             "inputSchema": {
@@ -526,6 +549,10 @@ fn resolve_target_project_id(state: &McpServerState) -> Result<String, String> {
 
 fn load_target_doc(state: &McpServerState) -> Result<ProjectDoc, String> {
     let id = resolve_target_project_id(state)?;
+    // 草稿会话期间读写都针对草稿副本
+    if let Some(session) = crate::edit_session::get(&id) {
+        return Ok(session.doc);
+    }
     state
         .store
         .load_project(&id)
@@ -534,6 +561,13 @@ fn load_target_doc(state: &McpServerState) -> Result<ProjectDoc, String> {
 }
 
 fn save_and_notify(state: &McpServerState, doc: ProjectDoc, expected_rev: u64) -> Result<ProjectDoc, String> {
+    let project_id = doc.id.clone();
+    let tool = CURRENT_TOOL.with(|t| t.borrow().clone());
+    if crate::edit_session::update_doc(&project_id, doc.clone(), &tool) {
+        // 草稿不落盘，只通知界面刷新草稿审阅卡片
+        let _ = state.change_tx.send(format!("draft:{project_id}"));
+        return Ok(doc);
+    }
     let saved = state
         .store
         .save_project(doc, Some(expected_rev))
@@ -705,7 +739,13 @@ fn asset_loudness(state: &McpServerState, asset: &opencut_core::MediaAsset) -> O
     Some(l)
 }
 
+thread_local! {
+    /// 当前执行中的工具名（草稿会话记录「执行过哪些修改」）
+    static CURRENT_TOOL: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
+}
+
 pub fn handle_tool_call(state: &McpServerState, name: &str, args: &Value) -> Value {
+    CURRENT_TOOL.with(|t| *t.borrow_mut() = name.to_string());
     match dispatch_tool(state, name, args) {
         Ok(res) => res,
         Err(err) => error_result(err),
@@ -1627,6 +1667,42 @@ fn dispatch_tool(state: &McpServerState, name: &str, args: &Value) -> Result<Val
                 obj.insert("projectRevision".into(), json!(saved.revision));
             }
             Ok(text_result(res))
+        }
+
+        "begin_edit_session" => {
+            let id = resolve_target_project_id(state)?;
+            let mode = args["mode"].as_str().unwrap_or("manual");
+            let session = crate::edit_session::begin(&state.store, &id, mode)?;
+            Ok(text_result(json!({
+                "active": true,
+                "mode": session.mode,
+                "baseRevision": session.base_revision,
+                "note": "之后的修改只写入草稿；自查完成后 manual 模式请告诉用户在 OpenCut 中确认，auto 模式可调用 commit_edit_session",
+            })))
+        }
+
+        "review_edit_session" => {
+            let id = resolve_target_project_id(state)?;
+            let view = crate::edit_session::view(&state.store, &id).ok_or_else(|| "当前没有草稿会话".to_string())?;
+            Ok(text_result(json!({ "mode": view["mode"], "toolCalls": view["toolCalls"], "summary": view["summary"] })))
+        }
+
+        "commit_edit_session" => {
+            let id = resolve_target_project_id(state)?;
+            let session = crate::edit_session::get(&id).ok_or_else(|| "当前没有草稿会话".to_string())?;
+            if session.mode != "auto" {
+                return Err("当前为需要用户确认的草稿（manual），请告诉用户在 OpenCut 的 AI 面板中点击「应用」".into());
+            }
+            let saved = crate::edit_session::commit(&state.store, &id)?;
+            let _ = state.change_tx.send(saved.id.clone());
+            Ok(text_result(json!({ "committed": true, "projectRevision": saved.revision })))
+        }
+
+        "discard_edit_session" => {
+            let id = resolve_target_project_id(state)?;
+            let discarded = crate::edit_session::discard(&id);
+            let _ = state.change_tx.send(format!("draft:{id}"));
+            Ok(text_result(json!({ "discarded": discarded })))
         }
 
         "set_caption_style" => {
