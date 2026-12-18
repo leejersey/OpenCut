@@ -1019,6 +1019,8 @@ fn write_spans_to_timeline(
     snap: Option<&SnapSources>,
 ) -> Result<(usize, f64, usize), String> {
     let fps = tl.fps.max(1) as f64;
+    // 改写前的快照：重建关联音频时恢复保留下来的切点上的 J/L 错位
+    let before = tl.clone();
     if let Some(sources) = snap {
         snap_planned_spans(&mut spans, store, sources);
     } else {
@@ -1154,7 +1156,7 @@ fn write_spans_to_timeline(
         });
     }
     // 已分离原声的视频：按新的口播片段重建对齐的音频，保证声画同步
-    tl.rebuild_linked_audio(track_id);
+    tl.rebuild_linked_audio(track_id, Some(&before));
     let synced_captions = if sync_captions {
         rebuild_synced_captions(tl, store, &mapping_by_asset)
     } else {

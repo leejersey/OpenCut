@@ -1,7 +1,7 @@
 //! ProjectDoc V3 强类型领域模型（对齐 OpenChatCut `src/editor/*Types.ts`）
 
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
 pub const PROJECT_DOC_VERSION: u32 = 3;
 
@@ -384,9 +384,10 @@ impl ResolvedTransition<'_> {
 
 impl Timeline {
     /// AI 改写主轨后重建分离出的音频：删除主轨视频的旧关联音频，
-    /// 再为每个已分离原声的主轨视频生成一条与之完全对齐的音频（J/L 错位在 AI 重排后归零，保证声画同步）。
+    /// 再为每个已分离原声的主轨视频生成一条与之对齐的音频。
+    /// 传入改写前的时间轴 `before` 时，切点两侧都保留下来的 J/L 错位会恢复（允许 ±2 帧误差）。
     /// 返回重建的音频片段数。
-    pub fn rebuild_linked_audio(&mut self, main_track: &str) -> usize {
+    pub fn rebuild_linked_audio(&mut self, main_track: &str, before: Option<&Timeline>) -> usize {
         let is_main_video = |i: &TimelineItem| i.track_id == main_track && i.kind == ClipKind::Video;
         let main_groups: std::collections::HashSet<String> = self
             .items
@@ -397,7 +398,9 @@ impl Timeline {
         if main_groups.is_empty() && !self.items.iter().any(|i| is_main_video(i) && i.audio_detached) {
             return 0;
         }
-        // 记住旧音频所在轨道与音量（按素材），删掉它们
+        // 改写前每个切点的 J/L 错位：(左段素材, 左段源出点, 右段素材, 右段源入点) → (左音频尾部偏移, 右音频头部偏移)
+        let boundaries = before.map(|b| jl_boundaries(b, main_track)).unwrap_or_default();
+        // 记住旧音频所在轨道与音量，删掉它们
         let mut template: Option<(String, f32)> = None;
         self.items.retain(|i| {
             let partner = i.kind == ClipKind::Audio && i.link_group.as_ref().is_some_and(|g| main_groups.contains(g));
@@ -433,12 +436,227 @@ impl Timeline {
             a.filters = ClipFilters::default();
             rebuilt.push(a);
         }
+        // 恢复保留下来的切点上的 J/L 错位
+        if !boundaries.is_empty() {
+            let mut mains: Vec<&TimelineItem> = self.items.iter().filter(|i| is_main_video(i) && i.audio_detached).collect();
+            mains.sort_by_key(|i| i.start_frame);
+            let mut adjust: Vec<(String, i64, i64)> = Vec::new(); // (音频 ID, 头部偏移, 尾部偏移)
+            for w in mains.windows(2) {
+                let (l, r) = (w[0], w[1]);
+                if l.start_frame + l.duration_in_frames != r.start_frame {
+                    continue;
+                }
+                let hit = boundaries.iter().find(|b| {
+                    b.left_asset.as_deref() == l.source_asset_id.as_deref()
+                        && b.right_asset.as_deref() == r.source_asset_id.as_deref()
+                        && (b.left_src_end - src_end(l)).abs() <= 2
+                        && (b.right_src_in - r.src_in_frame).abs() <= 2
+                });
+                if let Some(b) = hit {
+                    adjust.push((format!("{}_a", l.id), 0, b.left_tail));
+                    adjust.push((format!("{}_a", r.id), b.right_head, 0));
+                }
+            }
+            for (id, head, tail) in adjust {
+                if let Some(a) = rebuilt.iter_mut().find(|a| a.id == id) {
+                    let rate = a.playback_rate.max(0.05);
+                    let new_src_in = a.src_in_frame as f64 + head as f64 * rate;
+                    let new_dur = a.duration_in_frames - head + tail;
+                    if new_src_in >= 0.0 && new_dur >= 1 && a.start_frame + head >= 0 {
+                        a.start_frame += head;
+                        a.src_in_frame = new_src_in.round() as i64;
+                        a.duration_in_frames = new_dur;
+                    }
+                }
+            }
+        }
         let n = rebuilt.len();
         self.items.extend(rebuilt);
         n
     }
 
-    /// 解析全部可渲染的转场。时长被限制在两侧片段可承受的范围内（每侧最多占用自身时长）
+    fn free_audio_track(&mut self, start: i64, end: i64) -> String {
+        for id in &self.track_order {
+            let Some(t) = self.tracks.get(id) else { continue };
+            if t.kind != TrackKind::Audio || t.locked {
+                continue;
+            }
+            let busy = self
+                .items
+                .iter()
+                .any(|i| &i.track_id == id && i.start_frame < end && i.start_frame + i.duration_in_frames > start);
+            if !busy {
+                return id.clone();
+            }
+        }
+        let mut n = 1;
+        while self.tracks.contains_key(&format!("A{n}")) {
+            n += 1;
+        }
+        let id = format!("A{n}");
+        self.tracks.insert(id.clone(), TrackFlags::new(TrackKind::Audio));
+        self.track_order.push(id.clone());
+        id
+    }
+
+    fn track_locked(&self, track_id: &str) -> bool {
+        self.tracks.get(track_id).is_some_and(|t| t.locked)
+    }
+
+    /// 分离音频（与前端 `detachAudio` 一致）：视频原声复制到空闲音频轨上对齐的音频片段并关联，视频静音。
+    /// 返回新建的音频片段 ID。
+    pub fn detach_audio(&mut self, item_ids: &[String]) -> Vec<String> {
+        let targets: Vec<TimelineItem> = self
+            .items
+            .iter()
+            .filter(|i| {
+                item_ids.contains(&i.id)
+                    && i.kind == ClipKind::Video
+                    && i.source_asset_id.is_some()
+                    && !i.audio_detached
+                    && !self.track_locked(&i.track_id)
+            })
+            .cloned()
+            .collect();
+        let mut created = Vec::new();
+        for v in targets {
+            let group = v.link_group.clone().unwrap_or_else(|| format!("lnk_{}", v.id));
+            let track = self.free_audio_track(v.start_frame, v.start_frame + v.duration_in_frames);
+            let mut audio_id = format!("{}_a", v.id);
+            while self.items.iter().any(|i| i.id == audio_id) {
+                audio_id.push('_');
+            }
+            let mut a = v.clone();
+            a.id = audio_id.clone();
+            a.kind = ClipKind::Audio;
+            a.track_id = track;
+            a.transform = ClipTransform::default();
+            a.filters = ClipFilters::default();
+            a.link_group = Some(group.clone());
+            a.audio_detached = false;
+            a.label = Some(format!("音频 · {}", v.label.as_deref().unwrap_or("视频原声")));
+            if let Some(vm) = self.items.iter_mut().find(|i| i.id == v.id) {
+                vm.audio_detached = true;
+                vm.link_group = Some(group);
+            }
+            self.items.push(a);
+            created.push(audio_id);
+        }
+        created
+    }
+
+    /// 恢复原声：删除视频关联的音频片段，视频重新出声。返回恢复的视频数。
+    pub fn reattach_audio(&mut self, item_ids: &[String]) -> usize {
+        let videos: Vec<(String, Option<String>, Option<String>)> = self
+            .items
+            .iter()
+            .filter(|i| item_ids.contains(&i.id) && i.kind == ClipKind::Video && i.audio_detached && !self.track_locked(&i.track_id))
+            .map(|i| (i.id.clone(), i.link_group.clone(), i.source_asset_id.clone()))
+            .collect();
+        for (vid, group, asset) in &videos {
+            if let Some(g) = group {
+                let locked: Vec<bool> = self.items.iter().map(|i| self.track_locked(&i.track_id)).collect();
+                let mut idx = 0;
+                self.items.retain(|i| {
+                    let keep = !(i.kind == ClipKind::Audio
+                        && i.link_group.as_ref() == Some(g)
+                        && &i.source_asset_id == asset
+                        && !locked[idx]);
+                    idx += 1;
+                    keep
+                });
+            }
+            if let Some(v) = self.items.iter_mut().find(|i| &i.id == vid) {
+                v.audio_detached = false;
+            }
+        }
+        // 只剩一个成员的关联组没有意义
+        let mut count: HashMap<String, usize> = HashMap::new();
+        for i in &self.items {
+            if let Some(g) = &i.link_group {
+                *count.entry(g.clone()).or_default() += 1;
+            }
+        }
+        for i in self.items.iter_mut() {
+            if i.link_group.as_ref().is_some_and(|g| count.get(g).copied().unwrap_or(0) < 2) {
+                i.link_group = None;
+            }
+        }
+        videos.len()
+    }
+
+    /// 滚动编辑（与前端 `rollCut` 一致）：移动相邻两段之间的切点，总时长不变。
+    /// `left_src_frames` 为左段素材总长（帧，未知传 None）。返回实际移动的帧数。
+    pub fn roll_cut(&mut self, left_id: &str, right_id: &str, delta: i64, left_src_frames: Option<f64>) -> i64 {
+        let (Some(left), Some(right)) = (
+            self.items.iter().find(|i| i.id == left_id).cloned(),
+            self.items.iter().find(|i| i.id == right_id).cloned(),
+        ) else {
+            return 0;
+        };
+        if left.track_id != right.track_id
+            || left.start_frame + left.duration_in_frames != right.start_frame
+            || self.track_locked(&left.track_id)
+        {
+            return 0;
+        }
+        let lr = left.playback_rate.max(0.05);
+        let rr = right.playback_rate.max(0.05);
+        let shift = if delta > 0 {
+            let room = left_src_frames
+                .map(|total| ((total - (left.src_in_frame as f64 + left.duration_in_frames as f64 * lr)) / lr).floor() as i64)
+                .unwrap_or(i64::MAX);
+            delta.min(room).min(right.duration_in_frames - 1).max(0)
+        } else {
+            let room = (right.src_in_frame as f64 / rr).floor() as i64;
+            -((-delta).min(room).min(left.duration_in_frames - 1).max(0))
+        };
+        if shift == 0 {
+            return 0;
+        }
+        for i in self.items.iter_mut() {
+            if i.id == left.id {
+                i.duration_in_frames += shift;
+                i.fade_out_frames = i.fade_out_frames.min(i.duration_in_frames);
+            } else if i.id == right.id {
+                i.start_frame += shift;
+                i.duration_in_frames -= shift;
+                i.src_in_frame = (i.src_in_frame as f64 + shift as f64 * rr).round().max(0.0) as i64;
+                i.fade_in_frames = i.fade_in_frames.min(i.duration_in_frames);
+                for k in i.transform.keyframes.iter_mut() {
+                    k.frame -= shift;
+                }
+            }
+        }
+        shift
+    }
+
+    /// J/L 剪辑：`right_id` 为切点右侧的视频。J = 下一段声音先进（视频切点后移），L = 上一段声音延续（视频切点前移）。
+    /// 两段视频会先自动分离原声，音频切点不动。返回实际移动的帧数（正数 J，负数 L）。
+    pub fn jl_cut(&mut self, right_id: &str, j_cut: bool, frames: i64, left_src_frames: Option<f64>) -> Result<i64, String> {
+        let right = self
+            .items
+            .iter()
+            .find(|i| i.id == right_id && i.kind == ClipKind::Video)
+            .cloned()
+            .ok_or_else(|| format!("找不到视频片段 {right_id}"))?;
+        let left = self
+            .items
+            .iter()
+            .find(|i| i.track_id == right.track_id && i.kind == ClipKind::Video && i.start_frame + i.duration_in_frames == right.start_frame)
+            .cloned()
+            .ok_or_else(|| "该片段左边没有紧挨着的视频片段（需要两段首尾相接）".to_string())?;
+        // 先试算，滚不动就不分离
+        let mut probe = self.clone();
+        let want = frames.max(1) * if j_cut { 1 } else { -1 };
+        if probe.roll_cut(&left.id, &right.id, want, left_src_frames) == 0 {
+            return Err("切点两侧没有可用的素材余量".into());
+        }
+        self.detach_audio(&[left.id.clone(), right.id.clone()]);
+        Ok(self.roll_cut(&left.id, &right.id, want, left_src_frames))
+    }
+
+    /// 解析全部可渲染的转场。    /// 解析全部可渲染的转场。时长被限制在两侧片段可承受的范围内（每侧最多占用自身时长）
     pub fn resolved_transitions(&self) -> Vec<ResolvedTransition<'_>> {
         let by_id: std::collections::HashMap<&str, &TimelineItem> =
             self.items.iter().map(|i| (i.id.as_str(), i)).collect();
@@ -483,6 +701,59 @@ pub struct TimelineTransaction {
     pub actions: Vec<serde_json::Value>,
 }
 
+
+fn src_end(i: &TimelineItem) -> i64 {
+    (i.src_in_frame as f64 + i.duration_in_frames as f64 * i.playback_rate.max(0.05)).round() as i64
+}
+
+struct JlBoundary {
+    left_asset: Option<String>,
+    left_src_end: i64,
+    right_asset: Option<String>,
+    right_src_in: i64,
+    /// 左段音频结尾 − 左段视频结尾
+    left_tail: i64,
+    /// 右段音频开头 − 右段视频开头
+    right_head: i64,
+}
+
+/// 时间轴主轨上所有带 J/L 错位的切点
+fn jl_boundaries(tl: &Timeline, main_track: &str) -> Vec<JlBoundary> {
+    let partner = |v: &TimelineItem| {
+        v.link_group.as_ref().and_then(|g| {
+            tl.items.iter().find(|a| a.kind == ClipKind::Audio && a.link_group.as_ref() == Some(g))
+        })
+    };
+    let mut mains: Vec<&TimelineItem> = tl
+        .items
+        .iter()
+        .filter(|i| i.track_id == main_track && i.kind == ClipKind::Video && i.audio_detached)
+        .collect();
+    mains.sort_by_key(|i| i.start_frame);
+    let mut out = Vec::new();
+    for w in mains.windows(2) {
+        let (l, r) = (w[0], w[1]);
+        if l.start_frame + l.duration_in_frames != r.start_frame {
+            continue;
+        }
+        let (Some(la), Some(ra)) = (partner(l), partner(r)) else { continue };
+        let left_tail = (la.start_frame + la.duration_in_frames) - (l.start_frame + l.duration_in_frames);
+        let right_head = ra.start_frame - r.start_frame;
+        if left_tail == 0 && right_head == 0 {
+            continue;
+        }
+        out.push(JlBoundary {
+            left_asset: l.source_asset_id.clone(),
+            left_src_end: src_end(l),
+            right_asset: r.source_asset_id.clone(),
+            right_src_in: r.src_in_frame,
+            left_tail,
+            right_head,
+        });
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -511,6 +782,67 @@ mod tests {
     }
 
     #[test]
+    fn detach_roll_and_jl_cut_match_the_editor() {
+        let mut tl = Timeline::new_default("t", "t");
+        let a = av("a", ClipKind::Video, "V1", 0, 300, 0);
+        let b = av("b", ClipKind::Video, "V1", 300, 300, 300);
+        tl.items = vec![a, b];
+        // J：视频切点后移 15 帧，音频切点不动
+        let shift = tl.jl_cut("b", true, 15, Some(900.0)).unwrap();
+        assert_eq!(shift, 15);
+        let get = |tl: &Timeline, id: &str| {
+            let i = tl.items.iter().find(|i| i.id == id).unwrap().clone();
+            (i.start_frame, i.duration_in_frames, i.src_in_frame)
+        };
+        assert_eq!(get(&tl, "a"), (0, 315, 0));
+        assert_eq!(get(&tl, "b"), (315, 285, 315));
+        assert_eq!(get(&tl, "a_a"), (0, 300, 0), "音频切点不动");
+        assert_eq!(get(&tl, "b_a"), (300, 300, 300));
+        assert!(tl.items.iter().find(|i| i.id == "a").unwrap().audio_detached);
+        // 左段素材到头了：不能再往后滚
+        assert_eq!(tl.roll_cut("a", "b", 1000, Some(320.0)), 5);
+        // 恢复原声
+        assert_eq!(tl.reattach_audio(&["a".into()]), 1);
+        assert!(tl.items.iter().all(|i| i.id != "a_a"));
+        assert!(tl.items.iter().find(|i| i.id == "a").unwrap().link_group.is_none());
+        // 没有左邻的片段不能做 J/L
+        assert!(tl.jl_cut("a", true, 15, None).is_err());
+    }
+
+    #[test]
+    fn rebuild_keeps_jl_offsets_at_preserved_cuts() {
+        let mut tl = Timeline::new_default("t", "t");
+        tl.items = vec![
+            av("a", ClipKind::Video, "V1", 0, 300, 0),
+            av("b", ClipKind::Video, "V1", 300, 300, 1000),
+            av("c", ClipKind::Video, "V1", 600, 300, 2000),
+        ];
+        tl.jl_cut("b", true, 15, Some(9000.0)).unwrap(); // a|b 处 J 剪辑
+        let before = tl.clone();
+        // 模拟 AI 改写：删掉 c，a、b 重新生成为新片段（源区间不变）
+        let mut a2 = before.items.iter().find(|i| i.id == "a").unwrap().clone();
+        a2.id = "a2".into();
+        let mut b2 = before.items.iter().find(|i| i.id == "b").unwrap().clone();
+        b2.id = "b2".into();
+        tl.items.retain(|i| i.kind == ClipKind::Audio);
+        tl.items.push(a2);
+        tl.items.push(b2);
+        tl.rebuild_linked_audio("V1", Some(&before));
+        let get = |id: &str| {
+            let i = tl.items.iter().find(|i| i.id == id).unwrap();
+            (i.start_frame, i.duration_in_frames, i.src_in_frame)
+        };
+        assert_eq!(get("a2"), (0, 315, 0));
+        assert_eq!(get("a2_a"), (0, 300, 0), "左段音频仍在原切点结束");
+        assert_eq!(get("b2_a"), (300, 300, 1000), "右段声音仍提前 15 帧进入（源入点回到原音频的位置）");
+        // 不传快照：退回完全对齐
+        let mut aligned = tl.clone();
+        aligned.rebuild_linked_audio("V1", None);
+        let b2a = aligned.items.iter().find(|i| i.id == "b2_a").unwrap();
+        assert_eq!(b2a.start_frame, 315);
+    }
+
+    #[test]
     fn detached_audio_is_rebuilt_aligned_after_main_track_rewrite() {
         let mut tl = Timeline::new_default("t", "t");
         // AI 重剪后：两段新视频（继承了旧片段的分离标记与关联组），旧的关联音频仍是一整段
@@ -527,7 +859,7 @@ mod tests {
         let music = av("bgm", ClipKind::Audio, "A1", 0, 300, 0);
         tl.items = vec![v1, v2, a, music];
 
-        assert_eq!(tl.rebuild_linked_audio("V1"), 2);
+        assert_eq!(tl.rebuild_linked_audio("V1", None), 2);
         let audio: Vec<&TimelineItem> = tl.items.iter().filter(|i| i.track_id == "A2").collect();
         assert_eq!(audio.len(), 2, "旧的整段关联音频被替换");
         for v in tl.items.iter().filter(|i| i.kind == ClipKind::Video) {

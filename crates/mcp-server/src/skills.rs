@@ -60,6 +60,7 @@ const BUILTIN_SKILLS: &[BuiltinSkill] = &[
    - 开场 Hook、金句可对单个片段用 `push-in-fast`（快速推近后保持）；长段落可用 `slow-zoom-in` 增加画面呼吸感，幅度保持在 0.06~0.1，避免晃眼。
    - 人脸不在画面上中部时传 `anchorX` / `anchorY`，以 `view_timeline_frames` 抽帧确认没有切掉头顶 / 下巴。
    - 口播跳剪**不加转场**（硬切 + 切点吸附最自然）；只在换话题 / 段落切换处用 `set_transition`，优先 `dip-black` 或 `crossfade`，0.3~0.6s。
+   - 多人对话 / 访谈在换人切点可用 `jl_cut`：`J`（下一个人的声音先进 0.3~0.8s）让接话更自然，`L`（上一个人的声音延续，画面先切到听者反应）；单人口播跳剪不要用。`jl_cut` 会自动 `detach_audio`，不满意用 `reattach_audio` 恢复。
    - 重剪会重建口播片段并清除旧转场与缩放动画，所以这些包装要在剪辑定稿后再加。
    - 需要统一色调时用 `update_clip({ itemId, lutPath, lutStrength })` 套 `.cube` LUT，强度一般 0.6~0.9。
    - 用户提供了背景音乐时用 `add_background_music({ assetId })`：自动铺满、循环、首尾淡化并开启自动闪避（人声出现时压低 12dB）；不要手动把音乐压到很小的固定音量。

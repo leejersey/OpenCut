@@ -446,6 +446,41 @@ pub fn tool_definitions() -> Value {
             }
         },
         {
+            "name": "detach_audio",
+            "description": "分离音频：把视频片段的原声放到音频轨上一条对齐的音频片段，二者关联（一起移动 / 分割 / 删除），视频自身静音。做 J/L 剪辑、单独调整原声音量或位置前使用。省略 itemIds 时分离口播主轨上的全部视频片段。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "itemIds": { "type": "array", "items": { "type": "string" }, "description": "要分离原声的视频片段 ID；省略则为主轨全部视频片段" }
+                }
+            }
+        },
+        {
+            "name": "reattach_audio",
+            "description": "恢复原声：删除视频片段分离出的关联音频，视频重新出声。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "itemIds": { "type": "array", "items": { "type": "string" }, "description": "视频片段 ID" }
+                },
+                "required": ["itemIds"]
+            }
+        },
+        {
+            "name": "jl_cut",
+            "description": "J/L 剪辑：只移动两段相邻视频之间的画面切点，声音切点不动（两段会自动分离原声）。J = 下一段的声音先进来（画面切点后移，适合对话接话、提前引出下一段）；L = 上一段的声音延续到下一段画面（画面切点前移，适合先给反应镜头 / B-Roll）。用 itemId 指定切点右侧的视频片段，或用 atSec 指定切点所在时间（秒）。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "mode": { "type": "string", "description": "J | L" },
+                    "itemId": { "type": "string", "description": "切点右侧的视频片段 ID" },
+                    "atSec": { "type": "number", "description": "切点时间（秒），取主轨上离它最近的切点；与 itemId 二选一" },
+                    "seconds": { "type": "number", "description": "错开的秒数，默认 0.5（建议 0.3~1.5）" }
+                },
+                "required": ["mode"]
+            }
+        },
+        {
             "name": "refine_cuts",
             "description": "修复已剪好的口播轨切点：不改变剪辑内容，按源音频能量把每个切点吸附到真实静音，补回被吞掉的字尾/字头（解决切点处声音卡顿、吞字），并联动其他轨道、重建字幕。粗剪后若听到衔接处卡顿/吞字可调用。",
             "inputSchema": {
@@ -1641,6 +1676,7 @@ fn dispatch_tool(state: &McpServerState, name: &str, args: &Value) -> Result<Val
                 .iter_mut()
                 .find(|t| t.id == active_id)
                 .ok_or_else(|| "未找到活跃时间轴".to_string())?;
+            let before = tl.clone();
             tl.items.retain(|i| i.id != target_item.id);
 
             // 只替换被剪片段范围内的字幕；范围外字幕保留，范围后整体前移
@@ -1658,7 +1694,7 @@ fn dispatch_tool(state: &McpServerState, name: &str, args: &Value) -> Result<Val
             let first_new_id = new_clips.first().map(|c| c.id.clone());
             tl.items.extend(new_clips.iter().cloned());
             // 已分离原声的视频：按新片段重建对齐的音频
-            tl.rebuild_linked_audio(&track_id);
+            tl.rebuild_linked_audio(&track_id, Some(&before));
             // 原片段已被拆成新片段：清理引用了它的转场
             let ids: std::collections::HashSet<&str> = tl.items.iter().map(|i| i.id.as_str()).collect();
             tl.transitions
@@ -2573,6 +2609,112 @@ fn dispatch_tool(state: &McpServerState, name: &str, args: &Value) -> Result<Val
             })))
         }
 
+        "detach_audio" | "reattach_audio" | "jl_cut" => {
+            let mut doc = load_target_doc(state)?;
+            let expected = doc.revision;
+            let active_id = doc.active_timeline_id.clone();
+            let asset_frames: std::collections::HashMap<String, f64> = doc
+                .assets
+                .iter()
+                .filter_map(|a| a.duration_sec.map(|d| (a.id.clone(), d)))
+                .collect();
+            let main_track = {
+                let tl = doc
+                    .timelines
+                    .iter()
+                    .find(|t| t.id == active_id)
+                    .ok_or_else(|| "未找到活跃时间轴".to_string())?;
+                crate::script_editor::resolve_speech_track(&doc, tl, &state.store, None).ok()
+            };
+            let tl = doc
+                .timelines
+                .iter_mut()
+                .find(|t| t.id == active_id)
+                .ok_or_else(|| "未找到活跃时间轴".to_string())?;
+            let fps = tl.fps.max(1) as f64;
+            let ids: Vec<String> = args["itemIds"]
+                .as_array()
+                .map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_string)).collect())
+                .unwrap_or_default();
+            let result = match name {
+                "detach_audio" => {
+                    let ids = if ids.is_empty() {
+                        let track = main_track.clone().unwrap_or_else(|| "V1".into());
+                        tl.items
+                            .iter()
+                            .filter(|i| i.track_id == track && i.kind == ClipKind::Video)
+                            .map(|i| i.id.clone())
+                            .collect()
+                    } else {
+                        ids
+                    };
+                    let created = tl.detach_audio(&ids);
+                    if created.is_empty() {
+                        return Err("没有可分离原声的视频片段（可能已分离、轨道已锁定或不是视频）".into());
+                    }
+                    json!({ "detached": created.len(), "audioItemIds": created })
+                }
+                "reattach_audio" => {
+                    if ids.is_empty() {
+                        return Err("reattach_audio 需要 itemIds".into());
+                    }
+                    json!({ "reattached": tl.reattach_audio(&ids) })
+                }
+                _ => {
+                    let mode = args["mode"].as_str().unwrap_or("").trim().to_ascii_uppercase();
+                    if mode != "J" && mode != "L" {
+                        return Err("mode 只能是 J 或 L".into());
+                    }
+                    let right_id = if let Some(id) = args["itemId"].as_str().filter(|s| !s.trim().is_empty()) {
+                        id.to_string()
+                    } else {
+                        let at = args["atSec"].as_f64().ok_or_else(|| "jl_cut 需要 itemId 或 atSec".to_string())?;
+                        let track = main_track.clone().unwrap_or_else(|| "V1".into());
+                        let target = (at * fps).round() as i64;
+                        let starts: Vec<(i64, String)> = tl
+                            .items
+                            .iter()
+                            .filter(|r| r.track_id == track && r.kind == ClipKind::Video)
+                            .filter(|r| {
+                                tl.items.iter().any(|l| {
+                                    l.track_id == r.track_id && l.kind == ClipKind::Video && l.start_frame + l.duration_in_frames == r.start_frame
+                                })
+                            })
+                            .map(|r| (r.start_frame, r.id.clone()))
+                            .collect();
+                        starts
+                            .into_iter()
+                            .min_by_key(|(f, _)| (f - target).abs())
+                            .map(|(_, id)| id)
+                            .ok_or_else(|| "主轨上没有相邻的两段视频（没有切点）".to_string())?
+                    };
+                    let frames = (args["seconds"].as_f64().unwrap_or(0.5).clamp(0.04, 5.0) * fps).round() as i64;
+                    let left_src = tl
+                        .items
+                        .iter()
+                        .find(|r| r.id == right_id)
+                        .and_then(|r| {
+                            tl.items.iter().find(|l| {
+                                l.track_id == r.track_id && l.kind == ClipKind::Video && l.start_frame + l.duration_in_frames == r.start_frame
+                            })
+                        })
+                        .and_then(|l| l.source_asset_id.as_ref())
+                        .and_then(|a| asset_frames.get(a))
+                        .map(|d| d * fps);
+                    let shift = tl.jl_cut(&right_id, mode == "J", frames, left_src)?;
+                    json!({
+                        "mode": mode,
+                        "rightItemId": right_id,
+                        "shiftedFrames": shift,
+                        "shiftedSec": (shift.abs() as f64 / fps * 100.0).round() / 100.0,
+                    })
+                }
+            };
+            let saved = save_and_notify(state, doc, expected)?;
+            let mut result = result;
+            result["projectRevision"] = json!(saved.revision);
+            Ok(text_result(result))
+        }
         "set_transition" => {
             let outgoing_id = args["outgoingItemId"]
                 .as_str()
