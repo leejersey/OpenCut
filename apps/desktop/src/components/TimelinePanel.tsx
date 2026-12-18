@@ -68,6 +68,8 @@ interface TimelinePanelProps {
   /** 工程内全部时间轴（多于一条时显示切换器，如 AI 生成的高光切片） */
   timelineList?: { id: string; name: string }[];
   onSwitchTimeline?: (timelineId: string) => void;
+  /** 横屏转竖屏（智能跟随人脸） */
+  onReframe?: () => void;
   onTrimToPlayheadLeft: () => void;
   onTrimToPlayheadRight: () => void;
   onToggleDisabledSelected: () => void;
@@ -203,6 +205,7 @@ export const TimelinePanel = memo(function TimelinePanel({
   onNormalizeLoudness,
   timelineList,
   onSwitchTimeline,
+  onReframe,
   onTrimToPlayheadLeft,
   onTrimToPlayheadRight,
   onToggleDisabledSelected,
@@ -948,6 +951,15 @@ export const TimelinePanel = memo(function TimelinePanel({
                 </option>
               ))}
             </select>
+          )}
+          {onReframe && (
+            <button
+              className="btn-xs"
+              onClick={onReframe}
+              title="复制为 9:16 竖屏时间轴：口播画面填满并跟随主讲人脸；录屏 + 小摄像头窗会完整保留画面（原时间轴不变）"
+            >
+              📱 转竖屏
+            </button>
           )}
           {onNormalizeLoudness && (
             <button

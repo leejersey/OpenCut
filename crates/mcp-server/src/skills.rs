@@ -104,8 +104,9 @@ const BUILTIN_SKILLS: &[BuiltinSkill] = &[
    - 访谈优先「问题 + 完整回答」，或嘉宾独立成段的观点；
    - 候选不理想时调整时长范围或从逐字稿里自己定位更好的区间。
 4. **生成切片**：对每个选中的片段调用 `create_highlight_timeline({ startSec, endSec, name })`，名称用一句话概括内容（例：「为什么剪辑要先删口误」）。每次调用会切换到新时间轴。
-5. **逐条精剪**：在每条新时间轴上按 `talking-head-guide` 规范做 `clean_script` / `apply_script` 精剪、字幕样式与避脸、需要时跳剪推近，最后 `validate_timeline` 自查。
-6. **汇报**：列出生成了哪几条切片（名称、时长、一句话内容），说明用户可在时间轴工具栏的下拉框切换查看。
+5. **竖屏发布**：需要 9:16 短视频时，在每条切片时间轴上调用 `reframe_timeline({ aspect: "9:16", inPlace: true })`：口播画面自动填满并跟随主讲人脸；录屏 + 小摄像头窗这类内容会完整保留画面（结果里 `assets[].mode` 会说明）。
+6. **逐条精剪**：在每条新时间轴上按 `talking-head-guide` 规范做 `clean_script` / `apply_script` 精剪、字幕样式与避脸、需要时跳剪推近，最后 `validate_timeline` 自查。
+7. **汇报**：列出生成了哪几条切片（名称、时长、一句话内容），说明用户可在时间轴工具栏的下拉框切换查看。
 "#,
     },
     BuiltinSkill {

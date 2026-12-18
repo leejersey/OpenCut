@@ -2816,4 +2816,53 @@ mod tests {
         assert_eq!(who, vec!["S1", "S2", "S1", "S2", "S1", "S2"], "交替的两个声音应被正确标注");
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn reframe_timeline_tool_follows_cached_face_track() {
+        use crate::tools::handle_tool_call;
+        use crate::McpServerState;
+        use opencut_media_io::{FaceBox, FaceSample};
+        use std::sync::{Arc, Mutex};
+        let id = uuid::Uuid::new_v4().simple().to_string();
+        let src = std::env::temp_dir().join(format!("opencut_reframe_{id}.mp4"));
+        assert!(std::process::Command::new(opencut_media_io::resolve_ffmpeg_bin())
+            .args(["-v", "error", "-y", "-f", "lavfi", "-i", "testsrc2=s=320x180:r=30:d=20", "-pix_fmt", "yuv420p"])
+            .arg(&src).status().unwrap().success());
+        let store = Arc::new(ProjectStore::open_in_memory().unwrap());
+        let mut doc = ProjectDoc::new("转竖屏");
+        doc.assets.push(MediaAsset { id: "v".into(), name: "talk.mp4".into(), kind: MediaKind::Video, src: src.to_string_lossy().into(), original_file_path: Some(src.to_string_lossy().into()), duration_sec: Some(20.0), width: Some(1920), height: Some(1080), fps: Some(30.0), source_content_hash: None });
+        let clip = |cid: &str, start: i64, src_in: i64| TimelineItem { id: cid.into(), kind: ClipKind::Video, track_id: "V1".into(), start_frame: start, duration_in_frames: 300, src_in_frame: src_in, playback_rate: 1.0, source_asset_id: Some("v".into()), text: None, transform: ClipTransform::default(), filters: ClipFilters::default(), volume: 1.0, fade_in_frames: 0, fade_out_frames: 0, disabled: false, label: None };
+        doc.timelines[0].items.push(clip("a", 0, 0));
+        doc.timelines[0].items.push(clip("b", 300, 300));
+        doc.timelines[0].transitions.push(opencut_core::TransitionItem { id: "t".into(), r#type: "crossfade".into(), duration_in_frames: 10, outgoing_item_id: "a".into(), incoming_item_id: "b".into(), track_id: "V1".into(), enabled: true });
+        // 预置人脸轨迹：主讲人（宽 0.2）从左 0.25 走到右 0.75
+        let track: Vec<FaceSample> = (0..10).map(|i| FaceSample { time_sec: i as f64 * 2.0, faces: vec![FaceBox { x: 0.15 + 0.055 * i as f32, y: 0.2, w: 0.2, h: 0.35 }] }).collect();
+        let meta = std::fs::metadata(&src).unwrap();
+        let mtime = meta.modified().unwrap().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+        store.set_kv(&format!("facetrack:v1:v:{}:{}", meta.len(), mtime), &serde_json::to_string(&track).unwrap()).unwrap();
+        let saved = store.save_project(doc, None).unwrap();
+        let (tx, _rx) = tokio::sync::broadcast::channel(4);
+        let state = McpServerState { store: Arc::clone(&store), compositor: Arc::new(Mutex::new(None)), token: "t".into(), skills_dir: std::env::temp_dir(), bound_port: Arc::new(Mutex::new(0)), active_project_id: Arc::new(Mutex::new(Some(saved.id.clone()))), change_tx: tx };
+
+        let res = handle_tool_call(&state, "reframe_timeline", &serde_json::json!({ "aspect": "9:16" }));
+        assert!(res.get("isError").is_none(), "{res}");
+        let doc = store.load_project(&saved.id).unwrap().unwrap();
+        assert_eq!(doc.timelines.len(), 2);
+        let tl = doc.timelines.iter().find(|t| t.id == doc.active_timeline_id).unwrap();
+        assert_eq!((tl.width, tl.height), (1080, 1920));
+        assert_eq!(tl.caption_style.preset, "big-center");
+        let vids: Vec<&TimelineItem> = tl.items.iter().filter(|i| i.kind == ClipKind::Video).collect();
+        assert!(vids.iter().all(|v| (v.transform.scale_x - 3.1605).abs() < 1e-2), "填满竖屏");
+        assert!(vids.iter().all(|v| v.id != "a" && v.id != "b"), "新时间轴片段换新 ID");
+        assert!(vids.iter().any(|v| v.transform.keyframes.iter().any(|k| k.prop == "x")), "人脸移动时生成跟随关键帧");
+        // 第一段开头人脸在左（中心 0.25）→ 画面向右平移（x > 0）
+        let first = vids.iter().min_by_key(|v| v.start_frame).unwrap();
+        assert!(first.transform.at(0.0).x > 0.0);
+        // 转场引用随新 ID 更新且仍有效
+        assert_eq!(tl.resolved_transitions().len(), 1);
+        // 原时间轴不变
+        assert_eq!(doc.timelines[0].width, 1920);
+        assert!(doc.timelines[0].items.iter().all(|i| i.transform.scale_x == 1.0));
+        let _ = std::fs::remove_file(&src);
+    }
 }

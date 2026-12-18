@@ -869,6 +869,21 @@ export function App() {
     setStatusMessage(`已在 ${trackId} 轨的跳剪处交替推近（⌘Z 可撤回）`);
   }, [dispatch, selectedItem, timeline]);
 
+  const handleReframe = useCallback(async () => {
+    try {
+      await flushSaveNow();
+      setStatusMessage("正在分析人脸位置并生成竖屏时间轴（首次分析长视频需要几十秒）…");
+      const raw = await desktopBridge.runProjectTool(doc.id, "reframe_timeline", { aspect: "9:16" });
+      if (!raw) return;
+      const res = JSON.parse(raw) as { name?: string; followedClips?: number; fittedClips?: number };
+      setStatusMessage(
+        `已生成「${res.name}」：${res.followedClips ?? 0} 段跟随人脸，${res.fittedClips ?? 0} 段完整保留画面（可在工具栏切换时间轴）`
+      );
+    } catch (err) {
+      setStatusMessage(`转竖屏失败: ${String(err)}`);
+    }
+  }, [doc.id, flushSaveNow]);
+
   const handleNormalizeLoudness = useCallback(async () => {
     try {
       await flushSaveNow();
@@ -1430,6 +1445,7 @@ export function App() {
               onNormalizeLoudness={handleNormalizeLoudness}
               timelineList={doc.timelines.map((t) => ({ id: t.id, name: t.name }))}
               onSwitchTimeline={(timelineId) => dispatch({ type: "tl.switch", timelineId })}
+              onReframe={handleReframe}
               onSplitAtPlayhead={(allTracks = false) =>
                 dispatch({ type: "item.splitAtPlayhead", frame: playheadFrameRef.current, allTracks })
               }

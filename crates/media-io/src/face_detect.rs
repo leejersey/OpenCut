@@ -121,3 +121,66 @@ pub fn detect_faces_at(path: &Path, times_sec: &[f64], w: u32, h: u32) -> MediaI
         .collect::<MediaIoResult<_>>()?;
     detect_faces_in_frames(&frames)
 }
+
+/// 人脸轨迹的一个采样点：源时间与该帧检测到的人脸（坐标相对源画面，0~1）
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct FaceSample {
+    pub time_sec: f64,
+    pub faces: Vec<FaceBox>,
+}
+
+/// 整段素材的人脸轨迹：只解码关键帧并按 `interval_sec` 取样（一遍扫描，长视频也很快），批量做人脸检测。
+/// 返回帧坐标相对「源画面本身」（不含填充），便于换算到任意画布。
+pub fn face_track(path: &Path, interval_sec: f64) -> MediaIoResult<Vec<FaceSample>> {
+    let interval = interval_sec.max(0.25);
+    let dir = std::env::temp_dir().join(format!("opencut-facetrack-{}", uuid::Uuid::new_v4().simple()));
+    std::fs::create_dir_all(&dir)?;
+    let pattern = dir.join("f_%06d.png");
+    let file_url = format!("file:{}", path.display());
+    let out = Command::new(crate::resolve_ffmpeg_bin())
+        .args(["-v", "error", "-nostdin", "-skip_frame", "nokey", "-protocol_whitelist", "file", "-i", &file_url])
+        .args(["-an", "-sn", "-vf", &format!("fps=1/{interval},scale=480:-2"), "-f", "image2"])
+        .arg(&pattern)
+        .output()?;
+    if !out.status.success() {
+        let _ = std::fs::remove_dir_all(&dir);
+        return Err(MediaIoError::Process(String::from_utf8_lossy(&out.stderr).to_string()));
+    }
+    let mut frames: Vec<PathBuf> = std::fs::read_dir(&dir)?
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| p.extension().is_some_and(|x| x == "png"))
+        .collect();
+    frames.sort();
+    let result = if frames.is_empty() {
+        Ok(Vec::new())
+    } else {
+        let helper = face_helper()?;
+        let mut rows: Vec<Vec<FaceBox>> = Vec::with_capacity(frames.len());
+        // 分批调用，避免命令行参数过长
+        for chunk in frames.chunks(200) {
+            let o = Command::new(&helper).args(chunk).output()?;
+            if !o.status.success() {
+                let _ = std::fs::remove_dir_all(&dir);
+                return Err(MediaIoError::Process(String::from_utf8_lossy(&o.stderr).to_string()));
+            }
+            for line in String::from_utf8_lossy(&o.stdout).lines().filter(|l| !l.trim().is_empty()) {
+                rows.push(
+                    serde_json::from_str::<Vec<[f32; 4]>>(line)
+                        .unwrap_or_default()
+                        .into_iter()
+                        .map(|[x, y, w, h]| FaceBox { x, y, w, h })
+                        .collect(),
+                );
+            }
+        }
+        // fps 滤镜的第 n 帧对应时间 ≈ n × interval（关键帧解码带来的误差在一个 GOP 内，对跟随人脸足够）
+        Ok(rows
+            .into_iter()
+            .enumerate()
+            .map(|(n, faces)| FaceSample { time_sec: n as f64 * interval, faces })
+            .collect())
+    };
+    let _ = std::fs::remove_dir_all(&dir);
+    result
+}

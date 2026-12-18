@@ -312,6 +312,19 @@ pub fn tool_definitions() -> Value {
             }
         },
         {
+            "name": "reframe_timeline",
+            "description": "横屏转竖屏（或 1:1 / 4:5）智能重构图：复制当前时间轴为新画布，口播主轨视频按「填满画面 + 裁切窗口水平跟随主讲人脸」重构（死区防抖、限速平移、不露黑边）；人脸很小或常不在画面时（录屏 + 角落摄像头、远景）自动改为完整保留原画面。原时间轴不变，并切换到新时间轴。人脸轨迹每个素材只计算一次。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "aspect": { "type": "string", "description": "9:16（默认）| 1:1 | 4:5" },
+                    "mode": { "type": "string", "description": "auto（默认，按人脸大小自动选择）| follow（强制跟随）| fit（完整保留）" },
+                    "inPlace": { "type": "boolean", "description": "true = 直接转换当前时间轴（如高光切片时间轴），不另建新时间轴；默认 false" },
+                    "name": { "type": "string", "description": "新时间轴名称" }
+                }
+            }
+        },
+        {
             "name": "begin_edit_session",
             "description": "开启草稿编辑会话：之后的所有修改只写入草稿副本、不改动真实工程，直到提交或放弃。mode=manual 时只能由用户在 OpenCut 中确认提交；mode=auto 时你可在自查通过后调用 commit_edit_session。生成 / 导出 / 删除工程不在会话范围内。",
             "inputSchema": {
@@ -777,6 +790,25 @@ fn speech_asset(state: &McpServerState, doc: &ProjectDoc, asset_id: Option<&str>
         .and_then(|i| i.source_asset_id.clone())
         .ok_or_else(|| "时间轴上没有音视频素材".to_string())?;
     doc.assets.iter().find(|a| a.id == aid).cloned().ok_or_else(|| format!("素材池中未找到资产: {aid}"))
+}
+
+/// 素材人脸轨迹（每 2 秒一个采样），按素材 ID + 文件大小 / 修改时间缓存在 KV 中
+fn asset_face_track(state: &McpServerState, asset: &opencut_core::MediaAsset) -> Option<Vec<opencut_media_io::FaceSample>> {
+    let path = PathBuf::from(asset.original_file_path.as_deref().unwrap_or(asset.src.as_str()));
+    let meta = std::fs::metadata(&path).ok()?;
+    let mtime = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let key = format!("facetrack:v1:{}:{}:{}", asset.id, meta.len(), mtime);
+    if let Some(track) = state.store.get_kv(&key).ok().flatten().and_then(|v| serde_json::from_str(&v).ok()) {
+        return Some(track);
+    }
+    let track = opencut_media_io::face_track(&path, 2.0).ok()?;
+    let _ = state.store.set_kv(&key, &serde_json::to_string(&track).ok()?);
+    Some(track)
 }
 
 /// 素材整体响度（LUFS），按素材 ID + 文件大小 / 修改时间缓存在 KV 中
@@ -1881,6 +1913,141 @@ fn dispatch_tool(state: &McpServerState, name: &str, args: &Value) -> Result<Val
                 "sourceStartSec": (s_ms as f64 / 10.0).round() / 100.0,
                 "sourceEndSec": (e_ms as f64 / 10.0).round() / 100.0,
                 "captionCount": captions,
+                "projectRevision": saved.revision,
+            })))
+        }
+
+        "reframe_timeline" => {
+            use crate::reframe::{canvas_for, cover_scale, decide_mode, follow_keyframes, ReframeMode};
+            let aspect = args["aspect"].as_str().unwrap_or("9:16");
+            let (cw, ch) = canvas_for(aspect).ok_or_else(|| format!("不支持的画幅 {aspect}，可选 9:16 / 1:1 / 4:5"))?;
+            let forced = args["mode"].as_str().unwrap_or("auto");
+            let mut doc = load_target_doc(state)?;
+            let expected = doc.revision;
+            let active = doc
+                .timelines
+                .iter()
+                .find(|t| t.id == doc.active_timeline_id)
+                .ok_or_else(|| "未找到活跃时间轴".to_string())?
+                .clone();
+            let main_track = resolve_speech_track(&doc, &active, &state.store, None).ok().unwrap_or_else(|| "V1".into());
+            let fps = active.fps.max(1) as f64;
+            let canvas_aspect = cw as f32 / ch as f32;
+
+            let mut tl = active.clone();
+            tl.id = format!("tl_{}", uuid::Uuid::new_v4().simple());
+            tl.name = args["name"].as_str().map(str::to_string).unwrap_or_else(|| format!("{} · {aspect}", active.name));
+            tl.width = cw;
+            tl.height = ch;
+            tl.order = doc.timelines.iter().map(|t| t.order).max().unwrap_or(0) + 1;
+            // 新时间轴的片段换新 ID（转场引用同步更新）
+            let mut id_map = std::collections::HashMap::new();
+            for item in tl.items.iter_mut() {
+                let new_id = format!("clip_{}", uuid::Uuid::new_v4().simple());
+                id_map.insert(item.id.clone(), new_id.clone());
+                item.id = new_id;
+            }
+            for t in tl.transitions.iter_mut() {
+                t.id = format!("tr_{}", uuid::Uuid::new_v4().simple());
+                if let Some(n) = id_map.get(&t.outgoing_item_id) {
+                    t.outgoing_item_id = n.clone();
+                }
+                if let Some(n) = id_map.get(&t.incoming_item_id) {
+                    t.incoming_item_id = n.clone();
+                }
+            }
+            tl.selected_id = None;
+            tl.selected_ids.clear();
+
+            let mut report: Vec<Value> = Vec::new();
+            let mut tracks_cache: std::collections::HashMap<String, (Vec<opencut_media_io::FaceSample>, ReframeMode, f32)> = Default::default();
+            let (mut followed, mut fitted) = (0usize, 0usize);
+            for item in tl.items.iter_mut() {
+                if item.track_id != main_track || item.kind != ClipKind::Video || item.disabled {
+                    continue;
+                }
+                let Some(asset) = item.source_asset_id.as_ref().and_then(|aid| doc.assets.iter().find(|a| &a.id == aid)) else {
+                    continue;
+                };
+                let source_aspect = match (asset.width, asset.height) {
+                    (Some(w), Some(h)) if h > 0 => w as f32 / h as f32,
+                    _ => 16.0 / 9.0,
+                };
+                if !tracks_cache.contains_key(&asset.id) {
+                    let track = asset_face_track(state, asset).unwrap_or_default();
+                    let (auto_mode, median_w, coverage) = decide_mode(&track);
+                    let mode = match forced {
+                        "follow" => ReframeMode::Follow,
+                        "fit" => ReframeMode::Fit,
+                        _ => auto_mode,
+                    };
+                    report.push(json!({
+                        "asset": asset.name,
+                        "mode": if mode == ReframeMode::Follow { "follow" } else { "fit" },
+                        "faceCoverage": (coverage * 100.0).round() / 100.0,
+                        "medianFaceWidth": (median_w * 1000.0).round() / 1000.0,
+                        "reason": if forced != "auto" { "按指定模式".to_string() }
+                            else if mode == ReframeMode::Follow { "人脸清晰且大部分时间在画面中：裁切跟随人脸".to_string() }
+                            else { "人脸太小或常不在画面中（如录屏 + 摄像头小窗）：完整保留原画面".to_string() },
+                    }));
+                    tracks_cache.insert(asset.id.clone(), (track, mode, source_aspect));
+                }
+                let (track, mode, source_aspect) = &tracks_cache[&asset.id];
+                // 原有的推近倍数叠加在填满倍数之上
+                let punch = item.transform.scale_x.max(0.01);
+                item.transform.keyframes.retain(|k| !matches!(k.prop.as_str(), "x" | "y" | "scale"));
+                match mode {
+                    ReframeMode::Follow => {
+                        let s = cover_scale(*source_aspect, canvas_aspect) * punch;
+                        let (x, keys) = follow_keyframes(track, item.src_in_frame, item.duration_in_frames, item.playback_rate, fps, s);
+                        item.transform.scale_x = s;
+                        item.transform.scale_y = s;
+                        item.transform.x = x;
+                        item.transform.y = 0.0;
+                        item.transform.keyframes.extend(keys);
+                        followed += 1;
+                    }
+                    ReframeMode::Fit => {
+                        item.transform.scale_x = punch;
+                        item.transform.scale_y = punch;
+                        item.transform.x = 0.0;
+                        item.transform.y = 0.0;
+                        fitted += 1;
+                    }
+                }
+            }
+            let caption_changed = aspect == "9:16" && tl.caption_style.preset == "boxed";
+            if caption_changed {
+                tl.caption_style = opencut_core::caption_preset("big-center").unwrap_or_default();
+            }
+            let in_place = args["inPlace"].as_bool().unwrap_or(false);
+            if in_place {
+                // 原地转换：沿用原时间轴 ID 与名称
+                tl.id = active.id.clone();
+                tl.name = args["name"].as_str().map(str::to_string).unwrap_or_else(|| active.name.clone());
+                tl.order = active.order;
+            }
+            let tl_id = tl.id.clone();
+            let name = tl.name.clone();
+            if in_place {
+                if let Some(slot) = doc.timelines.iter_mut().find(|t| t.id == tl_id) {
+                    *slot = tl;
+                }
+            } else {
+                doc.timelines.push(tl);
+            }
+            doc.active_timeline_id = tl_id.clone();
+            let saved = save_and_notify(state, doc, expected)?;
+            Ok(text_result(json!({
+                "created": !in_place,
+                "converted": in_place,
+                "timelineId": tl_id,
+                "name": name,
+                "canvas": format!("{cw}x{ch}"),
+                "followedClips": followed,
+                "fittedClips": fitted,
+                "assets": report,
+                "captionStyleChanged": caption_changed,
                 "projectRevision": saved.revision,
             })))
         }
