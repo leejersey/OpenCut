@@ -1,5 +1,17 @@
 import { CAPTION_PRESETS } from "../editor/captions";
-import { ZOOM_PRESETS } from "../editor/keyframes";
+import {
+  KEYFRAME_EASINGS,
+  ZOOM_PRESETS,
+  adjacentKeyframe,
+  clearPropAnimation,
+  isAnimated,
+  keyframeAt,
+  setKeyframeEasing,
+  setPropValue,
+  toggleKeyframe,
+  valueAt,
+  type KeyframeProp,
+} from "../editor/keyframes";
 import { TRANSITION_OPTIONS } from "../editor/transitions";
 import type { CaptionStyle, TimelineItem } from "../editor/types";
 
@@ -25,7 +37,24 @@ interface InspectorPanelProps {
   captionStyle?: CaptionStyle;
   onSetCaptionStyle?: (preset: string | null, patch?: Partial<CaptionStyle>) => void;
   onAutoPlaceCaptions?: () => void;
+  /** 关键帧 ◀ ▶ 跳转 */
+  onSeekFrame?: (frame: number) => void;
 }
+
+const TRANSFORM_ROWS: Array<{
+  prop: KeyframeProp;
+  label: string;
+  min: number;
+  max: number;
+  step: number;
+  format: (v: number) => string;
+}> = [
+  { prop: "x", label: "位置 X", min: -100, max: 100, step: 1, format: (v) => `${v.toFixed(0)}%` },
+  { prop: "y", label: "位置 Y", min: -100, max: 100, step: 1, format: (v) => `${v.toFixed(0)}%` },
+  { prop: "scale", label: "缩放", min: 0.1, max: 3, step: 0.02, format: (v) => `${Math.round(v * 100)}%` },
+  { prop: "rotation", label: "旋转", min: -180, max: 180, step: 1, format: (v) => `${v.toFixed(0)}°` },
+  { prop: "opacity", label: "不透明度", min: 0, max: 1, step: 0.01, format: (v) => `${Math.round(v * 100)}%` },
+];
 
 export function InspectorPanel({
   item,
@@ -46,6 +75,7 @@ export function InspectorPanel({
   captionStyle,
   onSetCaptionStyle,
   onAutoPlaceCaptions,
+  onSeekFrame,
 }: InspectorPanelProps) {
   if (!item) {
     return (
@@ -71,10 +101,6 @@ export function InspectorPanel({
 
   const canSplit =
     playheadFrame > item.startFrame && playheadFrame < item.startFrame + item.durationInFrames;
-
-  const updateTransform = (patch: Partial<TimelineItem["transform"]>) => {
-    onUpdateItem(item.id, { transform: { ...item.transform, ...patch } });
-  };
 
   const updateFilters = (patch: Partial<TimelineItem["filters"]>) => {
     onUpdateItem(item.id, { filters: { ...item.filters, ...patch } });
@@ -174,74 +200,110 @@ export function InspectorPanel({
           <>
             <div className="field-section">
               <h3>画面变换</h3>
-              <label className="slider-row">
-                <span>位置 X ({item.transform.x.toFixed(0)}%)</span>
-                <input
-                  type="range"
-                  min={-100}
-                  max={100}
-                  step={1}
-                  value={item.transform.x}
-                  onPointerDown={onBeginGesture}
-                  onPointerUp={onEndGesture}
-                  onChange={(e) => updateTransform({ x: Number(e.target.value) })}
-                />
-              </label>
-              <label className="slider-row">
-                <span>位置 Y ({item.transform.y.toFixed(0)}%)</span>
-                <input
-                  type="range"
-                  min={-100}
-                  max={100}
-                  step={1}
-                  value={item.transform.y}
-                  onPointerDown={onBeginGesture}
-                  onPointerUp={onEndGesture}
-                  onChange={(e) => updateTransform({ y: Number(e.target.value) })}
-                />
-              </label>
-              <label className="slider-row">
-                <span>缩放 ({Math.round(item.transform.scaleX * 100)}%)</span>
-                <input
-                  type="range"
-                  min={0.1}
-                  max={3}
-                  step={0.02}
-                  value={item.transform.scaleX}
-                  onPointerDown={onBeginGesture}
-                  onPointerUp={onEndGesture}
-                  onChange={(e) => {
-                    const s = Number(e.target.value);
-                    updateTransform({ scaleX: s, scaleY: s });
-                  }}
-                />
-              </label>
-              <label className="slider-row">
-                <span>旋转 ({item.transform.rotation.toFixed(0)}°)</span>
-                <input
-                  type="range"
-                  min={-180}
-                  max={180}
-                  step={1}
-                  value={item.transform.rotation}
-                  onPointerDown={onBeginGesture}
-                  onPointerUp={onEndGesture}
-                  onChange={(e) => updateTransform({ rotation: Number(e.target.value) })}
-                />
-              </label>
-              <label className="slider-row">
-                <span>不透明度 ({Math.round(item.transform.opacity * 100)}%)</span>
-                <input
-                  type="range"
-                  min={0}
-                  max={1}
-                  step={0.01}
-                  value={item.transform.opacity}
-                  onPointerDown={onBeginGesture}
-                  onPointerUp={onEndGesture}
-                  onChange={(e) => updateTransform({ opacity: Number(e.target.value) })}
-                />
-              </label>
+              {(() => {
+                // 播放头在片段内的帧号：关键帧打在这里
+                const local = playheadFrame - item.startFrame;
+                const inClip = local >= 0 && local < item.durationInFrames;
+                const at = Math.max(0, Math.min(item.durationInFrames - 1, local));
+                const t = item.transform;
+                const seekLocal = (f: number | null) => {
+                  if (f !== null && onSeekFrame) onSeekFrame(item.startFrame + f);
+                };
+                return TRANSFORM_ROWS.map((row) => {
+                  const animated = isAnimated(t, row.prop);
+                  const keyHere = keyframeAt(t, row.prop, at);
+                  const value = valueAt(t, row.prop, at);
+                  const prev = adjacentKeyframe(t, at, -1, row.prop);
+                  const next = adjacentKeyframe(t, at, 1, row.prop);
+                  return (
+                    <div key={row.prop} className={`kf-row${animated ? " animated" : ""}`}>
+                      <label className="slider-row">
+                        <span>
+                          {row.label} ({row.format(value)})
+                        </span>
+                        <input
+                          type="range"
+                          min={row.min}
+                          max={row.max}
+                          step={row.step}
+                          value={value}
+                          disabled={animated && !inClip}
+                          title={animated ? "该属性有动画：拖动会在播放头位置打关键帧" : undefined}
+                          onPointerDown={onBeginGesture}
+                          onPointerUp={onEndGesture}
+                          onChange={(e) =>
+                            onUpdateItem(item.id, {
+                              transform: setPropValue(t, row.prop, Number(e.target.value), at),
+                            })
+                          }
+                        />
+                      </label>
+                      <div className="kf-controls">
+                        <button
+                          className="kf-nav"
+                          disabled={prev === null}
+                          onClick={() => seekLocal(prev)}
+                          title="上一个关键帧"
+                        >
+                          ◀
+                        </button>
+                        <button
+                          className={`kf-diamond${keyHere ? " on" : animated ? " partial" : ""}`}
+                          disabled={!inClip}
+                          onClick={() => onUpdateItem(item.id, { transform: toggleKeyframe(t, row.prop, at) })}
+                          title={
+                            !inClip
+                              ? "播放头不在片段内"
+                              : keyHere
+                                ? "删除此处关键帧"
+                                : "在播放头处添加关键帧"
+                          }
+                        >
+                          {keyHere ? "◆" : "◇"}
+                        </button>
+                        <button
+                          className="kf-nav"
+                          disabled={next === null}
+                          onClick={() => seekLocal(next)}
+                          title="下一个关键帧"
+                        >
+                          ▶
+                        </button>
+                        {keyHere && (
+                          <select
+                            className="kf-easing"
+                            value={keyHere.easing ?? "ease"}
+                            onChange={(e) =>
+                              onUpdateItem(item.id, {
+                                transform: setKeyframeEasing(t, row.prop, at, e.target.value),
+                              })
+                            }
+                            title="从这个关键帧到下一个关键帧的过渡方式"
+                          >
+                            {KEYFRAME_EASINGS.map((o) => (
+                              <option key={o.value} value={o.value}>
+                                {o.label}
+                              </option>
+                            ))}
+                          </select>
+                        )}
+                        {animated && (
+                          <button
+                            className="kf-clear"
+                            onClick={() => onUpdateItem(item.id, { transform: clearPropAnimation(t, row.prop, at) })}
+                            title="清除该属性的全部关键帧（保留当前值）"
+                          >
+                            ✕
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  );
+                });
+              })()}
+              <p className="muted small-hint">
+                点 ◇ 在播放头处打关键帧；属性有动画后，拖滑杆或在画面上拖拽会自动在播放头处打点。
+              </p>
             </div>
 
             <div className="field-section">

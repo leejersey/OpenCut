@@ -3,6 +3,7 @@ import { resolveTransitions, transitionLabel } from "../editor/transitions";
 import { defaultTrackKindForClip, isClipCompatibleWithTrack } from "../editor/reducer";
 import type { EditorToolMode } from "../editor/shortcuts";
 import { usePlayheadFrame, type PlayheadStore } from "../editor/playheadStore";
+import { keyframeFrames, moveKeyframesAt } from "../editor/keyframes";
 import {
   rangeIntersects,
   rulerStepSec,
@@ -327,6 +328,8 @@ export const TimelinePanel = memo(function TimelinePanel({
   const [marquee, setMarquee] = useState<MarqueeBox | null>(null);
   const [contextMenu, setContextMenu] = useState<ContextMenuState | null>(null);
   const [assetPreview, setAssetPreview] = useState<AssetDropPreview | null>(null);
+  // 拖动片段上的关键帧菱形（松手才提交）
+  const [kfDrag, setKfDrag] = useState<{ itemId: string; from: number; to: number } | null>(null);
 
   const tracksContainerRef = useRef<HTMLDivElement | null>(null);
   const trackHeadersRef = useRef<HTMLDivElement | null>(null);
@@ -1465,6 +1468,49 @@ export const TimelinePanel = memo(function TimelinePanel({
                             />
                           </>
                         )}
+
+                        {item.transform.keyframes?.length
+                          ? keyframeFrames(item.transform).map((f) => {
+                              const shown = kfDrag && kfDrag.itemId === item.id && kfDrag.from === f ? kfDrag.to : f;
+                              return (
+                                <span
+                                  key={f}
+                                  className="clip-kf"
+                                  style={{ left: `${shown * pxPerFrame}px` }}
+                                  title="关键帧：点击跳转，拖动调整时间"
+                                  onPointerDown={(e) => {
+                                    if (e.button !== 0) return;
+                                    e.stopPropagation();
+                                    const startX = e.clientX;
+                                    let to = f;
+                                    const onMove = (ev: PointerEvent) => {
+                                      to = Math.max(
+                                        0,
+                                        Math.min(item.durationInFrames - 1, f + Math.round((ev.clientX - startX) / pxPerFrame))
+                                      );
+                                      setKfDrag({ itemId: item.id, from: f, to });
+                                    };
+                                    const onUp = () => {
+                                      window.removeEventListener("pointermove", onMove);
+                                      window.removeEventListener("pointerup", onUp);
+                                      setKfDrag(null);
+                                      if (to !== f) {
+                                        onUpdateItem(item.id, {
+                                          transform: moveKeyframesAt(item.transform, f, to, item.durationInFrames),
+                                        });
+                                      } else {
+                                        onSeekFrame(item.startFrame + f);
+                                      }
+                                    };
+                                    window.addEventListener("pointermove", onMove);
+                                    window.addEventListener("pointerup", onUp);
+                                  }}
+                                >
+                                  ◆
+                                </span>
+                              );
+                            })
+                          : null}
 
                         {item.sourceAssetId && waveforms[item.sourceAssetId] ? (
                           <ClipWaveform

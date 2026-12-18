@@ -1533,6 +1533,7 @@ export function App() {
                   onApplyZoom={(itemId, preset) => dispatch({ type: "zoom.apply", itemIds: [itemId], preset })}
                   captionStyle={captionStyleOf(timeline)}
                   onAutoPlaceCaptions={handleAutoPlaceCaptions}
+                  onSeekFrame={seekPaused}
                   onSetCaptionStyle={(preset, patch) =>
                     dispatch({ type: "captionStyle.set", preset: preset ?? undefined, patch })
                   }

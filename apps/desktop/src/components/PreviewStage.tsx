@@ -9,7 +9,7 @@ import {
   type MutableRefObject,
 } from "react";
 import { captionCss, captionStyleOf } from "../editor/captions";
-import { evalTransform } from "../editor/keyframes";
+import { evalTransform, setPropValue, valueAt } from "../editor/keyframes";
 import { resolveTransitions } from "../editor/transitions";
 import { PreviewAudioEngine } from "../audio/previewAudioEngine";
 import {
@@ -233,6 +233,14 @@ export const PreviewStage = memo(function PreviewStage({
     if (!found || found.kind === "audio") return null;
     return found;
   }, [activeItems, timeline.selectedId]);
+  // 选中画面在播放头处的实际变换（含关键帧动画），控制框与读数按它绘制
+  const selectedLiveTransform = useMemo(
+    () =>
+      selectedActiveVisual
+        ? evalTransform(selectedActiveVisual.transform, Math.max(0, playheadFrame - selectedActiveVisual.startFrame))
+        : null,
+    [playheadFrame, selectedActiveVisual]
+  );
 
   const textOverlays = useMemo(
     () => activeItems.filter((i) => i.kind === "text"),
@@ -950,8 +958,10 @@ export const PreviewStage = memo(function PreviewStage({
 
     const originX = e.clientX;
     const originY = e.clientY;
-    const baseTx = item.transform.x;
-    const baseTy = item.transform.y;
+    // 有关键帧动画时以播放头处的实际值为起点，并在播放头处自动打点
+    const local = Math.max(0, Math.min(item.durationInFrames - 1, playheadFrame - item.startFrame));
+    const baseTx = valueAt(item.transform, "x", local);
+    const baseTy = valueAt(item.transform, "y", local);
     let rafId = 0;
     let latestEv: PointerEvent | null = null;
 
@@ -965,12 +975,9 @@ export const PreviewStage = memo(function PreviewStage({
       let nextY = Math.max(-100, Math.min(100, baseTy + dyPct));
       if (Math.abs(nextX) < 1.5) nextX = 0;
       if (Math.abs(nextY) < 1.5) nextY = 0;
+      const withX = setPropValue(item.transform, "x", Math.round(nextX * 10) / 10, local);
       onUpdateItem(item.id, {
-        transform: {
-          ...item.transform,
-          x: Math.round(nextX * 10) / 10,
-          y: Math.round(nextY * 10) / 10,
-        },
+        transform: setPropValue(withX, "y", Math.round(nextY * 10) / 10, local),
       });
     };
 
@@ -999,10 +1006,11 @@ export const PreviewStage = memo(function PreviewStage({
     e.stopPropagation();
     onBeginGesture();
 
-    const cx = rect.left + rect.width * (0.5 + item.transform.x / 100);
-    const cy = rect.top + rect.height * (0.5 + item.transform.y / 100);
+    const local = Math.max(0, Math.min(item.durationInFrames - 1, playheadFrame - item.startFrame));
+    const cx = rect.left + rect.width * (0.5 + valueAt(item.transform, "x", local) / 100);
+    const cy = rect.top + rect.height * (0.5 + valueAt(item.transform, "y", local) / 100);
     const baseDist = Math.max(12, Math.hypot(e.clientX - cx, e.clientY - cy));
-    const baseScale = item.transform.scaleX;
+    const baseScale = valueAt(item.transform, "scale", local);
     let rafId = 0;
     let latestEv: PointerEvent | null = null;
 
@@ -1016,7 +1024,7 @@ export const PreviewStage = memo(function PreviewStage({
         Math.min(3.5, Math.round(baseScale * (curDist / baseDist) * 100) / 100)
       );
       onUpdateItem(item.id, {
-        transform: { ...item.transform, scaleX: nextScale, scaleY: nextScale },
+        transform: setPropValue(item.transform, "scale", nextScale, local),
       });
     };
 
@@ -1305,7 +1313,7 @@ export const PreviewStage = memo(function PreviewStage({
             <div
               className="canvas-transform-box"
               style={{
-                transform: `translate(${selectedActiveVisual.transform.x}%, ${selectedActiveVisual.transform.y}%) scale(${selectedActiveVisual.transform.scaleX}, ${selectedActiveVisual.transform.scaleY}) rotate(${selectedActiveVisual.transform.rotation}deg)`,
+                transform: `translate(${selectedLiveTransform?.x ?? 0}%, ${selectedLiveTransform?.y ?? 0}%) scale(${selectedLiveTransform?.scaleX ?? 1}, ${selectedLiveTransform?.scaleY ?? 1}) rotate(${selectedLiveTransform?.rotation ?? 0}deg)`,
               }}
               onPointerDown={(e) => startCanvasMove(e, selectedActiveVisual)}
               title="直接拖动移动画面位置，拖动四角控制点缩放"
@@ -1323,9 +1331,9 @@ export const PreviewStage = memo(function PreviewStage({
           {selectedActiveVisual && !previewingDraft && (
             <div className="canvas-hud-pill">
               <span className="mono">
-                X:{selectedActiveVisual.transform.x.toFixed(0)}% Y:
-                {selectedActiveVisual.transform.y.toFixed(0)}% ·{" "}
-                {Math.round(selectedActiveVisual.transform.scaleX * 100)}%
+                X:{(selectedLiveTransform?.x ?? 0).toFixed(0)}% Y:
+                {(selectedLiveTransform?.y ?? 0).toFixed(0)}% ·{" "}
+                {Math.round((selectedLiveTransform?.scaleX ?? 1) * 100)}%
               </span>
               <button
                 className="btn-xs"

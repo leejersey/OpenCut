@@ -2679,3 +2679,55 @@ body,
 .cap-del {
   flex: none;
 }
+
+/* 关键帧 */
+.kf-row {
+  margin-bottom: 4px;
+}
+.kf-row.animated .slider-row span {
+  color: #fde68a;
+}
+.kf-controls {
+  display: flex;
+  gap: 4px;
+  align-items: center;
+  margin: -2px 0 6px;
+}
+.kf-nav,
+.kf-diamond,
+.kf-clear {
+  padding: 0 5px;
+  border: none;
+  border-radius: 3px;
+  background: rgba(148, 163, 184, 0.12);
+  color: inherit;
+  cursor: pointer;
+  font-size: 11px;
+  line-height: 18px;
+}
+.kf-nav:disabled,
+.kf-diamond:disabled {
+  opacity: 0.35;
+  cursor: default;
+}
+.kf-diamond.on {
+  color: #facc15;
+}
+.kf-diamond.partial {
+  color: #fde68a;
+}
+.kf-easing {
+  font-size: 11px;
+  padding: 0 2px;
+}
+.clip-kf {
+  position: absolute;
+  bottom: 1px;
+  transform: translateX(-50%);
+  font-size: 9px;
+  line-height: 10px;
+  color: #facc15;
+  cursor: ew-resize;
+  z-index: 4;
+  text-shadow: 0 0 2px rgba(0, 0, 0, 0.8);
+}
