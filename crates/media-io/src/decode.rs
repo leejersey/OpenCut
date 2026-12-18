@@ -206,7 +206,8 @@ pub fn extract_pcm_f32_range(
 
 /// 计算归一化波形峰值数组（0.0..=1.0），用于时间轴音频块可视化
 pub fn compute_waveform_peaks(path: &Path, buckets: usize) -> MediaIoResult<Vec<f32>> {
-    let buckets = buckets.clamp(16, 4096);
+    // 时间轴按每秒固定密度请求（片段按源区间切片显示），长素材需要更多桶
+    let buckets = buckets.clamp(16, 200_000);
     let samples = extract_pcm_f32(path, 8_000, 1)?;
     if samples.is_empty() {
         return Ok(vec![0.0; buckets]);

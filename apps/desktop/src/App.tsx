@@ -28,6 +28,7 @@ import { captionStyleOf } from "./editor/captions";
 import { docContentChanged } from "./editor/docIdentity";
 import { findNextAdjacent } from "./editor/transitions";
 import { createPlayheadStore, WithPlayhead } from "./editor/playheadStore";
+import { waveformBucketsFor, type WaveformData } from "./editor/timelineView";
 import {
   createEditorHistory,
   historyReduce,
@@ -132,7 +133,7 @@ export function App() {
   pendingProposalRef.current = pendingProposal;
   const [previewingDraft, setPreviewingDraft] = useState(false);
   const [transcribingAssetId, setTranscribingAssetId] = useState<string | null>(null);
-  const [waveforms, setWaveforms] = useState<Record<string, number[]>>({});
+  const [waveforms, setWaveforms] = useState<Record<string, WaveformData>>({});
   const [clipboardItems, setClipboardItems] = useState<TimelineItem[]>([]);
   const [draggingAsset, setDraggingAsset] = useState<DraggingAssetState | null>(null);
   const assetDropPreviewRef = useRef<AssetDropPreview | null>(null);
@@ -173,10 +174,11 @@ export function App() {
       if (!path || requestedWaveformsRef.current.has(asset.id)) continue;
       requestedWaveformsRef.current.add(asset.id);
       desktopBridge
-        .getAssetWaveform(path, 64)
+        .getAssetWaveform(path, waveformBucketsFor(asset.durationSec))
         .then((peaks) => {
-          if (peaks.length > 0) {
-            setWaveforms((prev) => ({ ...prev, [asset.id]: peaks }));
+          if (peaks.length > 0 && asset.durationSec && asset.durationSec > 0) {
+            const data: WaveformData = { peaks, durationSec: asset.durationSec };
+            setWaveforms((prev) => ({ ...prev, [asset.id]: data }));
           }
         })
         .catch(() => {});
@@ -1401,107 +1403,103 @@ export function App() {
       </div>
 
       <div className={agentRunning ? "timeline-shell timeline-locked" : "timeline-shell"}>
-        <WithPlayhead store={playheadStore}>
-          {(frame) => (
-            <TimelinePanel
-              timeline={timeline}
-              waveforms={waveforms}
-              playheadFrame={frame}
-              toolMode={toolMode}
-              snapEnabled={snapEnabled}
-              hasClipboard={clipboardItems.length > 0}
-              zoomCommand={zoomCommand}
-              draggingAsset={draggingAsset}
-              onChangeToolMode={setToolMode}
-              onAssetDropPreviewChange={handleAssetDropPreviewChange}
-              onToggleSnap={() => setSnapEnabled((s) => !s)}
-              onToggleMagnetic={() =>
-                dispatch({ type: "tl.setMagnetic", enabled: getActiveTimeline(doc).magnetic === false })
-              }
-              onSeekFrame={(f) => {
-                setIsPlaying(false);
-                setPlaybackSpeed(1);
-                setPlayheadFrame(Math.max(0, f));
-              }}
-              onSelectItems={(itemIds) => dispatch({ type: "select", itemIds })}
-              onBeginGesture={() => dispatch({ type: "history.beginGesture" })}
-              onEndGesture={() => dispatch({ type: "history.endGesture" })}
-              onMoveItem={(itemId, startFrame, trackId) =>
-                dispatch({ type: "item.move", itemId, startFrame, trackId })
-              }
-              onMoveBatch={(moves) => dispatch({ type: "item.moveBatch", moves })}
-              onMoveItemToNewTrack={(itemId, kind, startFrame) =>
-                dispatch({ type: "item.moveToNewTrack", itemId, kind, startFrame })
-              }
-              onTrimLeft={(itemId, newStartFrame) =>
-                dispatch({ type: "item.trimLeft", itemId, newStartFrame })
-              }
-              onTrimRight={(itemId, newEndFrame) =>
-                dispatch({ type: "item.trimRight", itemId, newEndFrame })
-              }
-              onUpdateItem={(itemId, patch) => dispatch({ type: "item.update", itemId, patch })}
-              onSplitClipAtFrame={(itemId, splitFrame) =>
-                dispatch({ type: "item.split", itemId, splitFrame })
-              }
-              onRefineCuts={handleRefineCuts}
-              onZoomJumpCuts={handleZoomJumpCuts}
-              onNormalizeLoudness={handleNormalizeLoudness}
-              timelineList={doc.timelines.map((t) => ({ id: t.id, name: t.name }))}
-              onSwitchTimeline={(timelineId) => dispatch({ type: "tl.switch", timelineId })}
-              onReframe={handleReframe}
-              onSplitAtPlayhead={(allTracks = false) =>
-                dispatch({ type: "item.splitAtPlayhead", frame: playheadFrameRef.current, allTracks })
-              }
-              onTrimToPlayheadLeft={handleTrimLeftToPlayhead}
-              onTrimToPlayheadRight={() =>
-                dispatch({ type: "item.trimToPlayheadRight", frame: playheadFrameRef.current, ripple: true })
-              }
-              onToggleDisabledSelected={() => {
-                if (timeline.selectedIds.length > 0) {
-                  dispatch({ type: "item.toggleDisabled", itemIds: timeline.selectedIds });
-                }
-              }}
-              onAddMarkerAtPlayhead={() => dispatch({ type: "marker.add", fromFrame: playheadFrameRef.current })}
-              onRemoveMarker={(markerId) => dispatch({ type: "marker.remove", markerId })}
-              onDeleteSelected={() => {
-                if (timeline.selectedIds.length > 0) {
-                  dispatch({ type: "item.remove", itemIds: timeline.selectedIds });
-                }
-              }}
-              onRippleDeleteSelected={() => {
-                if (timeline.selectedIds.length > 0) {
-                  dispatch({ type: "item.rippleDelete", itemIds: timeline.selectedIds });
-                }
-              }}
-              onCopySelected={() => {
-                if (timeline.selectedIds.length > 0) {
-                  const set = new Set(timeline.selectedIds);
-                  const picked = timeline.items.filter((i) => set.has(i.id));
-                  setClipboardItems(picked);
-                  setStatusMessage(`已复制 ${picked.length} 个片段`);
-                }
-              }}
-              onCutSelected={handleCutSelected}
-              onPasteAtFrame={(frame) => {
-                if (clipboardItems.length > 0) {
-                  dispatch({ type: "item.paste", items: clipboardItems, atFrame: frame });
-                }
-              }}
-              onDuplicateItem={(itemId) => dispatch({ type: "item.duplicate", itemId })}
-              onAddTextAtFrame={(frame) => {
-                const clip = buildTextClip(doc, "OpenCut 文字层", frame, timeline.fps * 3);
-                dispatch({ type: "item.add", item: clip });
-              }}
-              onAddTrack={(kind) => dispatch({ type: "track.add", kind })}
-              onRemoveTrack={(trackId) => dispatch({ type: "track.remove", trackId })}
-              onToggleTrackFlag={(trackId, flag) =>
-                dispatch({ type: "track.toggleFlag", trackId, flag })
-              }
-              onImportSrt={handleImportSrt}
-              onExportSrt={handleExportSrt}
-            />
-          )}
-        </WithPlayhead>
+        <TimelinePanel
+          timeline={timeline}
+          waveforms={waveforms}
+          playheadStore={playheadStore}
+          toolMode={toolMode}
+          snapEnabled={snapEnabled}
+          hasClipboard={clipboardItems.length > 0}
+          zoomCommand={zoomCommand}
+          draggingAsset={draggingAsset}
+          onChangeToolMode={setToolMode}
+          onAssetDropPreviewChange={handleAssetDropPreviewChange}
+          onToggleSnap={() => setSnapEnabled((s) => !s)}
+          onToggleMagnetic={() =>
+            dispatch({ type: "tl.setMagnetic", enabled: getActiveTimeline(doc).magnetic === false })
+          }
+          onSeekFrame={(f) => {
+            setIsPlaying(false);
+            setPlaybackSpeed(1);
+            setPlayheadFrame(Math.max(0, f));
+          }}
+          onSelectItems={(itemIds) => dispatch({ type: "select", itemIds })}
+          onBeginGesture={() => dispatch({ type: "history.beginGesture" })}
+          onEndGesture={() => dispatch({ type: "history.endGesture" })}
+          onMoveItem={(itemId, startFrame, trackId) =>
+            dispatch({ type: "item.move", itemId, startFrame, trackId })
+          }
+          onMoveBatch={(moves) => dispatch({ type: "item.moveBatch", moves })}
+          onMoveItemToNewTrack={(itemId, kind, startFrame) =>
+            dispatch({ type: "item.moveToNewTrack", itemId, kind, startFrame })
+          }
+          onTrimLeft={(itemId, newStartFrame) =>
+            dispatch({ type: "item.trimLeft", itemId, newStartFrame })
+          }
+          onTrimRight={(itemId, newEndFrame) =>
+            dispatch({ type: "item.trimRight", itemId, newEndFrame })
+          }
+          onUpdateItem={(itemId, patch) => dispatch({ type: "item.update", itemId, patch })}
+          onSplitClipAtFrame={(itemId, splitFrame) =>
+            dispatch({ type: "item.split", itemId, splitFrame })
+          }
+          onRefineCuts={handleRefineCuts}
+          onZoomJumpCuts={handleZoomJumpCuts}
+          onNormalizeLoudness={handleNormalizeLoudness}
+          timelineList={doc.timelines.map((t) => ({ id: t.id, name: t.name }))}
+          onSwitchTimeline={(timelineId) => dispatch({ type: "tl.switch", timelineId })}
+          onReframe={handleReframe}
+          onSplitAtPlayhead={(allTracks = false) =>
+            dispatch({ type: "item.splitAtPlayhead", frame: playheadFrameRef.current, allTracks })
+          }
+          onTrimToPlayheadLeft={handleTrimLeftToPlayhead}
+          onTrimToPlayheadRight={() =>
+            dispatch({ type: "item.trimToPlayheadRight", frame: playheadFrameRef.current, ripple: true })
+          }
+          onToggleDisabledSelected={() => {
+            if (timeline.selectedIds.length > 0) {
+              dispatch({ type: "item.toggleDisabled", itemIds: timeline.selectedIds });
+            }
+          }}
+          onAddMarkerAtPlayhead={() => dispatch({ type: "marker.add", fromFrame: playheadFrameRef.current })}
+          onRemoveMarker={(markerId) => dispatch({ type: "marker.remove", markerId })}
+          onDeleteSelected={() => {
+            if (timeline.selectedIds.length > 0) {
+              dispatch({ type: "item.remove", itemIds: timeline.selectedIds });
+            }
+          }}
+          onRippleDeleteSelected={() => {
+            if (timeline.selectedIds.length > 0) {
+              dispatch({ type: "item.rippleDelete", itemIds: timeline.selectedIds });
+            }
+          }}
+          onCopySelected={() => {
+            if (timeline.selectedIds.length > 0) {
+              const set = new Set(timeline.selectedIds);
+              const picked = timeline.items.filter((i) => set.has(i.id));
+              setClipboardItems(picked);
+              setStatusMessage(`已复制 ${picked.length} 个片段`);
+            }
+          }}
+          onCutSelected={handleCutSelected}
+          onPasteAtFrame={(frame) => {
+            if (clipboardItems.length > 0) {
+              dispatch({ type: "item.paste", items: clipboardItems, atFrame: frame });
+            }
+          }}
+          onDuplicateItem={(itemId) => dispatch({ type: "item.duplicate", itemId })}
+          onAddTextAtFrame={(frame) => {
+            const clip = buildTextClip(doc, "OpenCut 文字层", frame, timeline.fps * 3);
+            dispatch({ type: "item.add", item: clip });
+          }}
+          onAddTrack={(kind) => dispatch({ type: "track.add", kind })}
+          onRemoveTrack={(trackId) => dispatch({ type: "track.remove", trackId })}
+          onToggleTrackFlag={(trackId, flag) =>
+            dispatch({ type: "track.toggleFlag", trackId, flag })
+          }
+          onImportSrt={handleImportSrt}
+          onExportSrt={handleExportSrt}
+        />
         {agentRunning && <div className="timeline-lock-badge">AI 剪辑中 · 时间轴只读</div>}
       </div>
 

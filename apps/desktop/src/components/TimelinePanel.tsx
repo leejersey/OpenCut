@@ -2,6 +2,14 @@ import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { resolveTransitions, transitionLabel } from "../editor/transitions";
 import { defaultTrackKindForClip, isClipCompatibleWithTrack } from "../editor/reducer";
 import type { EditorToolMode } from "../editor/shortcuts";
+import { usePlayheadFrame, type PlayheadStore } from "../editor/playheadStore";
+import {
+  rangeIntersects,
+  rulerStepSec,
+  visibleFrameRange,
+  waveformBars,
+  type WaveformData,
+} from "../editor/timelineView";
 import {
   collectTimelineSnapPoints,
   snapEdgeFrame,
@@ -37,8 +45,9 @@ export interface AssetDropPreview {
 
 interface TimelinePanelProps {
   timeline: Timeline;
-  waveforms: Record<string, number[]>;
-  playheadFrame: number;
+  waveforms: Record<string, WaveformData>;
+  /** 播放头外部 store：只有播放头竖线订阅它，播放时整条时间轴不再逐帧重渲染 */
+  playheadStore: PlayheadStore;
   toolMode: EditorToolMode;
   snapEnabled: boolean;
   hasClipboard: boolean;
@@ -153,23 +162,69 @@ function assetToClipKind(kind: MediaAsset["kind"]): ClipKind {
   return "video";
 }
 
-/** 单 <svg> <path> 波形渲染（替代 64 个 <span> DOM 节点，彻底消除高频 Diff 开销） */
-const ClipWaveform = memo(function ClipWaveform({ peaks }: { peaks: number[] }) {
+const MIN_PX_PER_SEC = 0.5;
+const MAX_PX_PER_SEC = 240;
+/** 缩放级别：允许小于 1px/s，长达数小时的时间轴也能整屏显示 */
+function clampZoom(pxPerSec: number): number {
+  return Math.min(MAX_PX_PER_SEC, Math.max(MIN_PX_PER_SEC, Math.round(pxPerSec * 100) / 100));
+}
+
+function formatRulerLabel(sec: number): string {
+  if (sec < 60) return `${sec}s`;
+  const h = Math.floor(sec / 3600);
+  const m = Math.floor((sec % 3600) / 60);
+  const ss = String(sec % 60).padStart(2, "0");
+  return h > 0 ? `${h}:${String(m).padStart(2, "0")}:${ss}` : `${m}:${ss}`;
+}
+
+/** 视口刷新粒度：滚动超过 1/4 屏才重渲染（可见范围左右已各多渲染一屏） */
+const WAVEFORM_BLOCK_PX = 256;
+
+/**
+ * 片段波形：只取该片段的源区间（入点 → 出点），并且只画落在可见范围内的那一段，
+ * 单个 <svg> <path>，柱子约 3px 一根。
+ */
+const ClipWaveform = memo(function ClipWaveform({
+  data,
+  srcStartSec,
+  srcEndSec,
+  clipWidthPx,
+  visibleFromPx,
+  visibleToPx,
+}: {
+  data: WaveformData;
+  srcStartSec: number;
+  srcEndSec: number;
+  clipWidthPx: number;
+  visibleFromPx: number;
+  visibleToPx: number;
+}) {
+  const x0 = Math.max(0, Math.floor(visibleFromPx / WAVEFORM_BLOCK_PX) * WAVEFORM_BLOCK_PX);
+  const x1 = Math.min(clipWidthPx, Math.ceil(visibleToPx / WAVEFORM_BLOCK_PX) * WAVEFORM_BLOCK_PX);
   const pathD = useMemo(() => {
+    if (x1 - x0 < 1 || clipWidthPx <= 0) return "";
+    const span = srcEndSec - srcStartSec;
+    const bars = waveformBars(
+      data,
+      srcStartSec + (span * x0) / clipWidthPx,
+      srcStartSec + (span * x1) / clipWidthPx,
+      Math.max(1, Math.floor((x1 - x0) / 3))
+    );
     let d = "";
-    const n = peaks.length;
-    for (let i = 0; i < n; i += 1) {
-      const h = Math.max(12, Math.round(peaks[i] * 100));
-      const y = 100 - h;
-      d += `M${i} 100V${y}h0.68V100Z`;
+    for (let i = 0; i < bars.length; i += 1) {
+      const h = Math.max(4, Math.round(bars[i] * 100));
+      d += `M${i} 100V${100 - h}h0.68V100Z`;
     }
     return d;
-  }, [peaks]);
+  }, [data, srcStartSec, srcEndSec, clipWidthPx, x0, x1]);
+  if (!pathD) return null;
+  const barCount = Math.max(1, Math.floor((x1 - x0) / 3));
 
   return (
     <svg
       className="clip-waveform-svg"
-      viewBox={`0 0 ${Math.max(1, peaks.length)} 100`}
+      style={{ left: `${x0}px`, width: `${x1 - x0}px` }}
+      viewBox={`0 0 ${barCount} 100`}
       preserveAspectRatio="none"
       aria-hidden="true"
     >
@@ -178,10 +233,33 @@ const ClipWaveform = memo(function ClipWaveform({ peaks }: { peaks: number[] }) 
   );
 });
 
+/** 播放头竖线：独立订阅播放头 store；播放头离开视口时整页跟随 */
+function PlayheadLine({
+  store,
+  pxPerFrame,
+  scrollRef,
+}: {
+  store: PlayheadStore;
+  pxPerFrame: number;
+  scrollRef: React.RefObject<HTMLDivElement | null>;
+}) {
+  const frame = usePlayheadFrame(store);
+  const x = frame * pxPerFrame;
+  useEffect(() => {
+    const el = scrollRef.current;
+    if (!el) return;
+    if (x < el.scrollLeft || x > el.scrollLeft + el.clientWidth - 24) {
+      el.scrollLeft = Math.max(0, x - el.clientWidth * 0.1);
+    }
+  }, [x, scrollRef]);
+  return <div className="playhead-line" style={{ left: `${x}px` }} />;
+}
+
+
 export const TimelinePanel = memo(function TimelinePanel({
   timeline,
   waveforms,
-  playheadFrame,
+  playheadStore,
   toolMode,
   snapEnabled,
   hasClipboard,
@@ -245,12 +323,48 @@ export const TimelinePanel = memo(function TimelinePanel({
   const bladeRafRef = useRef<number>(0);
   const dragRef = useRef<DragState | null>(null);
 
+  // 视口（虚拟化）：只渲染可见范围 ± 一屏内的片段 / 刻度 / 标记
+  const [viewport, setViewport] = useState({ left: 0, width: 1600 });
+  const viewportRafRef = useRef(0);
+  const syncViewport = useCallback(() => {
+    if (viewportRafRef.current) return;
+    viewportRafRef.current = requestAnimationFrame(() => {
+      viewportRafRef.current = 0;
+      const el = tracksContainerRef.current;
+      if (!el) return;
+      const width = Math.max(1, el.clientWidth);
+      const quantum = Math.max(1, width / 4);
+      const left = Math.round(el.scrollLeft / quantum) * quantum;
+      setViewport((prev) => (prev.left === left && prev.width === width ? prev : { left, width }));
+    });
+  }, []);
+  useEffect(() => {
+    const el = tracksContainerRef.current;
+    if (!el) return;
+    syncViewport();
+    const ro = new ResizeObserver(syncViewport);
+    ro.observe(el);
+    return () => {
+      ro.disconnect();
+      if (viewportRafRef.current) cancelAnimationFrame(viewportRafRef.current);
+      viewportRafRef.current = 0;
+    };
+  }, [syncViewport]);
+
   const pxPerFrame = pxPerSecond / Math.max(1, timeline.fps);
   const totalFrames = Math.max(
     timeline.fps * 35,
     getTimelineEndFrame(timeline) + timeline.fps * 12
   );
   const contentWidthPx = Math.ceil(totalFrames * pxPerFrame);
+  const visRange = useMemo(
+    () => visibleFrameRange(viewport.left, viewport.width, pxPerFrame),
+    [viewport, pxPerFrame]
+  );
+  const isPinnedByDrag = (id: string) =>
+    liveDrag ? (liveDrag.mode === "move" ? liveDrag.itemIds.has(id) : liveDrag.itemId === id) : false;
+  const visibleFromPx = viewport.left - viewport.width;
+  const visibleToPx = viewport.left + viewport.width * 2;
   const snapThresholdFrames = snapEnabled ? Math.max(2, Math.round(10 / pxPerFrame)) : 0;
 
   const fitTimelineToViewport = useCallback(() => {
@@ -259,7 +373,7 @@ export const TimelinePanel = memo(function TimelinePanel({
     const endFrames = Math.max(timeline.fps * 5, getTimelineEndFrame(timeline));
     const endSec = endFrames / Math.max(1, timeline.fps);
     const availableW = Math.max(200, el.clientWidth - 48);
-    const fitted = Math.max(18, Math.min(240, Math.floor(availableW / endSec)));
+    const fitted = clampZoom(availableW / endSec);
     setPxPerSecond(fitted);
     el.scrollLeft = 0;
   }, [timeline]);
@@ -268,9 +382,9 @@ export const TimelinePanel = memo(function TimelinePanel({
   useEffect(() => {
     if (!zoomCommand) return;
     if (zoomCommand.kind === "in") {
-      setPxPerSecond((p) => Math.min(240, Math.round(p * 1.25)));
+      setPxPerSecond((p) => clampZoom(p * 1.25));
     } else if (zoomCommand.kind === "out") {
-      setPxPerSecond((p) => Math.max(18, Math.round(p * 0.8)));
+      setPxPerSecond((p) => clampZoom(p * 0.8));
     } else if (zoomCommand.kind === "fit") {
       fitTimelineToViewport();
     }
@@ -289,8 +403,8 @@ export const TimelinePanel = memo(function TimelinePanel({
 
   const bladeSnapPoints = useMemo(() => {
     if (toolMode !== "blade") return [];
-    return collectTimelineSnapPoints(timeline, { playheadFrame });
-  }, [playheadFrame, timeline, toolMode]);
+    return collectTimelineSnapPoints(timeline, {});
+  }, [timeline, toolMode]);
 
   const resolvedTransitions = useMemo(() => resolveTransitions(timeline), [timeline]);
 
@@ -320,14 +434,16 @@ export const TimelinePanel = memo(function TimelinePanel({
   }, [contextMenu]);
 
   const rulerTicks = useMemo(() => {
-    const stepSec = pxPerSecond >= 110 ? 1 : pxPerSecond >= 45 ? 2 : 5;
+    const stepSec = rulerStepSec(pxPerSecond);
+    const fps = Math.max(1, timeline.fps);
     const ticks: number[] = [];
-    const maxSec = Math.ceil(totalFrames / timeline.fps);
-    for (let s = 0; s <= maxSec; s += stepSec) {
+    const fromSec = Math.max(0, Math.floor(visRange.from / fps / stepSec) * stepSec);
+    const maxSec = Math.min(Math.ceil(totalFrames / fps), Math.ceil(visRange.to / fps));
+    for (let s = fromSec; s <= maxSec; s += stepSec) {
       ticks.push(s);
     }
     return ticks;
-  }, [pxPerSecond, totalFrames, timeline.fps]);
+  }, [pxPerSecond, totalFrames, timeline.fps, visRange]);
 
   const frameFromClientX = useCallback(
     (clientX: number) => {
@@ -395,7 +511,7 @@ export const TimelinePanel = memo(function TimelinePanel({
         ? draggingAsset.asset.durationSec
         : 5;
     const durationInFrames = Math.max(1, Math.round(durSec * timeline.fps));
-    const points = collectTimelineSnapPoints(timeline, { playheadFrame });
+    const points = collectTimelineSnapPoints(timeline, { playheadFrame: playheadStore.get() });
     let rafId = 0;
     let latestX = draggingAsset.startClientX;
     let latestY = draggingAsset.startClientY;
@@ -478,7 +594,7 @@ export const TimelinePanel = memo(function TimelinePanel({
     draggingAsset,
     frameFromClientX,
     onAssetDropPreviewChange,
-    playheadFrame,
+    playheadStore,
     resolveTrackHit,
     snapThresholdFrames,
     timeline,
@@ -494,7 +610,7 @@ export const TimelinePanel = memo(function TimelinePanel({
       const mouseOffsetX = e.clientX - rect.left;
       const anchorFrame = (el.scrollLeft + mouseOffsetX) / pxPerFrame;
       const factor = e.deltaY < 0 ? 1.16 : 0.86;
-      const nextPxPerSec = Math.max(18, Math.min(240, Math.round(pxPerSecond * factor)));
+      const nextPxPerSec = clampZoom(pxPerSecond * factor);
       if (nextPxPerSec === pxPerSecond) return;
       const nextPxPerFrame = nextPxPerSec / Math.max(1, timeline.fps);
       setPxPerSecond(nextPxPerSec);
@@ -649,7 +765,7 @@ export const TimelinePanel = memo(function TimelinePanel({
 
     onBeginGesture();
     const snapPoints = collectTimelineSnapPoints(timeline, {
-      playheadFrame,
+      playheadFrame: playheadStore.get(),
       excludeItemIds: groupItems.map((g) => g.id),
     });
 
@@ -1136,6 +1252,7 @@ export const TimelinePanel = memo(function TimelinePanel({
           className={`timeline-scroll ${toolMode === "blade" ? "blade-cursor" : ""}`}
           ref={tracksContainerRef}
           onScroll={(e) => {
+            syncViewport();
             if (trackHeadersRef.current) {
               trackHeadersRef.current.scrollTop = e.currentTarget.scrollTop;
             }
@@ -1148,7 +1265,8 @@ export const TimelinePanel = memo(function TimelinePanel({
               bladeRafRef.current = requestAnimationFrame(() => {
                 bladeRafRef.current = 0;
                 const raw = frameFromClientX(clientX);
-                const hit = snapEdgeFrame(bladeSnapPoints, raw, snapThresholdFrames);
+                const playheadPoint: SnapPoint = { frame: playheadStore.get(), type: "playhead" };
+                const hit = snapEdgeFrame([playheadPoint, ...bladeSnapPoints], raw, snapThresholdFrames);
                 setBladeHoverFrame((prev) => (prev === hit.frame ? prev : hit.frame));
               });
             }
@@ -1176,10 +1294,12 @@ export const TimelinePanel = memo(function TimelinePanel({
                   className="ruler-tick"
                   style={{ left: `${sec * pxPerSecond}px` }}
                 >
-                  <span>{sec}s</span>
+                  <span>{formatRulerLabel(sec)}</span>
                 </div>
               ))}
-              {timeline.markers.map((mk) => (
+              {timeline.markers
+                .filter((mk) => mk.fromFrame >= visRange.from && mk.fromFrame <= visRange.to)
+                .map((mk) => (
                 <button
                   key={mk.id}
                   className="ruler-marker"
@@ -1209,7 +1329,11 @@ export const TimelinePanel = memo(function TimelinePanel({
             {timeline.trackOrder.map((trackId) => {
               const flags = timeline.tracks[trackId];
               if (!flags) return null;
-              const trackItems = itemsByTrack.get(trackId) ?? [];
+              const trackItems = (itemsByTrack.get(trackId) ?? []).filter(
+                (item) =>
+                  isPinnedByDrag(item.id) ||
+                  rangeIntersects(item.startFrame, item.startFrame + item.durationInFrames, visRange)
+              );
               const showGhostHere =
                 assetPreview && assetPreview.compatible && assetPreview.trackId === trackId;
 
@@ -1257,6 +1381,9 @@ export const TimelinePanel = memo(function TimelinePanel({
                     const fadeInW = Math.min(width * 0.48, effectiveFadeIn * pxPerFrame);
                     const fadeOutW = Math.min(width * 0.48, effectiveFadeOut * pxPerFrame);
                     const durText = `${(effectiveDur / timeline.fps).toFixed(1)}s`;
+                    const fpsSafe = Math.max(1, timeline.fps);
+                    const srcStartSec =
+                      (item.srcInFrame + (effectiveStart - item.startFrame) * item.playbackRate) / fpsSafe;
 
                     return (
                       <div
@@ -1317,8 +1444,15 @@ export const TimelinePanel = memo(function TimelinePanel({
                           </>
                         )}
 
-                        {item.sourceAssetId && waveforms[item.sourceAssetId]?.length ? (
-                          <ClipWaveform peaks={waveforms[item.sourceAssetId]} />
+                        {item.sourceAssetId && waveforms[item.sourceAssetId] ? (
+                          <ClipWaveform
+                            data={waveforms[item.sourceAssetId]}
+                            srcStartSec={srcStartSec}
+                            srcEndSec={srcStartSec + (effectiveDur * item.playbackRate) / fpsSafe}
+                            clipWidthPx={width}
+                            visibleFromPx={visibleFromPx - left}
+                            visibleToPx={visibleToPx - left}
+                          />
                         ) : null}
 
                         <span className="clip-label">
@@ -1337,7 +1471,11 @@ export const TimelinePanel = memo(function TimelinePanel({
                   })}
 
                   {resolvedTransitions
-                    .filter((t) => t.outgoing.trackId === trackId)
+                    .filter(
+                      (t) =>
+                        t.outgoing.trackId === trackId &&
+                        rangeIntersects(t.startFrame, t.endFrame, visRange)
+                    )
                     .map((t) => (
                       <div
                         key={t.transition.id}
@@ -1405,10 +1543,7 @@ export const TimelinePanel = memo(function TimelinePanel({
               />
             )}
 
-            <div
-              className="playhead-line"
-              style={{ left: `${playheadFrame * pxPerFrame}px` }}
-            />
+            <PlayheadLine store={playheadStore} pxPerFrame={pxPerFrame} scrollRef={tracksContainerRef} />
           </div>
         </div>
       </div>

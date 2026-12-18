@@ -685,8 +685,8 @@ body,
 
 .clip-waveform-svg {
   position: absolute;
-  inset: 6px 4px 2px;
-  width: calc(100% - 8px);
+  top: 6px;
+  bottom: 2px;
   height: calc(100% - 8px);
   opacity: 0.35;
   pointer-events: none;
