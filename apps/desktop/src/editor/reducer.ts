@@ -21,6 +21,7 @@ import {
   reattachAudio,
   regroupRightHalves,
   relinkPasted,
+  rollCut,
   unlinkItems,
 } from "./linked.ts";
 import { applyZoomPreset, planJumpCutZoom, shiftTransform, splitTransform, ZOOM_PRESETS } from "./keyframes.ts";
@@ -51,6 +52,8 @@ export type AtomicAction =
   | { type: "item.reattachAudio"; itemIds: string[] }
   | { type: "item.unlink"; itemIds: string[] }
   | { type: "item.jlCut"; itemId: string; mode: "J" | "L"; frames: number }
+  /** 滚动编辑：移动相邻两段之间的切点（⌥ 拖动切点） */
+  | { type: "item.roll"; leftItemId: string; rightItemId: string; deltaFrames: number }
   | { type: "item.split"; itemId: string; splitFrame: number; rightItemId?: string }
   | { type: "item.splitAtPlayhead"; frame: number; allTracks?: boolean }
   | { type: "item.trimToPlayheadLeft"; frame: number; ripple?: boolean }
@@ -109,6 +112,7 @@ export const MUTATING_ACTION_TYPES = new Set<AtomicAction["type"]>([
   "item.reattachAudio",
   "item.unlink",
   "item.jlCut",
+  "item.roll",
   "item.split",
   "item.splitAtPlayhead",
   "item.trimToPlayheadLeft",
@@ -868,6 +872,11 @@ function reduceAction(doc: ProjectDoc, action: AtomicAction): ProjectDoc {
 
     case "item.jlCut":
       return updateActiveTimeline(doc, (tl) => jlCut(tl, doc.assets, action.itemId, action.mode, action.frames));
+
+    case "item.roll":
+      return updateActiveTimeline(doc, (tl) =>
+        rollCut(tl, doc.assets, action.leftItemId, action.rightItemId, action.deltaFrames)
+      );
 
     case "item.remove":
       return updateActiveTimeline(doc, (tl) => {

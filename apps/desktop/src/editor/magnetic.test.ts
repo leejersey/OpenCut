@@ -152,3 +152,26 @@ test("turning magnetism back on closes existing gaps with overlays following", (
   assert.deepEqual(at(draft.doc, broll.id), [100, 160]);
   assert.deepEqual(at(draft.doc, caption.id), [400, 460]);
 });
+
+test("dropping onto the second half of a clip inserts after it", () => {
+  const { draft, a, b, c } = setup();
+  // c 拖到 a 的后半部分（200 > a 的中点 150）：插到 a 后面
+  draft.dispatch({ type: "item.move", itemId: c.id, startFrame: 200 });
+  assert.deepEqual(at(draft.doc, a.id), [0, 300]);
+  assert.deepEqual(at(draft.doc, c.id), [300, 600]);
+  assert.deepEqual(at(draft.doc, b.id), [600, 900]);
+  // 再拖到 a 的前半部分（100 < 150）：插到 a 前面
+  draft.dispatch({ type: "item.move", itemId: c.id, startFrame: 100 });
+  assert.deepEqual(at(draft.doc, c.id), [0, 300]);
+  assert.deepEqual(at(draft.doc, a.id), [300, 600]);
+});
+
+test("roll edit moves a cut point between two main clips without moving others", () => {
+  const { draft, a, b, c, caption } = setup();
+  draft.dispatch({ type: "item.roll", leftItemId: a.id, rightItemId: b.id, deltaFrames: 30 });
+  assert.deepEqual(at(draft.doc, a.id), [0, 330]);
+  assert.deepEqual(at(draft.doc, b.id), [330, 600]);
+  assert.equal(getActiveTimeline(draft.doc).items.find((i) => i.id === b.id)?.srcInFrame, 330);
+  assert.deepEqual(at(draft.doc, c.id), [600, 900], "总时长不变，后面的片段不动");
+  assert.deepEqual(at(draft.doc, caption.id), [700, 760]);
+});

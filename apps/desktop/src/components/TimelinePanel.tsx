@@ -69,6 +69,8 @@ interface TimelinePanelProps {
   onMoveItemToNewTrack: (itemId: string, kind: TrackKind, startFrame: number) => void;
   onTrimLeft: (itemId: string, newStartFrame: number, solo?: boolean) => void;
   onTrimRight: (itemId: string, newEndFrame: number, solo?: boolean) => void;
+  /** 滚动编辑：移动相邻两段之间的切点 */
+  onRollCut: (leftItemId: string, rightItemId: string, deltaFrames: number) => void;
   /** 分离音频 / 恢复原声 / 取消关联 / J·L 剪辑 */
   onDetachAudio: (itemIds: string[]) => void;
   onReattachAudio: (itemIds: string[]) => void;
@@ -117,6 +119,10 @@ type DragState = {
   lastTargetFrame: number;
   /** ⌥ 拖动：只编辑当前片段，不带动关联片段 */
   solo: boolean;
+  /** ⌥ 拖动相邻两段之间的切点：滚动编辑的另一段（左修剪时是左邻，右修剪时是右邻） */
+  rollNeighbor: TimelineItem | null;
+  /** 跟随修剪的关联片段（同边缘对齐，非 ⌥ 时） */
+  linkedEdge: TimelineItem[];
 };
 
 type LiveDragPreview =
@@ -133,11 +139,17 @@ type LiveDragPreview =
       itemId: string;
       newStartFrame: number;
       newDurationInFrames: number;
+      /** 滚动编辑时的左邻片段 */
+      rollId?: string;
+      /** 跟随修剪的关联片段 */
+      linkedIds?: Set<string>;
     }
   | {
       mode: "trim-right";
       itemId: string;
       newDurationInFrames: number;
+      rollId?: string;
+      linkedIds?: Set<string>;
     }
   | {
       mode: "fade-in";
@@ -287,6 +299,7 @@ export const TimelinePanel = memo(function TimelinePanel({
   onMoveItemToNewTrack,
   onTrimLeft,
   onTrimRight,
+  onRollCut,
   onDetachAudio,
   onReattachAudio,
   onUnlinkItems,
@@ -376,8 +389,13 @@ export const TimelinePanel = memo(function TimelinePanel({
     () => visibleFrameRange(viewport.left, viewport.width, pxPerFrame),
     [viewport, pxPerFrame]
   );
-  const isPinnedByDrag = (id: string) =>
-    liveDrag ? (liveDrag.mode === "move" ? liveDrag.itemIds.has(id) : liveDrag.itemId === id) : false;
+  const isPinnedByDrag = (id: string) => {
+    if (!liveDrag) return false;
+    if (liveDrag.mode === "move") return liveDrag.itemIds.has(id);
+    if (liveDrag.itemId === id) return true;
+    return (liveDrag.mode === "trim-left" || liveDrag.mode === "trim-right") &&
+      (liveDrag.rollId === id || Boolean(liveDrag.linkedIds?.has(id)));
+  };
   const visibleFromPx = viewport.left - viewport.width;
   const visibleToPx = viewport.left + viewport.width * 2;
   const snapThresholdFrames = snapEnabled ? Math.max(2, Math.round(10 / pxPerFrame)) : 0;
@@ -793,6 +811,29 @@ export const TimelinePanel = memo(function TimelinePanel({
       excludeItemIds: groupItems.map((g) => g.id),
     });
 
+    // ⌥ 拖动修剪柄且紧挨着另一段：滚动编辑切点（两段一起变，总长不变）
+    const itemEnd = item.startFrame + item.durationInFrames;
+    const rollNeighbor =
+      solo && (mode === "trim-left" || mode === "trim-right")
+        ? timeline.items.find(
+            (i) =>
+              i.id !== item.id &&
+              i.trackId === item.trackId &&
+              (mode === "trim-left" ? i.startFrame + i.durationInFrames === item.startFrame : i.startFrame === itemEnd)
+          ) ?? null
+        : null;
+    // 非 ⌥ 修剪时，边缘对齐的关联片段（分离出的音频）一起实时预览
+    const linkedEdge =
+      !solo && item.linkGroup && (mode === "trim-left" || mode === "trim-right")
+        ? timeline.items.filter(
+            (i) =>
+              i.id !== item.id &&
+              i.linkGroup === item.linkGroup &&
+              !timeline.tracks[i.trackId]?.locked &&
+              (mode === "trim-left" ? i.startFrame === item.startFrame : i.startFrame + i.durationInFrames === itemEnd)
+          )
+        : [];
+
     dragRef.current = {
       mode,
       primary: item,
@@ -802,7 +843,10 @@ export const TimelinePanel = memo(function TimelinePanel({
       lockedSnap: null,
       lastTargetFrame: item.startFrame,
       solo,
+      rollNeighbor,
+      linkedEdge,
     };
+    const linkedIds = linkedEdge.length ? new Set(linkedEdge.map((i) => i.id)) : undefined;
 
     let pendingNewTrackKind: TrackKind | null = null;
     let finalTrackId = item.trackId;
@@ -917,7 +961,11 @@ export const TimelinePanel = memo(function TimelinePanel({
           )
         );
         const maxStart = state.primary.startFrame + state.primary.durationInFrames - 1;
-        const clampedStart = Math.max(minStart, Math.min(maxStart, snapped.frame));
+        let clampedStart = Math.max(minStart, Math.min(maxStart, snapped.frame));
+        if (state.rollNeighbor) {
+          // 左邻至少保留 1 帧
+          clampedStart = Math.max(clampedStart, state.rollNeighbor.startFrame + 1);
+        }
         const dur = Math.max(
           1,
           state.primary.startFrame + state.primary.durationInFrames - clampedStart
@@ -934,14 +982,24 @@ export const TimelinePanel = memo(function TimelinePanel({
           itemId: state.primary.id,
           newStartFrame: clampedStart,
           newDurationInFrames: dur,
+          rollId: state.rollNeighbor?.id,
+          linkedIds,
         });
         setDragHudText(
-          `入点 ${formatTimecode(clampedStart, timeline.fps)} · ${(dur / timeline.fps).toFixed(2)}s`
+          state.rollNeighbor
+            ? `滚动切点 ${formatTimecode(clampedStart, timeline.fps)} · ${clampedStart - state.primary.startFrame > 0 ? "+" : ""}${clampedStart - state.primary.startFrame} 帧`
+            : `入点 ${formatTimecode(clampedStart, timeline.fps)} · ${(dur / timeline.fps).toFixed(2)}s`
         );
       } else if (state.mode === "trim-right") {
         const rawEnd = state.primary.startFrame + state.primary.durationInFrames + deltaFrames;
         const snapped = snapEdgeFrame(state.snapPoints, rawEnd, snapThresholdFrames);
-        const clampedEnd = Math.max(state.primary.startFrame + 1, snapped.frame);
+        let clampedEnd = Math.max(state.primary.startFrame + 1, snapped.frame);
+        if (state.rollNeighbor) {
+          const n = state.rollNeighbor;
+          // 右邻至少保留 1 帧，且不能把右邻的入点拉到素材开头之前
+          const minEnd = n.startFrame - Math.floor(n.srcInFrame / Math.max(0.05, n.playbackRate));
+          clampedEnd = Math.max(minEnd, Math.min(n.startFrame + n.durationInFrames - 1, clampedEnd));
+        }
         const dur = Math.max(1, clampedEnd - state.primary.startFrame);
         finalTrimEnd = clampedEnd;
 
@@ -954,9 +1012,14 @@ export const TimelinePanel = memo(function TimelinePanel({
           mode: "trim-right",
           itemId: state.primary.id,
           newDurationInFrames: dur,
+          rollId: state.rollNeighbor?.id,
+          linkedIds,
         });
+        const rollDelta = clampedEnd - (state.primary.startFrame + state.primary.durationInFrames);
         setDragHudText(
-          `出点 ${formatTimecode(clampedEnd, timeline.fps)} · ${(dur / timeline.fps).toFixed(2)}s`
+          state.rollNeighbor
+            ? `滚动切点 ${formatTimecode(clampedEnd, timeline.fps)} · ${rollDelta > 0 ? "+" : ""}${rollDelta} 帧`
+            : `出点 ${formatTimecode(clampedEnd, timeline.fps)} · ${(dur / timeline.fps).toFixed(2)}s`
         );
       } else if (state.mode === "fade-in") {
         const nextFade = Math.max(
@@ -1031,12 +1094,24 @@ export const TimelinePanel = memo(function TimelinePanel({
             onMoveItem(state.primary.id, state.lastTargetFrame, finalTrackId, state.solo);
           }
         } else if (state.mode === "trim-left" && finalTrimStart !== state.primary.startFrame) {
-          onTrimLeft(state.primary.id, finalTrimStart, state.solo);
+          if (state.rollNeighbor) {
+            onRollCut(state.rollNeighbor.id, state.primary.id, finalTrimStart - state.primary.startFrame);
+          } else {
+            onTrimLeft(state.primary.id, finalTrimStart, state.solo);
+          }
         } else if (
           state.mode === "trim-right" &&
           finalTrimEnd !== state.primary.startFrame + state.primary.durationInFrames
         ) {
-          onTrimRight(state.primary.id, finalTrimEnd, state.solo);
+          if (state.rollNeighbor) {
+            onRollCut(
+              state.primary.id,
+              state.rollNeighbor.id,
+              finalTrimEnd - (state.primary.startFrame + state.primary.durationInFrames)
+            );
+          } else {
+            onTrimRight(state.primary.id, finalTrimEnd, state.solo);
+          }
         } else if (state.mode === "fade-in" && finalFadeIn !== state.primary.fadeInFrames) {
           onUpdateItem(state.primary.id, { fadeInFrames: finalFadeIn });
         } else if (state.mode === "fade-out" && finalFadeOut !== state.primary.fadeOutFrames) {
@@ -1388,9 +1463,31 @@ export const TimelinePanel = memo(function TimelinePanel({
                         isDraggingThis = true;
                         effectiveStart = liveDrag.newStartFrame;
                         effectiveDur = liveDrag.newDurationInFrames;
+                      } else if (liveDrag.mode === "trim-left" && liveDrag.linkedIds?.has(item.id)) {
+                        // 关联片段跟随修剪：入点与主片段对齐
+                        isDraggingThis = true;
+                        effectiveStart = liveDrag.newStartFrame;
+                        effectiveDur = Math.max(1, item.startFrame + item.durationInFrames - liveDrag.newStartFrame);
+                      } else if (liveDrag.mode === "trim-left" && liveDrag.rollId === item.id) {
+                        // 滚动编辑：左邻的出点跟着切点走
+                        isDraggingThis = true;
+                        effectiveDur = Math.max(1, liveDrag.newStartFrame - item.startFrame);
                       } else if (liveDrag.mode === "trim-right" && liveDrag.itemId === item.id) {
                         isDraggingThis = true;
                         effectiveDur = liveDrag.newDurationInFrames;
+                      } else if (liveDrag.mode === "trim-right" && (liveDrag.linkedIds?.has(item.id) || liveDrag.rollId === item.id)) {
+                        const primary = timeline.items.find((i) => i.id === liveDrag.itemId);
+                        if (primary) {
+                          const newEnd = primary.startFrame + liveDrag.newDurationInFrames;
+                          isDraggingThis = true;
+                          if (liveDrag.rollId === item.id) {
+                            // 滚动编辑：右邻的入点跟着切点走
+                            effectiveStart = newEnd;
+                            effectiveDur = Math.max(1, item.startFrame + item.durationInFrames - newEnd);
+                          } else {
+                            effectiveDur = Math.max(1, newEnd - item.startFrame);
+                          }
+                        }
                       } else if (liveDrag.mode === "fade-in" && liveDrag.itemId === item.id) {
                         isDraggingThis = true;
                         effectiveFadeIn = liveDrag.fadeInFrames;
@@ -1442,7 +1539,7 @@ export const TimelinePanel = memo(function TimelinePanel({
                         <div
                           className="trim-handle left"
                           onPointerDown={(e) => startClipDrag(e, item, "trim-left")}
-                          title="拖动修剪左侧入点"
+                          title="拖动修剪左侧入点（⌥ 拖动：与左边相邻片段一起滚动切点，可做 J/L 剪辑）"
                         />
 
                         {fadeInW > 1 && (
@@ -1534,7 +1631,7 @@ export const TimelinePanel = memo(function TimelinePanel({
                         <div
                           className="trim-handle right"
                           onPointerDown={(e) => startClipDrag(e, item, "trim-right")}
-                          title="拖动修剪右侧出点"
+                          title="拖动修剪右侧出点（⌥ 拖动：与右边相邻片段一起滚动切点，可做 J/L 剪辑）"
                         />
                       </div>
                     );

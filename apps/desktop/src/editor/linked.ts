@@ -1,3 +1,4 @@
+import { shiftTransform } from "./keyframes.ts";
 import { defaultClipFilters, defaultClipTransform, type MediaAsset, type Timeline, type TimelineItem, type TrackFlags } from "./types.ts";
 
 /**
@@ -184,38 +185,81 @@ export function jlCut(
 ): Timeline {
   const right = tl.items.find((i) => i.id === itemId);
   if (!right || right.kind !== "video") return tl;
-  const left = tl.items.find(
-    (i) => i.trackId === right.trackId && i.kind === "video" && i.startFrame + i.durationInFrames === right.startFrame
-  );
+  const left = leftNeighbor(tl, right);
   if (!left || isLocked(tl, right)) return tl;
   const want = Math.max(1, Math.round(frames));
+  // J：视频切点后移；L：视频切点前移（先算能滚动多少，滚不动就不分离）
+  const shift = clampRoll(tl, assets, left, right, mode === "J" ? want : -want);
+  if (shift === 0) return tl;
+  const detached = detachAudio(tl, [left.id, right.id]);
+  return rollCut(detached, assets, left.id, right.id, shift);
+}
+
+/** 同轨紧挨在 item 左边的片段（左片段结尾 = item 开头） */
+export function leftNeighbor(tl: Timeline, item: TimelineItem): TimelineItem | undefined {
+  return tl.items.find(
+    (i) => i.id !== item.id && i.trackId === item.trackId && i.kind === item.kind && i.startFrame + i.durationInFrames === item.startFrame
+  );
+}
+
+/** 同轨紧挨在 item 右边的片段 */
+export function rightNeighbor(tl: Timeline, item: TimelineItem): TimelineItem | undefined {
+  const end = item.startFrame + item.durationInFrames;
+  return tl.items.find((i) => i.id !== item.id && i.trackId === item.trackId && i.kind === item.kind && i.startFrame === end);
+}
+
+/** 滚动编辑可移动的帧数：左段向后延长受素材剩余长度限制，右段向前延长受入点前素材限制，两段至少各留 1 帧 */
+export function clampRoll(tl: Timeline, assets: MediaAsset[], left: TimelineItem, right: TimelineItem, delta: number): number {
+  const d = Math.round(delta);
+  if (d === 0) return 0;
   const leftRate = Math.max(0.05, left.playbackRate);
   const rightRate = Math.max(0.05, right.playbackRate);
-  let shift: number;
-  if (mode === "J") {
-    // 左段向后延长：受左段素材剩余长度限制；右段至少保留 1 帧
+  if (d > 0) {
     const asset = assets.find((a) => a.id === left.sourceAssetId);
-    const srcFrames = asset?.durationSec ? asset.durationSec * tl.fps : Infinity;
+    const srcFrames =
+      left.kind === "video" || left.kind === "audio"
+        ? asset?.durationSec
+          ? asset.durationSec * tl.fps
+          : Infinity
+        : Infinity;
     const leftRoom = Math.floor((srcFrames - (left.srcInFrame + left.durationInFrames * leftRate)) / leftRate);
-    shift = Math.min(want, leftRoom, right.durationInFrames - 1);
-  } else {
-    // 右段向前延长：受右段入点前的素材限制；左段至少保留 1 帧
-    const rightRoom = Math.floor(right.srcInFrame / rightRate);
-    shift = -Math.min(want, rightRoom, left.durationInFrames - 1);
+    const shift = Math.min(d, leftRoom, right.durationInFrames - 1);
+    return Number.isFinite(shift) ? Math.max(0, shift) : 0;
   }
-  if (!Number.isFinite(shift) || shift === 0) return tl;
-  const detached = detachAudio(tl, [left.id, right.id]);
+  const rightRoom =
+    right.kind === "video" || right.kind === "audio" ? Math.floor(right.srcInFrame / rightRate) : Infinity;
+  return -Math.max(0, Math.min(-d, rightRoom, left.durationInFrames - 1));
+}
+
+/**
+ * 滚动编辑（Roll）：移动两段相邻片段之间的切点，左段出点与右段入点一起移动，总时长不变。
+ * 只动这两段（不带动关联片段）：在视频上做就是 J/L 剪辑。
+ */
+export function rollCut(tl: Timeline, assets: MediaAsset[], leftId: string, rightId: string, delta: number): Timeline {
+  const left = tl.items.find((i) => i.id === leftId);
+  const right = tl.items.find((i) => i.id === rightId);
+  if (!left || !right || isLocked(tl, left) || isLocked(tl, right)) return tl;
+  if (left.trackId !== right.trackId || left.startFrame + left.durationInFrames !== right.startFrame) return tl;
+  const shift = clampRoll(tl, assets, left, right, delta);
+  if (shift === 0) return tl;
+  const rightRate = Math.max(0.05, right.playbackRate);
   return {
-    ...detached,
-    items: detached.items.map((i) => {
-      if (i.id === left.id) return { ...i, durationInFrames: i.durationInFrames + shift, fadeOutFrames: 0 };
+    ...tl,
+    items: tl.items.map((i) => {
+      if (i.id === left.id) {
+        const dur = i.durationInFrames + shift;
+        return { ...i, durationInFrames: dur, fadeOutFrames: Math.min(i.fadeOutFrames, dur) };
+      }
       if (i.id === right.id) {
+        const dur = i.durationInFrames - shift;
         return {
           ...i,
           startFrame: i.startFrame + shift,
-          durationInFrames: i.durationInFrames - shift,
-          srcInFrame: Math.max(0, Math.round(i.srcInFrame + shift * rightRate)),
-          fadeInFrames: 0,
+          durationInFrames: dur,
+          srcInFrame:
+            i.kind === "video" || i.kind === "audio" ? Math.max(0, Math.round(i.srcInFrame + shift * rightRate)) : i.srcInFrame,
+          transform: shiftTransform(i.transform, shift),
+          fadeInFrames: Math.min(i.fadeInFrames, dur),
         };
       }
       return i;

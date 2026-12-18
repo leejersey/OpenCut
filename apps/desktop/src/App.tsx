@@ -1695,6 +1695,9 @@ export function App() {
           onTrimRight={(itemId, newEndFrame, solo) =>
             dispatch({ type: "item.trimRight", itemId, newEndFrame, solo })
           }
+          onRollCut={(leftItemId, rightItemId, deltaFrames) =>
+            dispatch({ type: "item.roll", leftItemId, rightItemId, deltaFrames })
+          }
           onDetachAudio={(itemIds) => dispatch({ type: "item.detachAudio", itemIds })}
           onReattachAudio={(itemIds) => dispatch({ type: "item.reattachAudio", itemIds })}
           onUnlinkItems={(itemIds) => dispatch({ type: "item.unlink", itemIds })}

@@ -148,14 +148,21 @@ export function magnetize(prev: Timeline, next: Timeline, force = false): Timeli
     oldMain.length === newMain.length && oldMain.every((o, idx) => o === newMain[idx]);
   if (sameMain && !force) return next;
 
-  // 主轨首尾相接重排：按开始时间；同一时间时本次拖入 / 新增的片段排在前面（插入语义），其余保持原顺序
+  // 主轨首尾相接重排（插入语义）：本次拖入 / 新增的片段落在某段的前半部分则插到它前面，后半部分插到它后面；
+  // 其余片段按开始时间保持原顺序
   const touched = touchedIds(prev, next);
   const rank = new Map(newMain.map((c, idx) => [c.id, idx]));
+  const settled = newMain.filter((c) => !touched.has(c.id));
+  const sortKey = (c: TimelineItem): number => {
+    if (!touched.has(c.id)) return c.startFrame;
+    const host = settled.find((u) => c.startFrame >= u.startFrame && c.startFrame < u.startFrame + u.durationInFrames);
+    if (!host) return c.startFrame - 0.5;
+    const mid = host.startFrame + host.durationInFrames / 2;
+    return c.startFrame < mid ? host.startFrame - 0.5 : host.startFrame + host.durationInFrames - 0.5;
+  };
+  const keyOf = new Map(newMain.map((c) => [c.id, sortKey(c)]));
   const order = [...newMain].sort(
-    (a, b) =>
-      a.startFrame - b.startFrame ||
-      Number(touched.has(b.id)) - Number(touched.has(a.id)) ||
-      rank.get(a.id)! - rank.get(b.id)!
+    (a, b) => keyOf.get(a.id)! - keyOf.get(b.id)! || rank.get(a.id)! - rank.get(b.id)!
   );
   let cursor = 0;
   const packedStart = new Map<string, number>();
