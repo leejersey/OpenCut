@@ -25,6 +25,10 @@ impl DerivativeCache {
         })
     }
 
+    pub fn root_dir(&self) -> &Path {
+        &self.root_dir
+    }
+
     pub fn with_budget(mut self, budget_bytes: u64) -> Self {
         self.budget_bytes = budget_bytes;
         self

@@ -17,7 +17,7 @@ use opencut_mcp_server::{
     McpServerState, SkillSummary, DEFAULT_MCP_PORT,
 };
 use opencut_media_io::{
-    detect_ffmpeg_version, register_local_media, DerivativeCache,
+    detect_ffmpeg_version, register_local_media, DerivativeCache, ProxyQueue, ProxyStatus, ProxyStore,
 };
 use opencut_pal::{current_hw_codec, current_platform, AppPaths, HardwareProfile};
 use opencut_storage::ProjectStore;
@@ -40,6 +40,10 @@ pub struct AppState {
     pub mcp: McpServerState,
     pub export_cancel: Arc<AtomicBool>,
     pub agent_pid: Arc<Mutex<Option<u32>>>,
+    /// 剪辑代理生成队列（短 GOP 720p，只用于预览）
+    pub proxies: ProxyQueue,
+    /// 预览是否使用剪辑代理（导出始终用原片）
+    pub preview_use_proxies: Arc<AtomicBool>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -196,8 +200,10 @@ async fn render_preview_frame(
 ) -> Result<tauri::ipc::Response, String> {
     let compositor = Arc::clone(&state.compositor);
     let preview_doc = Arc::clone(&state.preview_doc);
+    let proxies = state.proxies.clone();
+    let use_proxies = state.preview_use_proxies.load(Ordering::Relaxed);
     tokio::task::spawn_blocking(move || {
-        let doc = {
+        let mut doc = {
             let mut cached = preview_doc
                 .lock()
                 .map_err(|_| "预览工程快照锁异常".to_string())?;
@@ -208,6 +214,17 @@ async fn render_preview_frame(
                 .clone()
                 .ok_or_else(|| "预览工程快照尚未下发".to_string())?
         };
+        if use_proxies {
+            // 预览改用已生成的剪辑代理（短 GOP 720p，拖动 / 倒放解码快）；导出不经过这里，始终用原片
+            for asset in doc.assets.iter_mut() {
+                let raw = asset.original_file_path.clone().unwrap_or_else(|| asset.src.clone());
+                if let Some(p) = proxies.ready_path_cached(std::path::Path::new(&raw)) {
+                    let p = p.to_string_lossy().into_owned();
+                    asset.original_file_path = Some(p.clone());
+                    asset.src = p;
+                }
+            }
+        }
         let mut guard = compositor
             .lock()
             .map_err(|_| "GPU 合成器锁异常".to_string())?;
@@ -375,6 +392,61 @@ async fn get_asset_playable_video(
     })
     .await
     .map_err(|e| format!("生成实时播放视频代理任务异常: {e}"))?
+}
+
+/// 请求生成剪辑代理：返回每个源路径的当前状态；`force = false` 时只为拖动不流畅的素材生成
+#[tauri::command]
+async fn request_edit_proxies(
+    state: State<'_, AppState>,
+    paths: Vec<String>,
+    force: bool,
+) -> Result<std::collections::HashMap<String, ProxyStatus>, String> {
+    let proxies = state.proxies.clone();
+    tokio::task::spawn_blocking(move || {
+        paths
+            .into_iter()
+            .map(|p| {
+                let status = proxies.request(std::path::Path::new(&p), force);
+                (p, status)
+            })
+            .collect()
+    })
+    .await
+    .map_err(|e| format!("代理任务异常: {e}"))
+}
+
+#[tauri::command]
+async fn get_edit_proxy_statuses(
+    state: State<'_, AppState>,
+    paths: Vec<String>,
+) -> Result<std::collections::HashMap<String, ProxyStatus>, String> {
+    let proxies = state.proxies.clone();
+    tokio::task::spawn_blocking(move || {
+        paths
+            .into_iter()
+            .map(|p| {
+                let status = proxies.status(std::path::Path::new(&p));
+                (p, status)
+            })
+            .collect()
+    })
+    .await
+    .map_err(|e| format!("代理任务异常: {e}"))
+}
+
+#[tauri::command]
+fn delete_edit_proxy(state: State<'_, AppState>, path: String) {
+    state.proxies.delete(std::path::Path::new(&path));
+}
+
+#[tauri::command]
+fn cancel_edit_proxy(state: State<'_, AppState>, path: String) {
+    state.proxies.cancel(std::path::Path::new(&path));
+}
+
+#[tauri::command]
+fn set_preview_use_proxies(state: State<'_, AppState>, enabled: bool) {
+    state.preview_use_proxies.store(enabled, Ordering::Relaxed);
 }
 
 #[tauri::command]
@@ -625,6 +697,17 @@ pub fn run() {
     let port_file = paths.mcp_port_file.clone();
 
     let audio_mixer = Arc::new(PreviewAudioMixer::new(Arc::clone(&cache)));
+    // 代理状态变化推送给前端（AppHandle 在 setup 中才可用）
+    let proxy_app: Arc<std::sync::OnceLock<tauri::AppHandle>> = Arc::default();
+    let proxy_app_for_listener = Arc::clone(&proxy_app);
+    let proxies = ProxyQueue::new(
+        ProxyStore::new(cache.root_dir().join("proxies")).expect("初始化剪辑代理目录失败"),
+        move |event| {
+            if let Some(app) = proxy_app_for_listener.get() {
+                let _ = app.emit("proxy-status", &event);
+            }
+        },
+    );
     tauri::Builder::default()
         .manage(AppState {
             store,
@@ -636,8 +719,11 @@ pub fn run() {
             mcp: mcp_state,
             export_cancel: Arc::new(AtomicBool::new(false)),
             agent_pid: Arc::new(Mutex::new(None)),
+            proxies,
+            preview_use_proxies: Arc::new(AtomicBool::new(true)),
         })
         .setup(move |app| {
+            let _ = proxy_app.set(app.handle().clone());
             let app_handle = app.handle().clone();
             let mut rx = change_tx.subscribe();
             tauri::async_runtime::spawn(async move {
@@ -674,6 +760,11 @@ pub fn run() {
         .plugin(tauri_plugin_opener::init())
         .invoke_handler(tauri::generate_handler![
             get_system_diagnostics,
+            request_edit_proxies,
+            get_edit_proxy_statuses,
+            delete_edit_proxy,
+            cancel_edit_proxy,
+            set_preview_use_proxies,
             list_projects,
             create_project,
             load_project,

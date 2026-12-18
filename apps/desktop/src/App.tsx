@@ -30,6 +30,12 @@ import { findNextAdjacent } from "./editor/transitions";
 import { createPlayheadStore, WithPlayhead } from "./editor/playheadStore";
 import { waveformBucketsFor, type WaveformData } from "./editor/timelineView";
 import {
+  assetSourcePath,
+  editProxyMap,
+  pendingProxyCount,
+  type ProxyStatus,
+} from "./editor/proxies";
+import {
   createEditorHistory,
   historyReduce,
   MUTATING_ACTION_TYPES,
@@ -126,6 +132,12 @@ export function App() {
   const [exportUseHw, setExportUseHw] = useState(true);
   const [exporting, setExporting] = useState(false);
   const [exportProgress, setExportProgress] = useState<ExportProgress | null>(null);
+  // 剪辑代理：源文件路径 → 状态；开关存本机偏好
+  const [proxyStatuses, setProxyStatuses] = useState<Record<string, ProxyStatus>>({});
+  const [useEditProxies, setUseEditProxies] = useState(
+    () => localStorage.getItem("opencut.useEditProxies") !== "0"
+  );
+  const requestedProxyPathsRef = useRef<Set<string>>(new Set());
   const [exportSummary, setExportSummary] = useState<ExportSummary | null>(null);
   const [rightTab, setRightTab] = useState<"inspector" | "agent">("agent");
   const [pendingProposal, setPendingProposal] = useState<DraftProposal | null>(null);
@@ -382,6 +394,60 @@ export function App() {
       .catch(() => {});
     return () => unlisten?.();
   }, [doc.id, refreshDraftProposal]);
+
+  // 剪辑代理：开关同步到后端（Rust wgpu 预览同样改用代理）
+  useEffect(() => {
+    localStorage.setItem("opencut.useEditProxies", useEditProxies ? "1" : "0");
+    desktopBridge.setPreviewUseProxies(useEditProxies).catch(() => {});
+  }, [useEditProxies]);
+
+  // 剪辑代理进度推送
+  useEffect(() => {
+    if (!isTauriRuntime()) return;
+    let unlisten: (() => void) | null = null;
+    listen<{ sourcePath: string; status: ProxyStatus }>("proxy-status", (event) => {
+      const { sourcePath, status } = event.payload;
+      setProxyStatuses((prev) => ({ ...prev, [sourcePath]: status }));
+    })
+      .then((fn) => {
+        unlisten = fn;
+      })
+      .catch(() => {});
+    return () => {
+      unlisten?.();
+    };
+  }, []);
+
+  /** 合并请求返回的状态：不让较早的「排队中」覆盖事件已推送的「已就绪 / 失败」 */
+  const mergeProxyStatuses = useCallback((res: Record<string, ProxyStatus>) => {
+    setProxyStatuses((prev) => {
+      const next = { ...prev };
+      for (const [path, status] of Object.entries(res)) {
+        const cur = prev[path];
+        if (!cur || cur.state === "none" || status.state === "ready" || status.state === "notNeeded") {
+          next[path] = status;
+        }
+      }
+      return next;
+    });
+  }, []);
+
+  // 开启代理时，为新导入的拖动不流畅的视频（4K / HEVC / ProRes / 高帧率）自动排队生成
+  useEffect(() => {
+    if (!isTauriRuntime() || !useEditProxies) return;
+    const paths = doc.assets
+      .filter((a) => a.kind === "video")
+      .map(assetSourcePath)
+      .filter((p) => p && !requestedProxyPathsRef.current.has(p));
+    if (paths.length === 0) return;
+    paths.forEach((p) => requestedProxyPathsRef.current.add(p));
+    desktopBridge.requestEditProxies(paths, false).then(mergeProxyStatuses).catch(() => {});
+  }, [doc.assets, mergeProxyStatuses, useEditProxies]);
+
+  const previewEditProxies = useMemo(
+    () => editProxyMap(previewDoc.assets, proxyStatuses, useEditProxies),
+    [previewDoc.assets, proxyStatuses, useEditProxies]
+  );
 
   // 监听导出进度事件
   useEffect(() => {
@@ -1281,6 +1347,12 @@ export function App() {
           assets={doc.assets}
           importing={importing}
           transcribingAssetId={transcribingAssetId}
+          proxyStatuses={proxyStatuses}
+          onGenerateProxy={(asset) =>
+            desktopBridge.requestEditProxies([assetSourcePath(asset)], true).then(mergeProxyStatuses).catch(() => {})
+          }
+          onCancelProxy={(asset) => desktopBridge.cancelEditProxy(assetSourcePath(asset)).catch(() => {})}
+          onDeleteProxy={(asset) => desktopBridge.deleteEditProxy(assetSourcePath(asset)).catch(() => {})}
           onImportClick={handleImportClick}
           onAddToTimeline={handleAddToTimeline}
           onStartDragAsset={(asset, clientX, clientY) =>
@@ -1307,6 +1379,10 @@ export function App() {
               playbackSpeed={playbackSpeed}
               previewingDraft={previewingDraft}
               masterClockRef={masterClockRef}
+              editProxyMap={previewEditProxies}
+              useEditProxies={useEditProxies}
+              pendingProxyCount={pendingProxyCount(proxyStatuses)}
+              onToggleEditProxies={() => setUseEditProxies((v) => !v)}
               onTogglePlay={() => {
                 setPlaybackSpeed(1);
                 setIsPlaying((p) => !p);

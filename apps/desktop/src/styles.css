@@ -2544,3 +2544,14 @@ body,
   align-items: center;
   cursor: pointer;
 }
+
+.proxy-badge {
+  padding: 0 5px;
+  border-radius: 3px;
+  background: rgba(99, 102, 241, 0.22);
+  color: #c7d2fe;
+}
+.proxy-badge.failed {
+  background: rgba(239, 68, 68, 0.22);
+  color: #fecaca;
+}

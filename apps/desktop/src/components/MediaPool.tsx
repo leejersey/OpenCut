@@ -1,5 +1,6 @@
 import { memo } from "react";
 import type { MediaAsset } from "../editor/types";
+import { assetSourcePath, proxyBadge, type ProxyStatus } from "../editor/proxies";
 
 interface MediaPoolProps {
   assets: MediaAsset[];
@@ -12,6 +13,11 @@ interface MediaPoolProps {
   onAddTextClip: () => void;
   onRemoveAsset: (assetId: string) => void;
   onRevealAsset: (asset: MediaAsset) => void;
+  /** 剪辑代理：源文件路径 → 状态 */
+  proxyStatuses: Record<string, ProxyStatus>;
+  onGenerateProxy: (asset: MediaAsset) => void;
+  onCancelProxy: (asset: MediaAsset) => void;
+  onDeleteProxy: (asset: MediaAsset) => void;
 }
 
 function formatDuration(sec?: number | null): string {
@@ -32,6 +38,10 @@ export const MediaPool = memo(function MediaPool({
   onAddTextClip,
   onRemoveAsset,
   onRevealAsset,
+  proxyStatuses,
+  onGenerateProxy,
+  onCancelProxy,
+  onDeleteProxy,
 }: MediaPoolProps) {
   const handleAssetPointerDown = (e: React.PointerEvent, asset: MediaAsset) => {
     if (e.button !== 0) return;
@@ -106,6 +116,23 @@ export const MediaPool = memo(function MediaPool({
                     </span>
                   )}
                   {asset.fps && <span>{Math.round(asset.fps)}fps</span>}
+                  {(() => {
+                    const status = proxyStatuses[assetSourcePath(asset)];
+                    const badge = proxyBadge(status);
+                    if (!badge) return null;
+                    return (
+                      <span
+                        className={`proxy-badge ${status?.state ?? ""}`}
+                        title={
+                          status?.state === "failed"
+                            ? status.error
+                            : "剪辑代理（720p 短 GOP）：预览拖动更流畅，导出始终使用原片"
+                        }
+                      >
+                        {badge}
+                      </span>
+                    );
+                  })()}
                 </div>
                 <div className="asset-actions">
                   <button className="btn-xs primary" onClick={() => onAddToTimeline(asset)}>
@@ -121,6 +148,33 @@ export const MediaPool = memo(function MediaPool({
                       {transcribingAssetId === asset.id ? "转写中…" : "转写字幕"}
                     </button>
                   )}
+                  {asset.kind === "video" &&
+                    (() => {
+                      const state = proxyStatuses[assetSourcePath(asset)]?.state;
+                      if (state === "ready") {
+                        return (
+                          <button className="btn-xs" onClick={() => onDeleteProxy(asset)} title="删除剪辑代理，预览改回原片">
+                            删代理
+                          </button>
+                        );
+                      }
+                      if (state === "queued" || state === "building") {
+                        return (
+                          <button className="btn-xs" onClick={() => onCancelProxy(asset)}>
+                            取消代理
+                          </button>
+                        );
+                      }
+                      return (
+                        <button
+                          className="btn-xs"
+                          onClick={() => onGenerateProxy(asset)}
+                          title="生成 720p 短 GOP 剪辑代理：拖动播放头 / 倒放更流畅，导出仍用原片"
+                        >
+                          生成代理
+                        </button>
+                      );
+                    })()}
                   {asset.originalFilePath && (
                     <button className="btn-xs" onClick={() => onRevealAsset(asset)}>
                       定位

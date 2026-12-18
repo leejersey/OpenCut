@@ -952,8 +952,9 @@ impl GpuCompositor {
                     let local_frames = (frame_index - item.start_frame) as f64;
                     let src_sec =
                         ((item.src_in_frame as f64) + local_frames * item.playback_rate).max(0.0) / grid_fps;
-                    // 按片段 ID 建会话：同一素材的画中画 / 多段并存时互不抢占解码位置
-                    let decoder_key = format!("{}@{preview_w}x{preview_h}@{grid_fps}", item.id);
+                    // 按片段 ID 建会话：同一素材的画中画 / 多段并存时互不抢占解码位置；
+                    // 键里带路径：素材切换到剪辑代理（或删掉代理换回原片）时重建会话
+                    let decoder_key = format!("{}@{path_str}@{preview_w}x{preview_h}@{grid_fps}", item.id);
                     self.stream_frame(&decoder_key, Path::new(path_str), src_sec, preview_w, preview_h, grid_fps)?
                 };
                 Some(layer_input(item, fade_frame, decoded, blur_scale))

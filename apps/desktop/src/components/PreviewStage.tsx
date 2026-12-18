@@ -44,7 +44,14 @@ interface PreviewStageProps {
   onUpdateItem: (itemId: string, patch: Partial<TimelineItem>) => void;
   onChangeFps?: (fps: number) => void;
   masterClockRef?: MutableRefObject<(() => number | null) | null>;
+  /** 剪辑代理（素材 ID → 代理路径，关闭代理时为空）：短 GOP 720p，拖动播放头 / 倒放更流畅 */
+  editProxyMap?: Record<string, string>;
+  useEditProxies?: boolean;
+  pendingProxyCount?: number;
+  onToggleEditProxies?: () => void;
 }
+
+const NO_PROXIES: Record<string, string> = {};
 
 interface RenderJob {
   key: string;
@@ -116,7 +123,13 @@ export const PreviewStage = memo(function PreviewStage({
   onUpdateItem,
   onChangeFps,
   masterClockRef,
+  editProxyMap = NO_PROXIES,
+  useEditProxies = false,
+  pendingProxyCount = 0,
+  onToggleEditProxies,
 }: PreviewStageProps) {
+  // 暂停时拖动播放头：上一次 seek 尚未完成时只记下最新目标，seeked 后再跳过去（不打断正在进行的解码）
+  const pendingSeekRef = useRef<WeakMap<HTMLVideoElement, number>>(new WeakMap());
   const videoElMapRef = useRef<Map<string, HTMLVideoElement>>(new Map());
   const lastVideoSeekMsRef = useRef<Map<string, number>>(new Map());
   const lastSyncedClipBySlotRef = useRef<Map<string, string>>(new Map());
@@ -304,9 +317,13 @@ export const PreviewStage = memo(function PreviewStage({
         if (unsupportedVideoAssets.has(item.sourceAssetId)) return true;
         const asset = assetMap.get(item.sourceAssetId);
         const rawPath = asset?.originalFilePath || asset?.src;
-        return requiresPlayableVideoProxy(rawPath) && !videoProxyMap[item.sourceAssetId];
+        return (
+          requiresPlayableVideoProxy(rawPath) &&
+          !videoProxyMap[item.sourceAssetId] &&
+          !editProxyMap[item.sourceAssetId]
+        );
       }),
-    [assetMap, unsupportedVideoAssets, videoProxyMap, visualLayers]
+    [assetMap, editProxyMap, unsupportedVideoAssets, videoProxyMap, visualLayers]
   );
   const effectiveUseGpu = isTauriRuntime() && (useGpuEngine || needsWgpuFallback);
 
@@ -377,7 +394,8 @@ export const PreviewStage = memo(function PreviewStage({
         const asset = assetMap.get(clip.sourceAssetId);
         if (!asset) return null;
         const rawPath = asset.originalFilePath || asset.src;
-        const proxyPath = videoProxyMap[asset.id];
+        // 播放兼容代理（MKV 等）优先；否则使用剪辑代理（已生成且开启时）
+        const proxyPath = videoProxyMap[asset.id] ?? editProxyMap[asset.id];
         if (requiresPlayableVideoProxy(rawPath) && !proxyPath) {
           return null;
         }
@@ -452,7 +470,7 @@ export const PreviewStage = memo(function PreviewStage({
     });
 
     return result;
-  }, [assetMap, playheadFrame, resolveStreamUrl, timeline.fps, timeline.items, timeline.trackOrder, timeline.tracks, videoProxyMap]);
+  }, [assetMap, playheadFrame, resolveStreamUrl, timeline.fps, timeline.items, timeline.trackOrder, timeline.tracks, videoProxyMap, editProxyMap]);
 
   // 时间轴声音统一由 Rust 混音 + Web Audio 排队播放（与导出一致，跳剪点采样级连续），并作为预览主时钟。
   // 只在播放状态 / 倍速 / 工程内容 / 音量变化时同步；起播帧取当下的播放头。
@@ -540,8 +558,10 @@ export const PreviewStage = memo(function PreviewStage({
     const transitions = activeTransitions.map(
       (t) => `${t.transition.id}:${t.transition.type}:${playheadFrame - t.startFrame}/${t.endFrame - t.startFrame}`
     );
-    return `${renderDims.targetW}x${renderDims.targetH}@${timeline.fps}|${layers.join("|")}|${transitions.join("|")}`;
-  }, [activeItems, activeTransitions, playheadFrame, renderDims.targetH, renderDims.targetW, timeline.fps]);
+    // 代理开关 / 新代理就绪后 Rust 端改用代理解码，需要重绘
+    const proxyKey = Object.keys(editProxyMap).sort().join(",");
+    return `${renderDims.targetW}x${renderDims.targetH}@${timeline.fps}|${proxyKey}|${layers.join("|")}|${transitions.join("|")}`;
+  }, [activeItems, activeTransitions, editProxyMap, playheadFrame, renderDims.targetH, renderDims.targetW, timeline.fps]);
 
   const pumpRenderQueue = useCallback(() => {
     if (inFlightRef.current) return;
@@ -790,10 +810,14 @@ export const PreviewStage = memo(function PreviewStage({
             el.pause();
           }
           if (el.readyState >= 1 && Math.abs(el.currentTime - clampedTarget) > 0.03) {
-            try {
-              el.currentTime = clampedTarget;
-            } catch {
-              // ignore
+            if (el.seeking) {
+              pendingSeekRef.current.set(el, clampedTarget);
+            } else {
+              try {
+                el.currentTime = clampedTarget;
+              } catch {
+                // ignore
+              }
             }
           }
         }
@@ -1118,6 +1142,16 @@ export const PreviewStage = memo(function PreviewStage({
               <option value="540p">540p 极速</option>
             </select>
           )}
+          {isTauriRuntime() && onToggleEditProxies && (
+            <button
+              className={`btn-xs ${useEditProxies ? "active" : ""}`}
+              onClick={onToggleEditProxies}
+              title="剪辑代理：为 4K / HEVC / ProRes 等素材生成 720p 短 GOP 代理，拖动播放头与倒放更流畅（导出始终使用原片）"
+            >
+              {useEditProxies ? "代理 开" : "代理 关"}
+              {pendingProxyCount > 0 ? ` · 生成中 ${pendingProxyCount}` : ""}
+            </button>
+          )}
           {isTauriRuntime() && (
             <button
               className={`btn-xs ${useGpuEngine ? "active" : ""}`}
@@ -1153,11 +1187,24 @@ export const PreviewStage = memo(function PreviewStage({
                         pointerEvents: "none" as const,
                         zIndex: trackPlan.zBase,
                       };
-                  const proxyPath = videoProxyMap[binding.asset.id];
+                  const proxyPath = videoProxyMap[binding.asset.id] ?? editProxyMap[binding.asset.id];
 
                   return (
                     <video
                       key={`${slotKey}-${proxyPath ? "proxy" : "raw"}`}
+                      onSeeked={(e) => {
+                        const el = e.currentTarget;
+                        const target = pendingSeekRef.current.get(el);
+                        if (target === undefined) return;
+                        pendingSeekRef.current.delete(el);
+                        if (el.paused && Math.abs(el.currentTime - target) > 0.03) {
+                          try {
+                            el.currentTime = target;
+                          } catch {
+                            // ignore
+                          }
+                        }
+                      }}
                       src={binding.url}
                       crossOrigin="anonymous"
                       playsInline

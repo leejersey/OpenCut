@@ -1,5 +1,6 @@
 import { convertFileSrc, invoke } from "@tauri-apps/api/core";
 import { open, save } from "@tauri-apps/plugin-dialog";
+import type { ProxyStatus } from "../editor/proxies";
 import {
   createLocalProjectDoc,
   type MediaAsset,
@@ -463,6 +464,28 @@ export const desktopBridge = {
   async getAssetPlayableAudio(path: string): Promise<string | null> {
     if (!isTauriRuntime()) return null;
     return invoke<string>("get_asset_playable_audio", { path });
+  },
+
+  /** 请求生成剪辑代理（force = false 时只为拖动不流畅的素材生成）；进度通过 proxy-status 事件推送 */
+  async requestEditProxies(paths: string[], force = false): Promise<Record<string, ProxyStatus>> {
+    if (!isTauriRuntime() || paths.length === 0) return {};
+    return invoke<Record<string, ProxyStatus>>("request_edit_proxies", { paths, force });
+  },
+
+  async deleteEditProxy(path: string): Promise<void> {
+    if (!isTauriRuntime()) return;
+    await invoke("delete_edit_proxy", { path });
+  },
+
+  async cancelEditProxy(path: string): Promise<void> {
+    if (!isTauriRuntime()) return;
+    await invoke("cancel_edit_proxy", { path });
+  },
+
+  /** 预览（含 Rust wgpu 精绘）是否使用剪辑代理；导出始终用原片 */
+  async setPreviewUseProxies(enabled: boolean): Promise<void> {
+    if (!isTauriRuntime()) return;
+    await invoke("set_preview_use_proxies", { enabled });
   },
 
   async getAssetPlayableVideo(path: string): Promise<string | null> {
