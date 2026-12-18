@@ -8,7 +8,7 @@ use opencut_audio_engine::{
     mix_timeline_window, AudioEngineSpec, DecodedAudioSource, WavStreamWriter, INTERNAL_CHANNELS,
     INTERNAL_SAMPLE_RATE,
 };
-use opencut_core::{ClipKind, ProjectDoc};
+use opencut_core::ProjectDoc;
 use opencut_gpu_engine::GpuCompositor;
 use opencut_media_io::{extract_pcm_f32_range, resolve_ffmpeg_bin};
 use opencut_pal::current_hw_codec;
@@ -115,7 +115,7 @@ fn prepare_mixed_audio_wav(
     let fps = tl.fps.max(1) as f64;
     let mut used_spans: HashMap<&str, (f64, f64)> = HashMap::new();
     for item in &tl.items {
-        if item.disabled || (item.kind != ClipKind::Audio && item.kind != ClipKind::Video) {
+        if !item.emits_audio() {
             continue;
         }
         let Some(ref asset_id) = item.source_asset_id else {
@@ -419,7 +419,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use opencut_core::{ClipFilters, ClipTransform, TimelineItem};
+    use opencut_core::{ClipFilters, ClipKind, ClipTransform, TimelineItem};
     use opencut_media_io::{probe_media_file, register_local_media};
 
     #[test]
@@ -485,6 +485,8 @@ mod tests {
                 fade_out_frames: 5,
                 disabled: false,
                 label: Some("测试源视频".into()),
+                link_group: None,
+                audio_detached: false,
             });
             tl.items.push(TimelineItem {
                 id: "c1".into(),
@@ -503,6 +505,8 @@ mod tests {
                 fade_out_frames: 0,
                 disabled: false,
                 label: Some("字幕".into()),
+                link_group: None,
+                audio_detached: false,
             });
         }
 
@@ -573,6 +577,8 @@ mod tests {
                 fade_out_frames: 0,
                 disabled: false,
                 label: None,
+                link_group: None,
+                audio_detached: false,
             });
         }
         let (tx, rx) = std::sync::mpsc::channel();

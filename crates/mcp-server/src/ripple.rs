@@ -172,6 +172,8 @@ mod tests {
             fade_out_frames: 0,
             disabled: false,
             label: None,
+            link_group: None,
+            audio_detached: false,
         }
     }
 

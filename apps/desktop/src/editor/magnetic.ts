@@ -169,13 +169,25 @@ export function magnetize(prev: Timeline, next: Timeline, force = false): Timeli
   const oldSpanEnd = oldMain.length ? Math.max(...oldMain.map((c) => c.startFrame + c.durationInFrames)) : 0;
   const map = new RippleMap(buildSegs(oldMain, packed), oldSpanStart, oldSpanEnd, cursor);
 
+  // 与主轨片段关联的片段（分离出的音频）：保持与主轨伙伴的相对错位（J/L 剪辑），而不是按内容映射
+  const mainByGroup = new Map<string, TimelineItem>();
+  for (const c of newMain) if (c.linkGroup && !mainByGroup.has(c.linkGroup)) mainByGroup.set(c.linkGroup, c);
+
   let rippled = false;
   const items = next.items.map((i) => {
     if (isMain(i)) {
       const s = packedStart.get(i.id)!;
       return s === i.startFrame ? i : { ...i, startFrame: s };
     }
-    if (touched.has(i.id) || next.tracks[i.trackId]?.locked) return i;
+    if (next.tracks[i.trackId]?.locked) return i;
+    const partner = i.linkGroup ? mainByGroup.get(i.linkGroup) : undefined;
+    if (partner) {
+      const linkedStart = Math.max(0, packedStart.get(partner.id)! + (i.startFrame - partner.startFrame));
+      if (linkedStart === i.startFrame) return i;
+      rippled = true;
+      return { ...i, startFrame: linkedStart };
+    }
+    if (touched.has(i.id)) return i;
     const oldStart = i.startFrame;
     const oldEnd = i.startFrame + i.durationInFrames;
     // 覆盖整条主轨的片段（如铺满全片的背景音乐）不跟随某一段内容，起点保持不变

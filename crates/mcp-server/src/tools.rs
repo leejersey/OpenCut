@@ -967,6 +967,8 @@ fn dispatch_tool(state: &McpServerState, name: &str, args: &Value) -> Result<Val
                     .as_str()
                     .or_else(|| args["text"].as_str())
                     .map(str::to_string),
+                    link_group: None,
+                    audio_detached: false,
             };
             let created_id = item.id.clone();
             tl.items.push(item.clone());
@@ -1325,6 +1327,8 @@ fn dispatch_tool(state: &McpServerState, name: &str, args: &Value) -> Result<Val
                         fade_out_frames: 0,
                         disabled: false,
                         label: Some(cue.text.chars().take(18).collect()),
+                        link_group: None,
+                        audio_detached: false,
                     });
                 }
                 let saved = save_and_notify(state, doc, expected)?;
@@ -1653,6 +1657,8 @@ fn dispatch_tool(state: &McpServerState, name: &str, args: &Value) -> Result<Val
 
             let first_new_id = new_clips.first().map(|c| c.id.clone());
             tl.items.extend(new_clips.iter().cloned());
+            // 已分离原声的视频：按新片段重建对齐的音频
+            tl.rebuild_linked_audio(&track_id);
             // 原片段已被拆成新片段：清理引用了它的转场
             let ids: std::collections::HashSet<&str> = tl.items.iter().map(|i| i.id.as_str()).collect();
             tl.transitions
@@ -1889,6 +1895,8 @@ fn dispatch_tool(state: &McpServerState, name: &str, args: &Value) -> Result<Val
                 fade_out_frames: 0,
                 disabled: false,
                 label: Some(name.clone()),
+                link_group: None,
+                audio_detached: false,
             });
             let mut mapping = std::collections::HashMap::new();
             mapping.insert(
@@ -2408,6 +2416,8 @@ fn dispatch_tool(state: &McpServerState, name: &str, args: &Value) -> Result<Val
                     fade_out_frames: 0,
                     disabled: false,
                     label: Some(format!("背景音乐 · {}", asset.name)),
+                    link_group: None,
+                    audio_detached: false,
                 });
                 cursor += dur;
             }

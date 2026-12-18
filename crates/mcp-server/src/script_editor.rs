@@ -141,6 +141,8 @@ pub fn resolve_speech_track(
                 && !i.disabled
                 && matches!(i.kind, ClipKind::Video | ClipKind::Audio)
                 && i.source_asset_id.is_some()
+                // 从视频分离出的音频跟随视频剪辑，不作为口播轨
+                && !(i.kind == ClipKind::Audio && i.link_group.is_some())
         });
         if !has_av {
             continue;
@@ -1045,6 +1047,8 @@ fn write_spans_to_timeline(
                 && !(sync_captions && is_caption_item(i))
         });
     }
+    // 已分离原声的视频：按新的口播片段重建对齐的音频，保证声画同步
+    tl.rebuild_linked_audio(track_id);
     let synced_captions = if sync_captions {
         rebuild_synced_captions(tl, store, &mapping_by_asset)
     } else {
@@ -1141,6 +1145,8 @@ pub(crate) fn rebuild_synced_captions(
             fade_out_frames: 0,
             disabled: false,
             label: Some(text.chars().take(18).collect()),
+            link_group: None,
+            audio_detached: false,
         });
         count += 1;
         cur.clear();
@@ -2143,6 +2149,8 @@ mod tests {
             fade_out_frames: 0,
             disabled: false,
             label: Some("测试口播".into()),
+            link_group: None,
+            audio_detached: false,
         });
 
         let tr = LocalTranscribeResponse {
@@ -2289,6 +2297,8 @@ mod tests {
             fade_out_frames: 0,
             disabled: false,
             label: None,
+            link_group: None,
+            audio_detached: false,
         }
     }
 
@@ -2462,6 +2472,8 @@ mod tests {
             fade_out_frames: 0,
             disabled: false,
             label: None,
+            link_group: None,
+            audio_detached: false,
         };
         let codes_of = |report: &Value| -> Vec<String> {
             report["issues"].as_array().unwrap().iter().filter_map(|i| i["code"].as_str().map(str::to_string)).collect()
@@ -2661,6 +2673,8 @@ mod tests {
             fade_out_frames: 0,
             disabled: false,
             label: None,
+            link_group: None,
+            audio_detached: false,
         });
         let store = Arc::new(ProjectStore::open_in_memory().unwrap());
         let saved = store.save_project(doc, None).unwrap();
@@ -2801,7 +2815,7 @@ mod tests {
         let store = Arc::new(ProjectStore::open_in_memory().unwrap());
         let mut doc = ProjectDoc::new("访谈");
         doc.assets.push(MediaAsset { id: "a".into(), name: "dialog.wav".into(), kind: MediaKind::Audio, src: wav.to_string_lossy().into(), original_file_path: Some(wav.to_string_lossy().into()), duration_sec: Some(t as f64 / 1000.0), width: None, height: None, fps: None, source_content_hash: None });
-        doc.timelines[0].items.push(TimelineItem { id: "c".into(), kind: ClipKind::Audio, track_id: "A1".into(), start_frame: 0, duration_in_frames: (t as f64 / 1000.0 * 30.0) as i64, src_in_frame: 0, playback_rate: 1.0, source_asset_id: Some("a".into()), text: None, transform: ClipTransform::default(), filters: ClipFilters::default(), volume: 1.0, fade_in_frames: 0, fade_out_frames: 0, disabled: false, label: None });
+        doc.timelines[0].items.push(TimelineItem { id: "c".into(), kind: ClipKind::Audio, track_id: "A1".into(), start_frame: 0, duration_in_frames: (t as f64 / 1000.0 * 30.0) as i64, src_in_frame: 0, playback_rate: 1.0, source_asset_id: Some("a".into()), text: None, transform: ClipTransform::default(), filters: ClipFilters::default(), volume: 1.0, fade_in_frames: 0, fade_out_frames: 0, disabled: false, label: None, link_group: None, audio_detached: false });
         let tr = LocalTranscribeResponse { used_backend: "test".into(), model_path: "mock".into(), segments, cues: vec![] };
         store.set_kv("transcript:v2:a", &serde_json::to_string(&tr).unwrap()).unwrap();
         let saved = store.save_project(doc, None).unwrap();
@@ -2831,7 +2845,7 @@ mod tests {
         let store = Arc::new(ProjectStore::open_in_memory().unwrap());
         let mut doc = ProjectDoc::new("转竖屏");
         doc.assets.push(MediaAsset { id: "v".into(), name: "talk.mp4".into(), kind: MediaKind::Video, src: src.to_string_lossy().into(), original_file_path: Some(src.to_string_lossy().into()), duration_sec: Some(20.0), width: Some(1920), height: Some(1080), fps: Some(30.0), source_content_hash: None });
-        let clip = |cid: &str, start: i64, src_in: i64| TimelineItem { id: cid.into(), kind: ClipKind::Video, track_id: "V1".into(), start_frame: start, duration_in_frames: 300, src_in_frame: src_in, playback_rate: 1.0, source_asset_id: Some("v".into()), text: None, transform: ClipTransform::default(), filters: ClipFilters::default(), volume: 1.0, fade_in_frames: 0, fade_out_frames: 0, disabled: false, label: None };
+        let clip = |cid: &str, start: i64, src_in: i64| TimelineItem { id: cid.into(), kind: ClipKind::Video, track_id: "V1".into(), start_frame: start, duration_in_frames: 300, src_in_frame: src_in, playback_rate: 1.0, source_asset_id: Some("v".into()), text: None, transform: ClipTransform::default(), filters: ClipFilters::default(), volume: 1.0, fade_in_frames: 0, fade_out_frames: 0, disabled: false, label: None, link_group: None, audio_detached: false };
         doc.timelines[0].items.push(clip("a", 0, 0));
         doc.timelines[0].items.push(clip("b", 300, 300));
         doc.timelines[0].transitions.push(opencut_core::TransitionItem { id: "t".into(), r#type: "crossfade".into(), duration_in_frames: 10, outgoing_item_id: "a".into(), incoming_item_id: "b".into(), track_id: "V1".into(), enabled: true });

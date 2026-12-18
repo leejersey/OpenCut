@@ -7,7 +7,7 @@
 //! - 口播非破坏性剪辑的 `KeptSegment` 连续切片重映射
 //! - 标准 PCM16 WAV 落盘输出
 
-use opencut_core::{ClipKind, Timeline};
+use opencut_core::Timeline;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::io::Write;
@@ -330,7 +330,7 @@ where
     }
 
     for item in &timeline.items {
-        if item.disabled || (item.kind != ClipKind::Audio && item.kind != ClipKind::Video) || !include(item) {
+        if !item.emits_audio() || !include(item) {
             continue;
         }
         let Some(track) = timeline.tracks.get(&item.track_id) else {
@@ -442,8 +442,7 @@ fn edge_modes(timeline: &Timeline, item: &opencut_core::TimelineItem) -> (EdgeMo
     for other in &timeline.items {
         if other.id == item.id
             || other.track_id != item.track_id
-            || other.disabled
-            || !matches!(other.kind, ClipKind::Audio | ClipKind::Video)
+            || !other.emits_audio()
         {
             continue;
         }
@@ -537,7 +536,7 @@ pub fn write_wav_i16(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use opencut_core::{ClipFilters, ClipTransform, TimelineItem};
+    use opencut_core::{ClipFilters, ClipKind, ClipTransform, TimelineItem};
 
     #[test]
     fn audio_mix_handles_fade_mute_and_kept_segments() {
@@ -560,6 +559,8 @@ mod tests {
             fade_out_frames: 0,
             disabled: false,
             label: None,
+            link_group: None,
+            audio_detached: false,
         });
 
         // 源音频前半秒为 0.2，后半秒为 0.8；通过 kept_segments 跳过前半秒直接读 0.8
@@ -611,6 +612,8 @@ mod tests {
             fade_out_frames: 0,
             disabled: false,
             label: None,
+            link_group: None,
+            audio_detached: false,
         }
     }
 

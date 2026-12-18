@@ -6,7 +6,7 @@
 //! 同时在后台线程生成规整 PCM。
 
 use crate::{mix_timeline_window, AudioEngineSpec, DecodedAudioSource, PcmSpan, INTERNAL_SAMPLE_RATE};
-use opencut_core::{ClipKind, ProjectDoc};
+use opencut_core::ProjectDoc;
 use opencut_media_io::{extract_pcm_f32_range, read_conformed_pcm, DerivativeCache};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -65,7 +65,7 @@ impl PreviewAudioMixer {
         // 汇总窗口内每个素材实际需要的源区间（秒）
         let mut needed: HashMap<&str, Vec<(f64, f64)>> = HashMap::new();
         for item in &tl.items {
-            if item.disabled || !matches!(item.kind, ClipKind::Audio | ClipKind::Video) {
+            if !item.emits_audio() {
                 continue;
             }
             if tl.tracks.get(&item.track_id).is_none_or(|t| t.muted) || item.volume <= 0.0001 {
@@ -205,7 +205,7 @@ impl PreviewAudioMixer {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use opencut_core::{ClipFilters, ClipTransform, MediaAsset, MediaKind, TimelineItem};
+    use opencut_core::{ClipFilters, ClipKind, ClipTransform, MediaAsset, MediaKind, TimelineItem};
     use opencut_media_io::extract_pcm_f32;
     use std::process::Command;
 
@@ -227,6 +227,8 @@ mod tests {
             fade_out_frames: 0,
             disabled: false,
             label: None,
+            link_group: None,
+            audio_detached: false,
         }
     }
 

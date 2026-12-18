@@ -11,6 +11,17 @@ import {
 } from "./types.ts";
 import { captionPreset, captionStyleOf } from "./captions.ts";
 import { magnetize } from "./magnetic.ts";
+import {
+  detachAudio,
+  expandLinkedMoves,
+  expandLinkedRemoval,
+  jlCut,
+  partnersOf,
+  reattachAudio,
+  regroupRightHalves,
+  relinkPasted,
+  unlinkItems,
+} from "./linked.ts";
 import { applyZoomPreset, planJumpCutZoom, shiftTransform, splitTransform, ZOOM_PRESETS } from "./keyframes.ts";
 import { findNextAdjacent, pruneTransitions } from "./transitions.ts";
 
@@ -23,14 +34,20 @@ export type AtomicAction =
   | { type: "track.toggleFlag"; trackId: string; flag: "hidden" | "muted" | "locked" | "ducking" }
   | { type: "item.add"; item: TimelineItem }
   | { type: "item.addToNewTrack"; kind: TrackKind; item: TimelineItem }
-  | { type: "item.move"; itemId: string; startFrame: number; trackId?: string }
+  /** solo：只移动当前片段，不带动关联片段（⌥ 拖动） */
+  | { type: "item.move"; itemId: string; startFrame: number; trackId?: string; solo?: boolean }
   | {
       type: "item.moveBatch";
       moves: Array<{ itemId: string; startFrame: number; trackId?: string }>;
     }
   | { type: "item.moveToNewTrack"; itemId: string; kind: TrackKind; startFrame: number }
-  | { type: "item.trimLeft"; itemId: string; newStartFrame: number }
-  | { type: "item.trimRight"; itemId: string; newEndFrame: number }
+  /** solo：只修剪当前片段，不带动边缘对齐的关联片段（⌥ 拖动，用于手动 J/L 剪辑） */
+  | { type: "item.trimLeft"; itemId: string; newStartFrame: number; solo?: boolean }
+  | { type: "item.trimRight"; itemId: string; newEndFrame: number; solo?: boolean }
+  | { type: "item.detachAudio"; itemIds: string[] }
+  | { type: "item.reattachAudio"; itemIds: string[] }
+  | { type: "item.unlink"; itemIds: string[] }
+  | { type: "item.jlCut"; itemId: string; mode: "J" | "L"; frames: number }
   | { type: "item.split"; itemId: string; splitFrame: number; rightItemId?: string }
   | { type: "item.splitAtPlayhead"; frame: number; allTracks?: boolean }
   | { type: "item.trimToPlayheadLeft"; frame: number; ripple?: boolean }
@@ -51,7 +68,8 @@ export type AtomicAction =
   | { type: "item.paste"; items: TimelineItem[]; atFrame: number }
   | { type: "marker.add"; fromFrame: number; label?: string; color?: string }
   | { type: "marker.remove"; markerId: string }
-  | { type: "select"; itemIds: string[] }
+  /** solo：只选中点击的片段，不连带关联片段（⌥ 点击） */
+  | { type: "select"; itemIds: string[]; solo?: boolean }
   | { type: "selectAll" }
   | { type: "tl.switch"; timelineId: string }
   /** 主轨磁吸开关 */
@@ -83,6 +101,10 @@ export const MUTATING_ACTION_TYPES = new Set<AtomicAction["type"]>([
   "item.moveToNewTrack",
   "item.trimLeft",
   "item.trimRight",
+  "item.detachAudio",
+  "item.reattachAudio",
+  "item.unlink",
+  "item.jlCut",
   "item.split",
   "item.splitAtPlayhead",
   "item.trimToPlayheadLeft",
@@ -136,8 +158,30 @@ function nextTrackId(tl: Timeline, kind: TrackKind): string {
   return `${prefix}${n}`;
 }
 
+/** 关联片段：把移动 / 删除扩展到同组片段 */
+function expandLinkedAction(doc: ProjectDoc, action: AtomicAction): AtomicAction {
+  const tl = getActiveTimeline(doc);
+  if (!tl.items.some((i) => i.linkGroup)) return action;
+  switch (action.type) {
+    case "item.move": {
+      if (action.solo) return action;
+      const moves = expandLinkedMoves(tl, [
+        { itemId: action.itemId, startFrame: action.startFrame, trackId: action.trackId },
+      ]);
+      return moves.length > 1 ? { type: "item.moveBatch", moves } : action;
+    }
+    case "item.moveBatch":
+      return { ...action, moves: expandLinkedMoves(tl, action.moves) };
+    case "item.remove":
+    case "item.rippleDelete":
+      return { ...action, itemIds: expandLinkedRemoval(tl, action.itemIds) };
+    default:
+      return action;
+  }
+}
+
 export function projectReduce(doc: ProjectDoc, action: AtomicAction): ProjectDoc {
-  const next = reduceAction(doc, action);
+  const next = reduceAction(doc, expandLinkedAction(doc, action));
   if (next === doc || !MUTATING_ACTION_TYPES.has(action.type)) return next;
   // 主轨磁吸：编辑后主轨首尾相接，其他轨道跟随主轨内容
   const prevTl = getActiveTimeline(doc);
@@ -363,62 +407,79 @@ function reduceAction(doc: ProjectDoc, action: AtomicAction): ProjectDoc {
 
     case "item.trimLeft":
       return updateActiveTimeline(doc, (tl) => {
-        const idx = tl.items.findIndex((i) => i.id === action.itemId);
-        if (idx < 0) return tl;
-        const item = tl.items[idx];
-        if (tl.tracks[item.trackId]?.locked) return tl;
-
-        const endFrame = item.startFrame + item.durationInFrames;
-        const minStartBySrc =
-          item.kind === "video" || item.kind === "audio"
-            ? item.startFrame - Math.floor(item.srcInFrame / Math.max(0.05, item.playbackRate))
-            : 0;
-        const clampedStart = Math.max(
-          0,
-          minStartBySrc,
-          Math.min(endFrame - 1, Math.round(action.newStartFrame))
-        );
+        const item = tl.items.find((i) => i.id === action.itemId);
+        if (!item || tl.tracks[item.trackId]?.locked) return tl;
+        // 左边缘对齐的关联片段一起修剪（solo 时只修剪当前片段）
+        const group = [
+          item,
+          ...(action.solo ? [] : partnersOf(tl, item)).filter(
+            (p) => p.startFrame === item.startFrame && !tl.tracks[p.trackId]?.locked
+          ),
+        ];
+        const want = Math.round(action.newStartFrame);
+        // 取各片段可达位置中最保守的一个，保证同组片段修剪后仍然对齐
+        let clampedStart = want;
+        for (const g of group) {
+          const endFrame = g.startFrame + g.durationInFrames;
+          const minStartBySrc =
+            g.kind === "video" || g.kind === "audio"
+              ? g.startFrame - Math.floor(g.srcInFrame / Math.max(0.05, g.playbackRate))
+              : 0;
+          const c = Math.max(0, minStartBySrc, Math.min(endFrame - 1, want));
+          clampedStart = want < item.startFrame ? Math.max(clampedStart, c) : Math.min(clampedStart, c);
+        }
         const delta = clampedStart - item.startFrame;
         if (delta === 0) return tl;
-
-        const nextDuration = item.durationInFrames - delta;
-        const nextSrcIn =
-          item.kind === "video" || item.kind === "audio"
-            ? Math.max(0, Math.round(item.srcInFrame + delta * item.playbackRate))
-            : item.srcInFrame;
-
-        const items = tl.items.slice();
-        items[idx] = {
-          ...item,
-          // 关键帧跟随内容平移
-          transform: shiftTransform(item.transform, delta),
-          startFrame: clampedStart,
-          durationInFrames: nextDuration,
-          srcInFrame: nextSrcIn,
-          fadeInFrames: Math.min(item.fadeInFrames, nextDuration),
-          fadeOutFrames: Math.min(item.fadeOutFrames, nextDuration),
-        };
+        const ids = new Set(group.map((g) => g.id));
+        const items = tl.items.map((g) => {
+          if (!ids.has(g.id)) return g;
+          const nextDuration = g.durationInFrames - delta;
+          const nextSrcIn =
+            g.kind === "video" || g.kind === "audio"
+              ? Math.max(0, Math.round(g.srcInFrame + delta * g.playbackRate))
+              : g.srcInFrame;
+          return {
+            ...g,
+            // 关键帧跟随内容平移
+            transform: shiftTransform(g.transform, delta),
+            startFrame: clampedStart,
+            durationInFrames: nextDuration,
+            srcInFrame: nextSrcIn,
+            fadeInFrames: Math.min(g.fadeInFrames, nextDuration),
+            fadeOutFrames: Math.min(g.fadeOutFrames, nextDuration),
+          };
+        });
         return { ...tl, items };
       });
 
     case "item.trimRight":
       return updateActiveTimeline(doc, (tl) => {
-        const idx = tl.items.findIndex((i) => i.id === action.itemId);
-        if (idx < 0) return tl;
-        const item = tl.items[idx];
-        if (tl.tracks[item.trackId]?.locked) return tl;
-
+        const item = tl.items.find((i) => i.id === action.itemId);
+        if (!item || tl.tracks[item.trackId]?.locked) return tl;
+        const oldEnd = item.startFrame + item.durationInFrames;
         const nextEnd = Math.max(item.startFrame + 1, Math.round(action.newEndFrame));
-        const nextDuration = nextEnd - item.startFrame;
-        if (nextDuration === item.durationInFrames) return tl;
-
-        const items = tl.items.slice();
-        items[idx] = {
-          ...item,
-          durationInFrames: nextDuration,
-          fadeInFrames: Math.min(item.fadeInFrames, nextDuration),
-          fadeOutFrames: Math.min(item.fadeOutFrames, nextDuration),
-        };
+        if (nextEnd === oldEnd) return tl;
+        // 右边缘对齐的关联片段一起修剪（solo 时只修剪当前片段）
+        const group = [
+          item,
+          ...(action.solo ? [] : partnersOf(tl, item)).filter(
+            (p) =>
+              p.startFrame + p.durationInFrames === oldEnd &&
+              nextEnd > p.startFrame &&
+              !tl.tracks[p.trackId]?.locked
+          ),
+        ];
+        const ids = new Set(group.map((g) => g.id));
+        const items = tl.items.map((g) => {
+          if (!ids.has(g.id)) return g;
+          const nextDuration = nextEnd - g.startFrame;
+          return {
+            ...g,
+            durationInFrames: nextDuration,
+            fadeInFrames: Math.min(g.fadeInFrames, nextDuration),
+            fadeOutFrames: Math.min(g.fadeOutFrames, nextDuration),
+          };
+        });
         return { ...tl, items };
       });
 
@@ -460,8 +521,40 @@ function reduceAction(doc: ProjectDoc, action: AtomicAction): ProjectDoc {
           fadeOutFrames: Math.min(item.fadeOutFrames, rightDuration),
         };
 
-        const items = tl.items.slice();
+        let items = tl.items.slice();
         items.splice(idx, 1, leftItem, rightItem);
+        // 关联片段在同一帧一起分割，右半段组成新的关联组
+        const rightIdOf = new Map<string, string>([[item.id, rightId]]);
+        const leftGroupOf = new Map<string, string | null | undefined>([[item.id, item.linkGroup]]);
+        for (const p of partnersOf(tl, item)) {
+          if (tl.tracks[p.trackId]?.locked) continue;
+          const pOffset = cutFrame - p.startFrame;
+          if (pOffset <= 0 || pOffset >= p.durationInFrames) continue;
+          const pRightId = `${rightId}_${p.kind === "audio" ? "a" : "l"}${rightIdOf.size}`;
+          const [pl, pr] = splitTransform(p.transform, pOffset);
+          const pIdx = items.findIndex((i) => i.id === p.id);
+          items.splice(
+            pIdx,
+            1,
+            { ...p, transform: pl, durationInFrames: pOffset, fadeInFrames: Math.min(p.fadeInFrames, pOffset), fadeOutFrames: 0 },
+            {
+              ...p,
+              transform: pr,
+              id: pRightId,
+              startFrame: cutFrame,
+              durationInFrames: p.durationInFrames - pOffset,
+              srcInFrame:
+                p.kind === "video" || p.kind === "audio"
+                  ? p.srcInFrame + Math.round(pOffset * p.playbackRate)
+                  : p.srcInFrame,
+              fadeInFrames: 0,
+              fadeOutFrames: Math.min(p.fadeOutFrames, p.durationInFrames - pOffset),
+            }
+          );
+          rightIdOf.set(p.id, pRightId);
+          leftGroupOf.set(p.id, p.linkGroup);
+        }
+        items = regroupRightHalves(items, rightIdOf, leftGroupOf);
         return {
           ...tl,
           items,
@@ -510,6 +603,19 @@ function reduceAction(doc: ProjectDoc, action: AtomicAction): ProjectDoc {
         }
 
         if (targets.length === 0) return tl;
+        // 关联片段一起分割
+        for (const t of targets.slice()) {
+          for (const p of partnersOf(tl, t)) {
+            if (
+              !targets.some((x) => x.id === p.id) &&
+              !tl.tracks[p.trackId]?.locked &&
+              cutFrame > p.startFrame &&
+              cutFrame < p.startFrame + p.durationInFrames
+            ) {
+              targets.push(p);
+            }
+          }
+        }
         const targetIds = new Set(targets.map((t) => t.id));
         const nextItems: TimelineItem[] = [];
         const newSelected: string[] = [];
@@ -551,9 +657,10 @@ function reduceAction(doc: ProjectDoc, action: AtomicAction): ProjectDoc {
           );
           newSelected.push(rightId);
         }
+        const leftGroupOf = new Map(targets.map((t) => [t.id, t.linkGroup]));
         return {
           ...tl,
-          items: nextItems,
+          items: regroupRightHalves(nextItems, rightIdOf, leftGroupOf),
           transitions: (tl.transitions ?? []).map((t) =>
             rightIdOf.has(t.outgoingItemId) ? { ...t, outgoingItemId: rightIdOf.get(t.outgoingItemId)! } : t
           ),
@@ -734,6 +841,18 @@ function reduceAction(doc: ProjectDoc, action: AtomicAction): ProjectDoc {
         return { ...tl, transitions: [...others, transition] };
       });
 
+    case "item.detachAudio":
+      return updateActiveTimeline(doc, (tl) => detachAudio(tl, action.itemIds));
+
+    case "item.reattachAudio":
+      return updateActiveTimeline(doc, (tl) => reattachAudio(tl, action.itemIds));
+
+    case "item.unlink":
+      return updateActiveTimeline(doc, (tl) => unlinkItems(tl, action.itemIds));
+
+    case "item.jlCut":
+      return updateActiveTimeline(doc, (tl) => jlCut(tl, doc.assets, action.itemId, action.mode, action.frames));
+
     case "item.remove":
       return updateActiveTimeline(doc, (tl) => {
         const removeSet = new Set(action.itemIds);
@@ -818,7 +937,7 @@ function reduceAction(doc: ProjectDoc, action: AtomicAction): ProjectDoc {
         const ids = pasted.map((p) => p.id);
         return {
           ...tl,
-          items: [...tl.items, ...pasted],
+          items: [...tl.items, ...relinkPasted(pasted)],
           selectedIds: ids,
           selectedId: ids[0] ?? null,
         };
@@ -833,10 +952,18 @@ function reduceAction(doc: ProjectDoc, action: AtomicAction): ProjectDoc {
           ...item,
           id: copyId,
           startFrame: item.startFrame + item.durationInFrames,
+          linkGroup: item.linkGroup ? `lnk_${copyId}` : item.linkGroup,
         };
+        // 关联片段一起复制，副本组成新的关联组
+        const partnerCopies: TimelineItem[] = partnersOf(tl, item).map((p, n) => ({
+          ...p,
+          id: `${copyId}_${p.kind === "audio" ? "a" : "l"}${n}`,
+          startFrame: p.startFrame + item.durationInFrames,
+          linkGroup: `lnk_${copyId}`,
+        }));
         return {
           ...tl,
-          items: [...tl.items, copy],
+          items: [...tl.items, copy, ...partnerCopies],
           selectedId: copyId,
           selectedIds: [copyId],
         };
@@ -869,7 +996,15 @@ function reduceAction(doc: ProjectDoc, action: AtomicAction): ProjectDoc {
 
     case "select":
       return updateActiveTimeline(doc, (tl) => {
-        const uniq = Array.from(new Set(action.itemIds));
+        const picked = new Set(action.itemIds);
+        if (!action.solo) {
+          // 选中片段时连带选中关联片段（主片段排在前面）
+          for (const id of action.itemIds) {
+            const it = tl.items.find((i) => i.id === id);
+            if (it) for (const p of partnersOf(tl, it)) picked.add(p.id);
+          }
+        }
+        const uniq = Array.from(picked);
         const same =
           uniq.length === tl.selectedIds.length &&
           uniq.every((id, idx) => tl.selectedIds[idx] === id);

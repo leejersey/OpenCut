@@ -59,14 +59,20 @@ interface TimelinePanelProps {
   /** 主轨磁吸：主轨片段首尾相接，其他轨道跟随主轨内容 */
   onToggleMagnetic: () => void;
   onSeekFrame: (frame: number) => void;
-  onSelectItems: (itemIds: string[]) => void;
+  /** solo：⌥ 点击只选当前片段，不连带关联片段 */
+  onSelectItems: (itemIds: string[], solo?: boolean) => void;
   onBeginGesture: () => void;
   onEndGesture: () => void;
-  onMoveItem: (itemId: string, startFrame: number, trackId?: string) => void;
+  onMoveItem: (itemId: string, startFrame: number, trackId?: string, solo?: boolean) => void;
   onMoveBatch: (moves: Array<{ itemId: string; startFrame: number; trackId?: string }>) => void;
   onMoveItemToNewTrack: (itemId: string, kind: TrackKind, startFrame: number) => void;
-  onTrimLeft: (itemId: string, newStartFrame: number) => void;
-  onTrimRight: (itemId: string, newEndFrame: number) => void;
+  onTrimLeft: (itemId: string, newStartFrame: number, solo?: boolean) => void;
+  onTrimRight: (itemId: string, newEndFrame: number, solo?: boolean) => void;
+  /** 分离音频 / 恢复原声 / 取消关联 / J·L 剪辑 */
+  onDetachAudio: (itemIds: string[]) => void;
+  onReattachAudio: (itemIds: string[]) => void;
+  onUnlinkItems: (itemIds: string[]) => void;
+  onJLCut: (itemId: string, mode: "J" | "L") => void;
   onUpdateItem: (itemId: string, patch: Partial<TimelineItem>) => void;
   onSplitClipAtFrame: (itemId: string, splitFrame: number) => void;
   onSplitAtPlayhead: (allTracks?: boolean) => void;
@@ -108,6 +114,8 @@ type DragState = {
   snapPoints: SnapPoint[];
   lockedSnap: SnapPoint | null;
   lastTargetFrame: number;
+  /** ⌥ 拖动：只编辑当前片段，不带动关联片段 */
+  solo: boolean;
 };
 
 type LiveDragPreview =
@@ -278,6 +286,10 @@ export const TimelinePanel = memo(function TimelinePanel({
   onMoveItemToNewTrack,
   onTrimLeft,
   onTrimRight,
+  onDetachAudio,
+  onReattachAudio,
+  onUnlinkItems,
+  onJLCut,
   onUpdateItem,
   onSplitClipAtFrame,
   onSplitAtPlayhead,
@@ -740,8 +752,16 @@ export const TimelinePanel = memo(function TimelinePanel({
     if (timeline.tracks[item.trackId]?.locked) return;
 
     const isMultiMod = e.metaKey || e.ctrlKey || e.shiftKey;
+    const solo = e.altKey;
+    const partnerIds = (it: TimelineItem) =>
+      it.linkGroup
+        ? timeline.items.filter((i) => i.id !== it.id && i.linkGroup === it.linkGroup).map((i) => i.id)
+        : [];
     let activeIds = timeline.selectedIds;
-    if (isMultiMod && mode === "move") {
+    if (solo) {
+      activeIds = [item.id];
+      onSelectItems(activeIds, true);
+    } else if (isMultiMod && mode === "move") {
       if (activeIds.includes(item.id)) {
         activeIds = activeIds.filter((id) => id !== item.id);
       } else {
@@ -750,7 +770,8 @@ export const TimelinePanel = memo(function TimelinePanel({
       onSelectItems(activeIds);
       if (!activeIds.includes(item.id)) return;
     } else if (!activeIds.includes(item.id)) {
-      activeIds = [item.id];
+      // 关联片段（视频 + 分离出的音频）一起选中、一起拖动
+      activeIds = [item.id, ...partnerIds(item)];
       onSelectItems(activeIds);
     }
 
@@ -777,6 +798,7 @@ export const TimelinePanel = memo(function TimelinePanel({
       snapPoints,
       lockedSnap: null,
       lastTargetFrame: item.startFrame,
+      solo,
     };
 
     let pendingNewTrackKind: TrackKind | null = null;
@@ -1003,15 +1025,15 @@ export const TimelinePanel = memo(function TimelinePanel({
             state.lastTargetFrame !== state.primary.startFrame ||
             finalTrackId !== state.primary.trackId
           ) {
-            onMoveItem(state.primary.id, state.lastTargetFrame, finalTrackId);
+            onMoveItem(state.primary.id, state.lastTargetFrame, finalTrackId, state.solo);
           }
         } else if (state.mode === "trim-left" && finalTrimStart !== state.primary.startFrame) {
-          onTrimLeft(state.primary.id, finalTrimStart);
+          onTrimLeft(state.primary.id, finalTrimStart, state.solo);
         } else if (
           state.mode === "trim-right" &&
           finalTrimEnd !== state.primary.startFrame + state.primary.durationInFrames
         ) {
-          onTrimRight(state.primary.id, finalTrimEnd);
+          onTrimRight(state.primary.id, finalTrimEnd, state.solo);
         } else if (state.mode === "fade-in" && finalFadeIn !== state.primary.fadeInFrames) {
           onUpdateItem(state.primary.id, { fadeInFrames: finalFadeIn });
         } else if (state.mode === "fade-out" && finalFadeOut !== state.primary.fadeOutFrames) {
@@ -1457,6 +1479,8 @@ export const TimelinePanel = memo(function TimelinePanel({
 
                         <span className="clip-label">
                           {item.disabled ? "[停用] " : ""}
+                          {item.linkGroup ? "🔗 " : ""}
+                          {item.audioDetached ? "🔇 " : ""}
                           {item.label ?? item.text ?? item.kind}
                         </span>
                         {width >= 58 && <span className="clip-dur-badge mono">{durText}</span>}
@@ -1648,6 +1672,67 @@ export const TimelinePanel = memo(function TimelinePanel({
               >
                 ↺ 重置画面变换与调色
               </button>
+              {(contextMenu.item.kind === "video" || contextMenu.item.linkGroup) && <hr />}
+              {contextMenu.item.kind === "video" && contextMenu.item.sourceAssetId && !contextMenu.item.audioDetached && (
+                <button
+                  onClick={() => {
+                    onDetachAudio(
+                      Array.from(new Set([contextMenu.item.id, ...timeline.selectedIds]))
+                    );
+                    setContextMenu(null);
+                  }}
+                >
+                  🔊 分离音频
+                </button>
+              )}
+              {contextMenu.item.kind === "video" && contextMenu.item.audioDetached && (
+                <button
+                  onClick={() => {
+                    onReattachAudio([contextMenu.item.id]);
+                    setContextMenu(null);
+                  }}
+                >
+                  ↩ 恢复原声（删除分离的音频）
+                </button>
+              )}
+              {contextMenu.item.linkGroup && (
+                <button
+                  onClick={() => {
+                    onUnlinkItems([contextMenu.item.id]);
+                    setContextMenu(null);
+                  }}
+                >
+                  ⛓ 取消关联（音视频各自编辑）
+                </button>
+              )}
+              {contextMenu.item.kind === "video" &&
+                timeline.items.some(
+                  (i) =>
+                    i.trackId === contextMenu.item.trackId &&
+                    i.kind === "video" &&
+                    i.startFrame + i.durationInFrames === contextMenu.item.startFrame
+                ) && (
+                  <>
+                    <button
+                      title="下一段的声音提前 0.5 秒进入，画面切点后移（自动分离音频）"
+                      onClick={() => {
+                        onJLCut(contextMenu.item.id, "J");
+                        setContextMenu(null);
+                      }}
+                    >
+                      J 剪辑：声音先进 0.5s
+                    </button>
+                    <button
+                      title="上一段的声音延续 0.5 秒，画面切点前移（自动分离音频）"
+                      onClick={() => {
+                        onJLCut(contextMenu.item.id, "L");
+                        setContextMenu(null);
+                      }}
+                    >
+                      L 剪辑：声音延续 0.5s
+                    </button>
+                  </>
+                )}
               <hr />
               <button
                 className="danger"

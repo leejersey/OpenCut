@@ -1423,21 +1423,27 @@ export function App() {
             setPlaybackSpeed(1);
             setPlayheadFrame(Math.max(0, f));
           }}
-          onSelectItems={(itemIds) => dispatch({ type: "select", itemIds })}
+          onSelectItems={(itemIds, solo) => dispatch({ type: "select", itemIds, solo })}
           onBeginGesture={() => dispatch({ type: "history.beginGesture" })}
           onEndGesture={() => dispatch({ type: "history.endGesture" })}
-          onMoveItem={(itemId, startFrame, trackId) =>
-            dispatch({ type: "item.move", itemId, startFrame, trackId })
+          onMoveItem={(itemId, startFrame, trackId, solo) =>
+            dispatch({ type: "item.move", itemId, startFrame, trackId, solo })
           }
           onMoveBatch={(moves) => dispatch({ type: "item.moveBatch", moves })}
           onMoveItemToNewTrack={(itemId, kind, startFrame) =>
             dispatch({ type: "item.moveToNewTrack", itemId, kind, startFrame })
           }
-          onTrimLeft={(itemId, newStartFrame) =>
-            dispatch({ type: "item.trimLeft", itemId, newStartFrame })
+          onTrimLeft={(itemId, newStartFrame, solo) =>
+            dispatch({ type: "item.trimLeft", itemId, newStartFrame, solo })
           }
-          onTrimRight={(itemId, newEndFrame) =>
-            dispatch({ type: "item.trimRight", itemId, newEndFrame })
+          onTrimRight={(itemId, newEndFrame, solo) =>
+            dispatch({ type: "item.trimRight", itemId, newEndFrame, solo })
+          }
+          onDetachAudio={(itemIds) => dispatch({ type: "item.detachAudio", itemIds })}
+          onReattachAudio={(itemIds) => dispatch({ type: "item.reattachAudio", itemIds })}
+          onUnlinkItems={(itemIds) => dispatch({ type: "item.unlink", itemIds })}
+          onJLCut={(itemId, mode) =>
+            dispatch({ type: "item.jlCut", itemId, mode, frames: Math.round(timeline.fps / 2) })
           }
           onUpdateItem={(itemId, patch) => dispatch({ type: "item.update", itemId, patch })}
           onSplitClipAtFrame={(itemId, splitFrame) =>

@@ -94,6 +94,10 @@ export interface TimelineItem {
   fadeOutFrames: number;
   disabled?: boolean;
   label?: string | null;
+  /** 关联组：同组片段（视频与分离出的音频）一起移动 / 分割 / 删除 */
+  linkGroup?: string | null;
+  /** 视频原声已分离到音频轨，视频自身不再出声 */
+  audioDetached?: boolean;
 }
 
 export interface CaptionStyle {

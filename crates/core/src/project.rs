@@ -309,6 +309,24 @@ pub struct TimelineItem {
     pub disabled: bool,
     #[serde(default)]
     pub label: Option<String>,
+    /// 关联组：同组片段（如视频与分离出的音频）一起移动 / 分割 / 删除
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub link_group: Option<String>,
+    /// 视频片段的原声已分离到音频轨：视频自身不再出声
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub audio_detached: bool,
+}
+
+impl TimelineItem {
+    /// 该片段是否向混音输出声音（音频片段，或未分离原声的视频片段）
+    pub fn emits_audio(&self) -> bool {
+        !self.disabled
+            && match self.kind {
+                ClipKind::Audio => true,
+                ClipKind::Video => !self.audio_detached,
+                _ => false,
+            }
+    }
 }
 
 fn default_playback_rate() -> f64 {
@@ -365,6 +383,61 @@ impl ResolvedTransition<'_> {
 }
 
 impl Timeline {
+    /// AI 改写主轨后重建分离出的音频：删除主轨视频的旧关联音频，
+    /// 再为每个已分离原声的主轨视频生成一条与之完全对齐的音频（J/L 错位在 AI 重排后归零，保证声画同步）。
+    /// 返回重建的音频片段数。
+    pub fn rebuild_linked_audio(&mut self, main_track: &str) -> usize {
+        let is_main_video = |i: &TimelineItem| i.track_id == main_track && i.kind == ClipKind::Video;
+        let main_groups: std::collections::HashSet<String> = self
+            .items
+            .iter()
+            .filter(|i| is_main_video(i))
+            .filter_map(|i| i.link_group.clone())
+            .collect();
+        if main_groups.is_empty() && !self.items.iter().any(|i| is_main_video(i) && i.audio_detached) {
+            return 0;
+        }
+        // 记住旧音频所在轨道与音量（按素材），删掉它们
+        let mut template: Option<(String, f32)> = None;
+        self.items.retain(|i| {
+            let partner = i.kind == ClipKind::Audio && i.link_group.as_ref().is_some_and(|g| main_groups.contains(g));
+            if partner && template.is_none() {
+                template = Some((i.track_id.clone(), i.volume));
+            }
+            !partner
+        });
+        let (audio_track, volume) = template.unwrap_or_else(|| {
+            let track = self
+                .track_order
+                .iter()
+                .find(|id| self.tracks.get(*id).is_some_and(|t| t.kind == TrackKind::Audio))
+                .cloned()
+                .unwrap_or_else(|| "A1".into());
+            (track, 1.0)
+        });
+        let mut rebuilt = Vec::new();
+        for v in self.items.iter_mut().filter(|i| is_main_video(i)) {
+            if !v.audio_detached {
+                v.link_group = None;
+                continue;
+            }
+            let group = format!("lnk_{}", v.id);
+            v.link_group = Some(group.clone());
+            let mut a = v.clone();
+            a.id = format!("{}_a", v.id);
+            a.kind = ClipKind::Audio;
+            a.track_id = audio_track.clone();
+            a.volume = volume;
+            a.audio_detached = false;
+            a.transform = ClipTransform::default();
+            a.filters = ClipFilters::default();
+            rebuilt.push(a);
+        }
+        let n = rebuilt.len();
+        self.items.extend(rebuilt);
+        n
+    }
+
     /// 解析全部可渲染的转场。时长被限制在两侧片段可承受的范围内（每侧最多占用自身时长）
     pub fn resolved_transitions(&self) -> Vec<ResolvedTransition<'_>> {
         let by_id: std::collections::HashMap<&str, &TimelineItem> =
@@ -413,6 +486,59 @@ pub struct TimelineTransaction {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn av(id: &str, kind: ClipKind, track: &str, start: i64, dur: i64, src: i64) -> TimelineItem {
+        TimelineItem {
+            id: id.into(),
+            kind,
+            track_id: track.into(),
+            start_frame: start,
+            duration_in_frames: dur,
+            src_in_frame: src,
+            playback_rate: 1.0,
+            source_asset_id: Some("talk".into()),
+            text: None,
+            transform: ClipTransform::default(),
+            filters: ClipFilters::default(),
+            volume: 1.0,
+            fade_in_frames: 0,
+            fade_out_frames: 0,
+            disabled: false,
+            label: None,
+            link_group: None,
+            audio_detached: false,
+        }
+    }
+
+    #[test]
+    fn detached_audio_is_rebuilt_aligned_after_main_track_rewrite() {
+        let mut tl = Timeline::new_default("t", "t");
+        // AI 重剪后：两段新视频（继承了旧片段的分离标记与关联组），旧的关联音频仍是一整段
+        let mut v1 = av("v1", ClipKind::Video, "V1", 0, 100, 0);
+        v1.audio_detached = true;
+        v1.link_group = Some("g".into());
+        let mut v2 = v1.clone();
+        v2.id = "v2".into();
+        v2.start_frame = 100;
+        v2.src_in_frame = 160;
+        let mut a = av("a", ClipKind::Audio, "A2", 0, 300, 0);
+        a.link_group = Some("g".into());
+        a.volume = 0.5;
+        let music = av("bgm", ClipKind::Audio, "A1", 0, 300, 0);
+        tl.items = vec![v1, v2, a, music];
+
+        assert_eq!(tl.rebuild_linked_audio("V1"), 2);
+        let audio: Vec<&TimelineItem> = tl.items.iter().filter(|i| i.track_id == "A2").collect();
+        assert_eq!(audio.len(), 2, "旧的整段关联音频被替换");
+        for v in tl.items.iter().filter(|i| i.kind == ClipKind::Video) {
+            let partner = audio.iter().find(|x| x.link_group == v.link_group).expect("每段视频都有对齐的音频");
+            assert_eq!((partner.start_frame, partner.duration_in_frames, partner.src_in_frame),
+                (v.start_frame, v.duration_in_frames, v.src_in_frame));
+            assert_eq!(partner.volume, 0.5);
+            assert!(!v.emits_audio() && partner.emits_audio());
+        }
+        assert!(tl.items.iter().any(|i| i.id == "bgm"), "无关的背景音乐不受影响");
+    }
 
     #[test]
     fn project_doc_roundtrip_json() {
