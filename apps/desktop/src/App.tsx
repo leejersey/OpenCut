@@ -1597,6 +1597,29 @@ export function App() {
                     dispatch({ type: "history.endGesture" });
                     setStatusMessage(`已替换 ${patches.length} 条字幕（⌘Z 可撤回）`);
                   }}
+                  onSetTiming={(itemId, startFrame, durationInFrames) =>
+                    dispatch({ type: "item.update", itemId, patch: { startFrame, durationInFrames } })
+                  }
+                  onSplit={(itemId, frame, left, right) => {
+                    const rightItemId = `clip_${crypto.randomUUID().replace(/-/g, "")}`;
+                    dispatch({ type: "history.beginGesture" });
+                    dispatch({ type: "item.split", itemId, splitFrame: frame, rightItemId });
+                    dispatch({ type: "item.update", itemId, patch: { text: left, label: left.slice(0, 20) } });
+                    dispatch({ type: "item.update", itemId: rightItemId, patch: { text: right, label: right.slice(0, 20) } });
+                    dispatch({ type: "history.endGesture" });
+                  }}
+                  onMergeNext={(itemId, nextId, text, endFrame) => {
+                    const it = timeline.items.find((i) => i.id === itemId);
+                    if (!it) return;
+                    dispatch({ type: "history.beginGesture" });
+                    dispatch({ type: "item.remove", itemIds: [nextId] });
+                    dispatch({
+                      type: "item.update",
+                      itemId,
+                      patch: { text, label: text.slice(0, 20), durationInFrames: endFrame - it.startFrame },
+                    });
+                    dispatch({ type: "history.endGesture" });
+                  }}
                 />
               )}
             </WithPlayhead>

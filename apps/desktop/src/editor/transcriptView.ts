@@ -167,20 +167,107 @@ export function captionItems(tl: Timeline): TimelineItem[] {
     .sort((a, b) => a.startFrame - b.startFrame);
 }
 
+export interface ReplaceOptions {
+  /** 区分大小写（默认不区分） */
+  caseSensitive?: boolean;
+  /** 按正则表达式查找（替换文本可用 $1 引用分组） */
+  regex?: boolean;
+}
+
+/** 构造查找用的正则；正则写错时返回错误信息 */
+export function buildFindPattern(find: string, opts: ReplaceOptions = {}): RegExp | string {
+  if (!find) return "请输入查找内容";
+  const source = opts.regex ? find : find.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  try {
+    return new RegExp(source, opts.caseSensitive ? "g" : "gi");
+  } catch (e) {
+    return `正则表达式有误：${(e as Error).message}`;
+  }
+}
+
+/** 字幕是否命中查找 */
+export function captionMatches(text: string, pattern: RegExp): boolean {
+  pattern.lastIndex = 0;
+  return pattern.test(text);
+}
+
 /** 查找替换：返回需要修改的字幕（只含文字有变化的） */
 export function replaceInCaptions(
   items: TimelineItem[],
   find: string,
-  replace: string
+  replace: string,
+  opts: ReplaceOptions = { caseSensitive: true }
 ): Array<{ itemId: string; text: string }> {
-  if (!find) return [];
+  const pattern = buildFindPattern(find, opts);
+  if (typeof pattern === "string") return [];
   const out: Array<{ itemId: string; text: string }> = [];
   for (const it of items) {
     const text = it.text ?? "";
-    if (!text.includes(find)) continue;
-    out.push({ itemId: it.id, text: text.split(find).join(replace) });
+    pattern.lastIndex = 0;
+    const next = opts.regex ? text.replace(pattern, replace) : text.replace(pattern, () => replace);
+    if (next !== text) out.push({ itemId: it.id, text: next });
   }
   return out;
+}
+
+/** 解析时间输入：秒（12.4）、分:秒（1:02.5）或时间码（00:01:02:15）→ 帧；无法解析返回 null */
+export function parseTimeInput(input: string, fps: number): number | null {
+  const s = input.trim();
+  if (!s) return null;
+  const f = Math.max(1, Math.round(fps));
+  const parts = s.split(":");
+  if (parts.some((p) => p === "" || Number.isNaN(Number(p)))) return null;
+  const n = parts.map(Number);
+  if (n.length === 4) return Math.round(((n[0] * 60 + n[1]) * 60 + n[2]) * f + n[3]);
+  if (n.length === 3) return Math.round((n[0] * 3600 + n[1] * 60 + n[2]) * f);
+  if (n.length === 2) return Math.round((n[0] * 60 + n[1]) * f);
+  return Math.round(n[0] * f);
+}
+
+/** 修改字幕起止：不能早于上一条结尾、不能晚于下一条开头，至少 1 帧 */
+export function clampCaptionTiming(
+  items: TimelineItem[],
+  itemId: string,
+  start: number,
+  end: number
+): { startFrame: number; durationInFrames: number } | null {
+  const idx = items.findIndex((i) => i.id === itemId);
+  if (idx < 0) return null;
+  const prevEnd = idx > 0 ? items[idx - 1].startFrame + items[idx - 1].durationInFrames : 0;
+  const nextStart = idx + 1 < items.length ? items[idx + 1].startFrame : Infinity;
+  const s = Math.max(prevEnd, Math.round(start));
+  const e = Math.min(nextStart, Math.round(end));
+  if (e - s < 1) return null;
+  return { startFrame: s, durationInFrames: e - s };
+}
+
+/** 拆分字幕文字：按时间比例找切分位置，优先落在附近的标点 / 空格上 */
+export function splitCaptionText(text: string, ratio: number): [string, string] {
+  const chars = Array.from(text);
+  if (chars.length < 2) return [text, ""];
+  let at = Math.max(1, Math.min(chars.length - 1, Math.round(chars.length * ratio)));
+  const isBreak = (c: string) => /[\s，。！？、,.!?;；:：]/.test(c);
+  for (let d = 0; d <= 3; d += 1) {
+    if (at - d >= 1 && isBreak(chars[at - d - 1])) {
+      at -= d;
+      break;
+    }
+    if (at + d <= chars.length - 1 && isBreak(chars[at + d - 1])) {
+      at += d;
+      break;
+    }
+  }
+  return [chars.slice(0, at).join("").trim(), chars.slice(at).join("").trim()];
+}
+
+/** 合并相邻字幕的文字（中英文之间按需加空格） */
+export function joinCaptionText(a: string, b: string): string {
+  const left = a.trimEnd();
+  const right = b.trimStart();
+  if (!left) return right;
+  if (!right) return left;
+  const needsSpace = /[A-Za-z0-9]$/.test(left) && /^[A-Za-z0-9]/.test(right);
+  return needsSpace ? `${left} ${right}` : `${left}${right}`;
 }
 
 /** 当前播放到的字幕 */

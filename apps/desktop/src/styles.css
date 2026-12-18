@@ -2789,3 +2789,44 @@ body,
   font-size: 12px;
   opacity: 0.8;
 }
+.cap-row-wrap {
+  border-bottom: 1px solid rgba(148, 163, 184, 0.08);
+}
+.cap-row-wrap .cap-row {
+  border-bottom: none;
+}
+.cap-row-wrap.current .cap-text {
+  border-color: rgba(250, 204, 21, 0.6);
+}
+.cap-actions {
+  display: flex;
+  flex: none;
+  gap: 2px;
+}
+.cap-timing {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  align-items: center;
+  padding: 2px 0 6px 64px;
+  font-size: 12px;
+}
+.cap-time-input {
+  width: 64px;
+  margin-left: 4px;
+  padding: 2px 4px;
+  border-radius: 3px;
+  border: 1px solid rgba(148, 163, 184, 0.25);
+  background: rgba(15, 23, 42, 0.6);
+  color: inherit;
+}
+.cap-dur {
+  opacity: 0.6;
+}
+.cap-error {
+  color: #fca5a5;
+  font-size: 12px;
+}
+.cap-error-bar {
+  padding: 4px 10px;
+}
