@@ -28,9 +28,9 @@
 | **前端界面** | React 19 + TypeScript + Vite | 多轨时间轴状态机、120fps 局部 GPU 拖拽、剪映 24 组快捷键与 Agent 交互面板 |
 | **实时预览** | Apple VideoToolbox + HTTP 206 流 + Web Audio API | 1080p/4K 60fps 硬件直出多层合成、非原生容器代理热切与多轨采样级混音 |
 | **GPU 合成与导出** | Rust `wgpu` (Metal) + `cosmic-text` + FFmpeg | 多轨 2D 仿射变换、调色、`.cube` 3D LUT、双输入转场、字幕光栅化与硬编 MP4 导出 |
-| **音频混音** | `opencut-audio-engine` (48kHz / f32 / Stereo) | 多轨混音、淡入淡出包络、倍速线性插值重采样与非破坏性切片 |
+| **音频混音** | `opencut-audio-engine` (48kHz / f32 / Stereo) | 多轨混音、淡入淡出包络、跳剪等功率交叉淡化、自动闪避、EBU R128 响度标准化、倍速重采样 |
 | **ASR 语音识别** | 本地 `whisper.cpp` (Metal + Silero VAD) / 云端 OpenAI 兼容 API | 支持本地离线与云端（硅基流动 SenseVoice / Groq / OpenAI）双引擎转写与逐字稿持久化 |
-| **AI Agent & MCP** | 内嵌 `axum` MCP Server + Codex / Antigravity (`agy`) | Streamable HTTP (`5199` + Bearer Token)、17 个剪辑/视觉/ASR 工具、隔离极速调度与 `⌘Z` 撤回 |
+| **AI Agent & MCP** | 内置 Agent（Anthropic / OpenAI 兼容 API Key）+ 内嵌 `axum` MCP Server + Codex / Antigravity (`agy`) | Streamable HTTP (`5199` + Bearer Token)、41 个剪辑/视觉/ASR 工具、草稿会话审批与 `⌘Z` 撤回 |
 | **工程存储** | `rusqlite` (SQLite bundled + WAL + CAS 乐观锁) | 多工程单一事实源、自动保存、ASR 逐字稿与配置持久化 |
 
 ---
@@ -38,6 +38,15 @@
 ## 核心特性
 
 ### 1. 丝滑专业多轨剪辑（剪映专业版快捷键 + 120fps 局部 GPU 拖拽）
+- **主轨磁吸 + 其他轨道跟随**（工具栏「主轨磁吸」开关，默认开启）：
+  - 主轨（最底层视频轨）片段始终首尾相接，删除 / 修剪 / 调整顺序后自动收拢空隙；
+  - B-Roll、字幕、音效、标记按源内容跟随——删掉前一段，压在后一段上的画中画会跟着一起前移；铺满全片的背景音乐起点不动、随视频变短；
+  - 拖到某片段的起点即插入到它前面，快速副本紧跟原片段之后；锁定轨道不受影响。
+- **分离音频与 J/L 剪辑**（片段右键菜单）：
+  - 「分离音频」把视频原声放到音频轨并与视频关联，关联片段一起选中、移动、分割、修剪、删除；`⌥` 点击 / 拖动只编辑单个片段；
+  - 「J 剪辑 / L 剪辑」一键让下一段声音先进或上一段声音延续 0.5 秒（只移动画面切点）；「恢复原声」「取消关联」随时可逆；
+  - AI 重剪口播后会自动按新片段重建对齐的关联音频，保证声画同步。
+- **长时间轴也流畅**：时间轴只渲染可见范围，播放时不再逐帧重绘整条时间轴；波形按片段入点 / 出点精确显示（每秒 25 个峰值）；最小缩放 0.5 px/s，数小时的时间轴也能整屏查看。
 - **自由拖拽与高性能交互**：
   - 素材池零拷贝探针入池（支持系统拖放 / 文件弹窗），直接按住拖入时间轴任意轨道与帧位（实时虚线落点预览、磁性吸附、越界自动新建轨道）；
   - 片段单选/多选（框选 Marquee + `⌘/⇧` 加选）跨轨拖动、左右边缘修剪、淡入淡出圆点拖拽、右键专业菜单、`⌘+滚轮` 以鼠标所在帧为锚点缩放；
@@ -53,9 +62,9 @@
   - 默认 **⚡ 硬件直出（Apple VideoToolbox 原画 60fps）**：通过内嵌 `axum` 本地 HTTP 206 流式服务（`256KB` 零内存分块）直驱原生硬件解码，零 FFmpeg 子进程与 PNG 编码开销，支持多轨画中画、图片、文字字幕叠加、2D 变换与调色；对 `.mkv` / `hev1` / VP9 等非原生封装后台秒级无损重封装/硬编代理并自动热切回硬件直出；
   - 支持随时在顶栏切换 **24 / 25 / 30 / 50 / 60 fps** 工程帧率（首支视频入轨自动匹配原生帧率，切换时自动等比例换算片段帧数保持物理时长不变）；
   - 可一键切换 **🎨 Rust `wgpu` 精绘**（1080p / 720p / 540p）进行像素级校验。
-- **Web Audio API 多轨实时音频引擎**：
-  - 通过本地 HTTP 206 媒体流 + Rust 后台 48kHz AAC 代理提取 + `AudioContext` 采样级精准混音，绕开 macOS WKWebView `asset://` 与 Autoplay 限制；
-  - 支持视频原声 + 多音频轨叠加、淡入淡出包络、轨道静音、片段停用、倍速播放与主音量控制。
+- **Rust 混音 + Web Audio 预览主时钟**：
+  - 预览声音由 Rust 混音器按时间轴窗口实时混出（与导出同一套混音逻辑），Web Audio 播放并作为画面同步的主时钟，跳剪点声音无缝、无爆音；
+  - 支持视频原声 + 多音频轨叠加、淡入淡出包络、轨道静音、片段停用、分离音频、倍速播放与主音量控制。
 - **硬件编码导出闭环（`crates/export` + `crates/gpu-engine` + `crates/audio-engine`）**：
   - Rust `wgpu`（Metal）逐帧多轨合成（2D 变换、调色、`.cube` 3D LUT、双输入转场、`cosmic-text` 中英文混排光栅化）+ 48kHz/f32/Stereo 多轨混音 + macOS `h264_videotoolbox`（失败或超 4K 自动回退 `libx264`）输出 MP4。
 
@@ -68,20 +77,32 @@
   - 转写结果自动缓存至本地 SQLite（按素材持久化，转写一次永久复用），供 AI Agent 直接通过 `read_transcript` 读取带段号、起止秒与停顿间隙 `gapBeforeSec` 的完整文稿；
   - AI 分析主流程、口误、重拍与冗余停顿后，调用 `apply_transcript_cuts` 一步完成主轨波纹粗剪并自动重排同步 `C1` 字幕轨。
 
-### 4. 原生对接 Codex & Antigravity（自动链接 MCP + 隔离极速调度）
+### 4. AI 剪辑质量与包装
+- **口播剪得自然**：切点吸附真实静音（不吞字头字尾）、停顿分档压缩、跳剪等功率交叉淡化、删词不回流；`refine_cuts` 一键修复已剪好的切点，`validate_timeline` 按问题码质检切点声音（吞字 / 连读 / 粘连 / 节奏）。
+- **逐字稿驱动编辑**：`read_script` / `apply_script` / `clean_script` 按文字删改即剪辑，口癖与长停顿机械清理，字幕跟随重建。
+- **包装**：5 种转场 + 逐片段 `.cube` LUT；关键帧 + 推拉缩放预设 + 跳剪自动推近；字幕样式预设 + 自动避开人脸；自动闪避 / EBU R128 响度标准化 / 背景音乐铺设；横屏转竖屏（裁切窗口跟随人脸）。
+- **说话人识别与高光**：本地 MFCC 聚类区分说话人；按强调词、问句、信息密度、语气能量等可解释打分挑选高光片段，一键生成高光时间轴。
+- **草稿与审批**：Agent 的修改先进入草稿会话，可预览对比后再批准写入或丢弃。
+
+### 5. 内置 Agent + 原生对接 Codex & Antigravity（自动链接 MCP + 隔离极速调度）
+- **内置 Agent**：在设置中填入 Anthropic 或任意 OpenAI 兼容服务的 API Key（存入系统钥匙串）即可直接对话剪辑，不依赖外部 CLI；
 - **双栏级联 Agent 选择器**：自动探测本机 **Codex (`codex`)** 与 **Antigravity (`agy`)**，动态读取本机最新可用模型与各模型推理强度（如 Codex `GPT-6.3-Astra` / `GPT-6.2-Sol`、Antigravity `Gemini 4 Neon` 等），支持一键自动注入并校验本地 MCP 配置；
 - **隔离极速执行**：
   - Codex 调用采用 `--ignore-user-config --ignore-rules --ephemeral --dangerously-bypass-approvals-and-sandbox` 隔离模式，跳过用户全局其他无关 MCP 与代码仓扫描，仅精准直连 OpenCut 本地 MCP；
   - 发送指令前强制将未落盘编辑写入 SQLite；执行中展示实时耗时状态条与 **■ 停止** 按钮；
   - 外部 AI 通过 MCP 修改时间轴后实时广播 `project-updated` 刷新桌面端，并**自动压入 `⌘Z` 撤销栈**，不满意可一键撤回。
-- **内嵌 `axum` MCP Server（17 个工具）**：
+- **内嵌 `axum` MCP Server（41 个工具）**：
   - 端口亲和 `5199` + `0600` Bearer Token 鉴权，同步提供 `occ mcp` stdio ↔ HTTP 桥接。
 
 | 分类 | MCP 工具 |
 | :--- | :--- |
 | 工程与状态 | `opencut_status`、`list_projects`、`create_project`、`target_project`、`read_project`、`read_timeline` |
 | 媒体与剪辑 | `import_local_media`、`add_clip`、`split_clip`、`update_clip`、`remove_clip`、`ripple_delete_clip`、`add_marker` |
-| ASR 与语义粗剪 | `transcribe_asset_local`、`read_transcript`、`apply_transcript_cuts` |
+| ASR 与逐字稿剪辑 | `transcribe_asset_local`、`read_transcript`、`apply_transcript_cuts`、`read_script`、`apply_script`、`clean_script`、`find_transcript`、`refine_cuts`、`validate_timeline` |
+| 字幕 | `read_captions`、`edit_captions`、`set_caption_style`、`auto_place_captions` |
+| 包装与声音 | `set_transition`、`apply_zoom`、`reframe_timeline`、`normalize_loudness`、`add_background_music`、`set_track_ducking` |
+| 说话人与高光 | `diarize_speakers`、`find_highlights`、`create_highlight_timeline` |
+| 草稿会话 | `begin_edit_session`、`review_edit_session`、`commit_edit_session`、`discard_edit_session` |
 | 视觉与技能 | `view_timeline_frames`（Rust `wgpu` 渲染 PNG 供多模态看图验收）、`load_skill` |
 
 ---
@@ -117,7 +138,7 @@ OpenCut/
 - Rust `1.85+`（Edition 2024）
 - Node.js `20+`
 - `ffmpeg` / `ffprobe`（推荐 `brew install ffmpeg`）
-- （可选）本地已登录的 `codex` 或 `agy` CLI（用于内置 AI 剪辑 Agent）
+- （可选）Anthropic / OpenAI 兼容服务的 API Key（内置 Agent），或本地已登录的 `codex` / `agy` CLI
 
 ### 开发与测试命令
 
@@ -148,5 +169,6 @@ bash scripts/release-macos.sh
 
 ## 路线图与开源协议
 
+- 当前主线是先把剪辑器基本功做扎实（剪辑代理文件、逐字稿编辑器、手动关键帧、素材重新链接等），进度与遗留问题见 [TODO.md](./TODO.md) 的「当前主线」。
 - 二期演进规划（多 Agent 并发、双向 MCP Client、更多本地视觉/音频模型、剪辑工作流模板、插件中心、编录一体、Windows 完整补齐等）见 [TODO.md](./TODO.md)。
 - 本项目采用 [AGPL-3.0-or-later](https://www.gnu.org/licenses/agpl-3.0.html) 开源协议。
