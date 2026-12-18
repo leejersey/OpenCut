@@ -1771,30 +1771,41 @@ fn dispatch_tool(state: &McpServerState, name: &str, args: &Value) -> Result<Val
                 .ok_or_else(|| "未找到活跃时间轴".to_string())?;
             Ok(text_result(crate::script_editor::transcript_view(&doc, tl, &state.store, args["track"].as_str())?))
         }
-        "apply_transcript_deletions" => {
+        "apply_transcript_deletions" | "apply_transcript_edits" => {
             let stamp = args["stamp"].as_str().ok_or_else(|| "缺少 stamp".to_string())?;
-            let mut deleted: std::collections::HashMap<usize, std::collections::HashSet<usize>> =
-                std::collections::HashMap::new();
+            let mut edits = crate::script_editor::TranscriptEdits::default();
             for d in args["deletions"].as_array().cloned().unwrap_or_default() {
                 let (Some(sn), Some(words)) = (d["sn"].as_u64(), d["words"].as_array()) else {
                     continue;
                 };
-                deleted
+                edits
+                    .deleted
                     .entry(sn as usize)
                     .or_default()
                     .extend(words.iter().filter_map(|w| w.as_u64()).map(|w| w as usize));
             }
-            if deleted.values().all(|v| v.is_empty()) {
-                return Err("没有要删除的字".into());
+            for r in args["restores"].as_array().cloned().unwrap_or_default() {
+                if let (Some(sn), Some(after), Some(s_ms), Some(e_ms)) =
+                    (r["sn"].as_u64(), r["afterIndex"].as_i64(), r["startMs"].as_u64(), r["endMs"].as_u64())
+                {
+                    edits.restores.push((sn as usize, after, s_ms, e_ms));
+                }
+            }
+            edits.order = args["order"]
+                .as_array()
+                .map(|a| a.iter().filter_map(|v| v.as_u64()).map(|v| v as usize).collect());
+            let deletes = edits.deleted.values().map(|v| v.len()).sum::<usize>();
+            if deletes == 0 && edits.restores.is_empty() && edits.order.is_none() {
+                return Err("没有要应用的修改".into());
             }
             let mut doc = load_target_doc(state)?;
             let expected = doc.revision;
-            let mut res = crate::script_editor::apply_word_deletions(
+            let mut res = crate::script_editor::apply_transcript_edits(
                 &mut doc,
                 &state.store,
                 args["track"].as_str(),
                 stamp,
-                &deleted,
+                &edits,
             )?;
             let saved = save_and_notify(state, doc, expected)?;
             if let Some(obj) = res.as_object_mut() {

@@ -29,7 +29,7 @@ import { docContentChanged } from "./editor/docIdentity";
 import { findNextAdjacent } from "./editor/transitions";
 import { createPlayheadStore, WithPlayhead } from "./editor/playheadStore";
 import { waveformBucketsFor, type WaveformData } from "./editor/timelineView";
-import type { TranscriptView } from "./editor/transcriptView";
+import type { TranscriptEditPayload, TranscriptView } from "./editor/transcriptView";
 import {
   durationMismatchSec,
   localAssetPath,
@@ -1089,14 +1089,21 @@ export function App() {
     return JSON.parse(raw) as TranscriptView;
   }, [doc.id, flushSaveNow]);
 
-  const handleDeleteTranscriptWords = useCallback(
-    async (stamp: string, deletions: Array<{ sn: number; words: number[] }>) => {
+  const handleApplyTranscriptEdits = useCallback(
+    async (stamp: string, edits: TranscriptEditPayload) => {
       await flushSaveNow();
       setStatusMessage("正在按文字剪辑…");
-      const raw = await desktopBridge.runProjectTool(doc.id, "apply_transcript_deletions", { stamp, deletions });
-      const res = raw ? (JSON.parse(raw) as { savedSec?: number; deletedWordCount?: number }) : {};
+      const raw = await desktopBridge.runProjectTool(doc.id, "apply_transcript_edits", { stamp, ...edits });
+      const res = raw
+        ? (JSON.parse(raw) as { savedSec?: number; deletedWordCount?: number; restoredWordCount?: number })
+        : {};
+      const parts: string[] = [];
+      if (res.deletedWordCount) parts.push(`剪掉 ${res.deletedWordCount} 个词`);
+      if (res.restoredWordCount) parts.push(`恢复 ${res.restoredWordCount} 个词`);
+      if (edits.order) parts.push("调整了段落顺序");
+      const saved = res.savedSec ?? 0;
       setStatusMessage(
-        `已剪掉 ${res.deletedWordCount ?? 0} 个词，缩短 ${res.savedSec ?? 0}s（⌘Z 可撤回）`
+        `${parts.join("，") || "已更新"}${saved ? `，${saved > 0 ? "缩短" : "加长"} ${Math.abs(saved)}s` : ""}（⌘Z 可撤回）`
       );
     },
     [doc.id, flushSaveNow]
@@ -1563,12 +1570,11 @@ export function App() {
             <WithPlayhead store={playheadStore}>
               {(frame) => (
                 <TranscriptPanel
-                  docKey={doc}
+                  timeline={timeline}
                   playheadFrame={frame}
-                  fps={timeline.fps}
                   loadView={loadTranscriptView}
                   onSeek={seekPaused}
-                  onDeleteWords={handleDeleteTranscriptWords}
+                  onApplyEdits={handleApplyTranscriptEdits}
                 />
               )}
             </WithPlayhead>

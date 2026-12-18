@@ -220,7 +220,12 @@ fn flatten_response_words(resp: &LocalTranscribeResponse) -> Vec<TranscriptWord>
     out
 }
 
-/// 逐字稿编辑器（界面）用的结构化逐字稿：每行每个字带时间轴帧，用于点字跳转与播放高亮
+/// 已被剪掉、可在逐字稿编辑器里恢复的源词（夹在两个保留字之间，或第一个保留字之前 / 最后一个之后）
+const MAX_REMOVED_PER_GAP: usize = 300;
+const EDGE_REMOVED_WINDOW_MS: u64 = 10_000;
+
+/// 逐字稿编辑器（界面）用的结构化逐字稿：每行每个字带时间轴帧，用于点字跳转与播放高亮；
+/// `removed` 列出每个位置被剪掉的原文（afterIndex = -1 表示在本行第一个字之前），可选中恢复
 pub fn transcript_view(
     doc: &ProjectDoc,
     tl: &Timeline,
@@ -228,10 +233,64 @@ pub fn transcript_view(
     requested_track: Option<&str>,
 ) -> Result<Value, String> {
     let built = build_timeline_script(doc, tl, store, requested_track, false)?;
+    let mut source_words: HashMap<String, Vec<TranscriptWord>> = HashMap::new();
+    let mut words_of = |asset: &str| -> Vec<TranscriptWord> {
+        source_words
+            .entry(asset.to_string())
+            .or_insert_with(|| load_transcript_words(store, asset).map(|r| flatten_response_words(&r)).unwrap_or_default())
+            .clone()
+    };
+    // 扁平的保留字序列：(行下标, 行内下标, 字)
+    let flat: Vec<(usize, usize, &ScriptWord)> = built
+        .rows
+        .iter()
+        .enumerate()
+        .flat_map(|(ri, r)| r.words.iter().enumerate().map(move |(wi, w)| (ri, wi, w)))
+        .collect();
+    let mut removed: Vec<Vec<Value>> = vec![Vec::new(); built.rows.len()];
+    let gap_json = |after: i64, ws: Vec<&TranscriptWord>, asset: &str| {
+        json!({
+            "afterIndex": after,
+            "words": ws.iter().map(|w| json!({ "text": w.text, "startMs": w.start_ms, "endMs": w.end_ms, "assetId": asset })).collect::<Vec<_>>(),
+        })
+    };
+    for (k, (ri, wi, w)) in flat.iter().enumerate() {
+        let src = words_of(&w.asset_id);
+        let prev = if k > 0 { Some(flat[k - 1].2) } else { None };
+        let between: Vec<&TranscriptWord> = match prev {
+            // 与上一个保留字同素材且源上向前推进：两者之间缺的字就是被剪掉的
+            Some(p) if p.asset_id == w.asset_id && w.start_ms > p.end_ms => src
+                .iter()
+                .filter(|s| s.start_ms + 5 >= p.end_ms && s.end_ms <= w.start_ms + 5 && s.start_ms < w.start_ms)
+                .take(MAX_REMOVED_PER_GAP)
+                .collect(),
+            // 本素材第一次出现：开头被剪掉的一小段
+            p if p.is_none_or(|p| p.asset_id != w.asset_id) => src
+                .iter()
+                .filter(|s| s.end_ms <= w.start_ms + 5 && s.start_ms < w.start_ms && s.start_ms + EDGE_REMOVED_WINDOW_MS >= w.start_ms)
+                .collect(),
+            _ => Vec::new(),
+        };
+        if !between.is_empty() {
+            removed[*ri].push(gap_json(*wi as i64 - 1, between, &w.asset_id));
+        }
+        // 最后一个保留字之后被剪掉的结尾
+        let next_same = flat.get(k + 1).is_some_and(|n| n.2.asset_id == w.asset_id);
+        if !next_same {
+            let tail: Vec<&TranscriptWord> = src
+                .iter()
+                .filter(|s| s.start_ms + 5 >= w.end_ms && s.start_ms <= w.end_ms + EDGE_REMOVED_WINDOW_MS)
+                .collect();
+            if !tail.is_empty() {
+                removed[*ri].push(gap_json(*wi as i64, tail, &w.asset_id));
+            }
+        }
+    }
     let rows: Vec<Value> = built
         .rows
         .iter()
-        .map(|r| {
+        .enumerate()
+        .map(|(ri, r)| {
             let speaker = crate::highlights::load_speakers(store, &r.asset_id).and_then(|spans| {
                 let first = r.words.first()?;
                 crate::highlights::speaker_at(&spans, (first.start_ms + first.end_ms) / 2).map(str::to_string)
@@ -247,6 +306,7 @@ pub fn transcript_view(
                     "startFrame": w.tl_start_frame,
                     "endFrame": w.tl_end_frame,
                 })).collect::<Vec<_>>(),
+                "removed": removed[ri],
             })
         })
         .collect();
@@ -255,6 +315,103 @@ pub fn transcript_view(
         "stamp": built.stamp,
         "totalDurationSec": built.total_duration_sec,
         "rows": rows,
+    }))
+}
+
+/// 逐字稿编辑器的一次修改：删字、恢复已剪掉的原文、调整段落顺序
+#[derive(Debug, Default, Clone)]
+pub struct TranscriptEdits {
+    /// 段号 → 被删字的下标
+    pub deleted: HashMap<usize, HashSet<usize>>,
+    /// 恢复的原文：(段号, 插在该段第几个字之后（-1 = 段首）, 源开始 ms, 源结束 ms)
+    pub restores: Vec<(usize, i64, u64, u64)>,
+    /// 新的段落顺序（省略或不完整时按原顺序，缺的段号接在后面）
+    pub order: Option<Vec<usize>>,
+}
+
+/// 按逐字稿编辑器的修改重建口播轨：与 AI 剪辑同一流程（吸附静音、交叉淡化、字幕重建、跨轨联动、关联音频）
+pub fn apply_transcript_edits(
+    doc: &mut ProjectDoc,
+    store: &ProjectStore,
+    requested_track: Option<&str>,
+    expected_stamp: &str,
+    edits: &TranscriptEdits,
+) -> Result<Value, String> {
+    let active_id = doc.active_timeline_id.clone();
+    let built = {
+        let tl = doc
+            .timelines
+            .iter()
+            .find(|t| t.id == active_id)
+            .ok_or_else(|| "未找到活跃时间轴".to_string())?;
+        build_timeline_script(doc, tl, store, requested_track, false)?
+    };
+    if built.stamp != expected_stamp {
+        return Err("逐字稿已变化（时间轴在别处被修改），请刷新后再操作".into());
+    }
+    let mut order: Vec<usize> = edits.order.clone().unwrap_or_default();
+    order.retain(|sn| built.rows.iter().any(|r| r.sn == *sn));
+    for r in &built.rows {
+        if !order.contains(&r.sn) {
+            order.push(r.sn);
+        }
+    }
+    let mut source_words: HashMap<String, Vec<TranscriptWord>> = HashMap::new();
+    let mut kept: Vec<(ScriptWord, Option<u64>)> = Vec::new();
+    let (mut deleted_count, mut restored_count) = (0usize, 0usize);
+    for sn in order {
+        let row = built.rows.iter().find(|r| r.sn == sn).expect("order filtered to existing rows");
+        let src = source_words
+            .entry(row.asset_id.clone())
+            .or_insert_with(|| load_transcript_words(store, &row.asset_id).map(|r| flatten_response_words(&r)).unwrap_or_default());
+        let del = edits.deleted.get(&sn);
+        let mut push_restored = |after: i64, kept: &mut Vec<(ScriptWord, Option<u64>)>| {
+            let mut picks: Vec<&(usize, i64, u64, u64)> =
+                edits.restores.iter().filter(|r| r.0 == sn && r.1 == after).collect();
+            picks.sort_by_key(|r| r.2);
+            for (_, _, s_ms, e_ms) in picks.into_iter().map(|r| (r.0, r.1, r.2, r.3)) {
+                let Some(tw) = src.iter().find(|w| w.start_ms == s_ms && w.end_ms == e_ms) else {
+                    continue;
+                };
+                let neighbor = row.words.get(after.max(0) as usize).or(row.words.first());
+                let Some(nb) = neighbor else { continue };
+                let mut w = nb.clone();
+                w.text = tw.text.clone();
+                w.start_ms = tw.start_ms;
+                w.end_ms = tw.end_ms;
+                kept.push((w, None));
+                restored_count += 1;
+            }
+        };
+        push_restored(-1, &mut kept);
+        for (i, w) in row.words.iter().enumerate() {
+            if del.is_some_and(|d| d.contains(&i)) {
+                deleted_count += 1;
+            } else {
+                kept.push((w.clone(), None));
+            }
+            push_restored(i as i64, &mut kept);
+        }
+    }
+    let original = built.total_duration_sec;
+    let snap_sources = snap_sources_for(doc);
+    let tl = doc
+        .timelines
+        .iter_mut()
+        .find(|t| t.id == active_id)
+        .ok_or_else(|| "未找到活跃时间轴".to_string())?;
+    let (clip_count, new_duration_sec, synced) =
+        commit_word_sequence_to_timeline(tl, store, &built.track_id, &kept, 60, true, true, Some(&snap_sources))?;
+    Ok(json!({
+        "applied": true,
+        "trackId": built.track_id,
+        "newClipCount": clip_count,
+        "originalDurationSec": original,
+        "newDurationSec": new_duration_sec,
+        "savedSec": ((original - new_duration_sec) * 100.0).round() / 100.0,
+        "deletedWordCount": deleted_count,
+        "restoredWordCount": restored_count,
+        "syncedCaptionCount": synced,
     }))
 }
 
@@ -2412,6 +2569,60 @@ mod tests {
             .collect();
         assert!(!text.contains("欢迎") && !text.contains("念错了"), "{text}");
         assert!(text.contains("大家好来到") && text.contains("核心干货"), "{text}");
+    }
+
+    #[test]
+    fn transcript_editor_shows_and_restores_removed_words_and_reorders_rows() {
+        let (mut doc, store) = seed_demo_project_and_store();
+        let view = transcript_view(&doc, &doc.timelines[0], &store, None).unwrap();
+        let mut edits = TranscriptEdits::default();
+        edits.deleted.insert(1, HashSet::from([2])); // 欢迎
+        edits.deleted.insert(2, (0..4).collect()); // 整行口误
+        apply_transcript_edits(&mut doc, &store, None, view["stamp"].as_str().unwrap(), &edits).unwrap();
+
+        let view = transcript_view(&doc, &doc.timelines[0], &store, None).unwrap();
+        let rows = view["rows"].as_array().unwrap().clone();
+        // 找到挂着某段被剪原文的 (行, 缺口)
+        let find_gap = |first: &str| {
+            rows.iter()
+                .find_map(|r| {
+                    r["removed"].as_array().unwrap().iter().find(|g| g["words"][0]["text"] == first).map(|g| (r.clone(), g.clone()))
+                })
+                .unwrap_or_else(|| panic!("找不到被剪掉的「{first}」: {rows:?}"))
+        };
+        // 「欢迎」显示在「好」之后
+        let (row, gap) = find_gap("欢迎");
+        let after = gap["afterIndex"].as_i64().unwrap();
+        let prev_text = if after >= 0 { row["words"][after as usize]["text"].as_str().unwrap() } else { "" };
+        assert!(prev_text == "好" || (after == -1), "插入位置: {gap:?} in {row:?}");
+        // 整行口误也能看到
+        let (_, gap2) = find_gap("呃");
+        let texts: Vec<&str> = gap2["words"].as_array().unwrap().iter().map(|w| w["text"].as_str().unwrap()).collect();
+        assert_eq!(texts, vec!["呃", "这一段", "念错了", "重来。"]);
+
+        // 恢复「欢迎」，并把最后一行（现在开始…）调到最前面
+        let w = &gap["words"][0];
+        let sn_of = |r: &Value| r["sn"].as_u64().unwrap() as usize;
+        let last = sn_of(rows.last().unwrap());
+        let mut order: Vec<usize> = vec![last];
+        order.extend(rows.iter().map(sn_of).filter(|sn| *sn != last));
+        let edits = TranscriptEdits {
+            restores: vec![(sn_of(&row), after, w["startMs"].as_u64().unwrap(), w["endMs"].as_u64().unwrap())],
+            order: Some(order),
+            ..Default::default()
+        };
+        let res = apply_transcript_edits(&mut doc, &store, None, view["stamp"].as_str().unwrap(), &edits).unwrap();
+        assert_eq!(res["restoredWordCount"], 1);
+        let after = transcript_view(&doc, &doc.timelines[0], &store, None).unwrap();
+        let text: String = after["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .flat_map(|r| r["words"].as_array().unwrap().iter().map(|w| w["text"].as_str().unwrap().to_string()))
+            .collect();
+        assert!(text.starts_with("现在开始"), "段落顺序已调整: {text}");
+        assert!(text.contains("大家好欢迎来到"), "「欢迎」已恢复: {text}");
+        assert!(!text.contains("念错了"));
     }
 
     #[test]

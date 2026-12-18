@@ -75,3 +75,25 @@ test("caption list helpers", () => {
   assert.deepEqual(replaceInCaptions(caps, "OpenCut", "开剪"), [{ itemId: "c2", text: "第二句 开剪" }], "区分大小写");
   assert.deepEqual(replaceInCaptions(caps, "", "x"), []);
 });
+
+test("edit payload, row moves and content signature", async () => {
+  const { selectionToEdits, moveRow, transcriptSignature } = await import("./transcriptView.ts");
+  assert.deepEqual(selectionToEdits(["1:2", "r|2|-1|4800|5200"], [2, 1]), {
+    deletions: [{ sn: 1, words: [2] }],
+    restores: [{ sn: 2, afterIndex: -1, startMs: 4800, endMs: 5200 }],
+    order: [2, 1],
+  });
+  assert.deepEqual(moveRow([1, 2, 3], 3, 1), [3, 1, 2]);
+  assert.deepEqual(moveRow([1, 2, 3], 1, null), [2, 3, 1]);
+
+  const draft = makeDraft(createLocalProjectDoc("签名"));
+  const clip = draft.addAssetToTimeline(
+    { id: "v", kind: "video", name: "v.mp4", src: "/v.mp4", durationSec: 10 },
+    { trackId: "V1", startFrame: 0 }
+  );
+  const sig = transcriptSignature(getActiveTimeline(draft.doc), "V1");
+  draft.dispatch({ type: "item.update", itemId: clip.id, patch: { transform: { ...clip.transform, x: 30 } } });
+  assert.equal(transcriptSignature(getActiveTimeline(draft.doc), "V1"), sig, "只改画面变换不需要刷新逐字稿");
+  draft.dispatch({ type: "item.trimRight", itemId: clip.id, newEndFrame: 200 });
+  assert.notEqual(transcriptSignature(getActiveTimeline(draft.doc), "V1"), sig);
+});

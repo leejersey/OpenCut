@@ -7,6 +7,20 @@ export interface TranscriptWordView {
   endFrame: number;
 }
 
+/** 已被剪掉的原文（可恢复） */
+export interface RemovedWordView {
+  text: string;
+  startMs: number;
+  endMs: number;
+  assetId: string;
+}
+
+export interface RemovedGapView {
+  /** 插在本行第几个字之后（-1 = 行首） */
+  afterIndex: number;
+  words: RemovedWordView[];
+}
+
 export interface TranscriptRowView {
   sn: number;
   assetId: string;
@@ -14,6 +28,56 @@ export interface TranscriptRowView {
   pauseBeforeMs: number;
   speaker?: string | null;
   words: TranscriptWordView[];
+  removed?: RemovedGapView[];
+}
+
+/** 被剪掉的字的选择键：`r|段号|插入位置|源开始ms|源结束ms` */
+export const removedKey = (sn: number, after: number, w: RemovedWordView) => `r|${sn}|${after}|${w.startMs}|${w.endMs}`;
+
+export interface TranscriptEditPayload {
+  deletions: Array<{ sn: number; words: number[] }>;
+  restores: Array<{ sn: number; afterIndex: number; startMs: number; endMs: number }>;
+  order?: number[];
+}
+
+/** 选择 → 编辑参数：保留的字删除，被剪掉的字恢复 */
+export function selectionToEdits(selection: Iterable<string>, order?: number[]): TranscriptEditPayload {
+  const kept: string[] = [];
+  const restores: TranscriptEditPayload["restores"] = [];
+  for (const key of selection) {
+    if (key.startsWith("r|")) {
+      const [, sn, after, s, e] = key.split("|").map(Number);
+      restores.push({ sn, afterIndex: after, startMs: s, endMs: e });
+    } else {
+      kept.push(key);
+    }
+  }
+  return { deletions: selectionToDeletions(kept), restores, ...(order ? { order } : {}) };
+}
+
+/** 把 from 段移到 to 段之前（to = null 移到最后），返回新的段号顺序 */
+export function moveRow(order: number[], from: number, to: number | null): number[] {
+  const rest = order.filter((sn) => sn !== from);
+  const at = to === null ? rest.length : rest.indexOf(to);
+  if (at < 0) return order;
+  rest.splice(at, 0, from);
+  return rest;
+}
+
+/** 口播内容签名：只有这些变化时才需要重新读取逐字稿（避免每次编辑都落盘刷新） */
+export function transcriptSignature(tl: Timeline, trackId: string | null): string {
+  const parts: string[] = [];
+  let captions = 0;
+  for (const i of tl.items) {
+    if (i.kind === "text") {
+      captions += 1;
+      continue;
+    }
+    if (!i.sourceAssetId || (i.kind !== "video" && i.kind !== "audio")) continue;
+    if (trackId && i.trackId !== trackId) continue;
+    parts.push(`${i.id}:${i.trackId}:${i.startFrame}:${i.durationInFrames}:${i.srcInFrame}:${i.playbackRate}:${i.disabled ? 1 : 0}`);
+  }
+  return `${tl.id}|${tl.fps}|${captions}|${parts.sort().join(",")}`;
 }
 
 export interface TranscriptView {

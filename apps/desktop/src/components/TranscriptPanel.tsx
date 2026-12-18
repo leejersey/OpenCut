@@ -1,65 +1,125 @@
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   findWordMatches,
-  selectionToDeletions,
+  moveRow,
+  removedKey,
+  selectionToEdits,
+  transcriptSignature,
   wordAtFrame,
   wordKey,
   wordRange,
+  type TranscriptEditPayload,
   type TranscriptRowView,
   type TranscriptView,
 } from "../editor/transcriptView";
+import type { Timeline } from "../editor/types";
 
 interface TranscriptPanelProps {
-  /** 工程文档（引用变化即重新读取逐字稿） */
-  docKey: unknown;
+  timeline: Timeline;
   playheadFrame: number;
-  fps: number;
   loadView: () => Promise<TranscriptView>;
   onSeek: (frame: number) => void;
-  onDeleteWords: (stamp: string, deletions: Array<{ sn: number; words: number[] }>) => Promise<void>;
+  onApplyEdits: (stamp: string, edits: TranscriptEditPayload) => Promise<void>;
 }
 
 /** 一行逐字稿：只在当前字 / 选中 / 匹配变化时重渲染 */
 const TranscriptRow = memo(function TranscriptRow({
   row,
   currentIdx,
-  selectedMask,
+  selectedKeys,
   matchMask,
+  showRemoved,
+  dragOver,
   onWordClick,
+  onRowDragStart,
+  onRowDragOver,
+  onRowDrop,
   currentRef,
 }: {
   row: TranscriptRowView;
   currentIdx: number;
-  /** 选中字下标，逗号分隔（字符串便于 memo 比较） */
-  selectedMask: string;
+  /** 本行选中的键，逗号分隔（字符串便于 memo 比较） */
+  selectedKeys: string;
   matchMask: string;
+  showRemoved: boolean;
+  dragOver: boolean;
   onWordClick: (key: string, e: React.MouseEvent) => void;
+  onRowDragStart: (sn: number) => void;
+  onRowDragOver: (sn: number) => void;
+  onRowDrop: (sn: number) => void;
   currentRef: React.RefObject<HTMLSpanElement | null>;
 }) {
-  const selected = useMemo(() => new Set(selectedMask ? selectedMask.split(",").map(Number) : []), [selectedMask]);
+  const selected = useMemo(() => new Set(selectedKeys ? selectedKeys.split(",") : []), [selectedKeys]);
   const matched = useMemo(() => new Set(matchMask ? matchMask.split(",").map(Number) : []), [matchMask]);
+  const gapAt = (after: number) =>
+    showRemoved
+      ? (row.removed ?? [])
+          .filter((g) => g.afterIndex === after)
+          .flatMap((g) =>
+            g.words.map((w) => {
+              const key = removedKey(row.sn, after, w);
+              return (
+                <span
+                  key={key}
+                  className={`tr-word tr-removed${selected.has(key) ? " selected" : ""}`}
+                  title="已剪掉的原文：选中后点「恢复」放回成片"
+                  onMouseDown={(e) => {
+                    e.preventDefault();
+                    onWordClick(key, e);
+                  }}
+                >
+                  {w.text}
+                </span>
+              );
+            })
+          )
+      : null;
   return (
-    <div className="tr-row">
+    <div
+      className={`tr-row${dragOver ? " drag-over" : ""}`}
+      onDragOver={(e) => {
+        e.preventDefault();
+        onRowDragOver(row.sn);
+      }}
+      onDrop={(e) => {
+        e.preventDefault();
+        onRowDrop(row.sn);
+      }}
+    >
       {row.pauseBeforeMs >= 800 && (
         <span className="tr-pause" title="与上一段之间的停顿">
           ⏸ {(row.pauseBeforeMs / 1000).toFixed(1)}s
         </span>
       )}
       <p>
+        <span
+          className="tr-grip"
+          draggable
+          onDragStart={(e) => {
+            e.dataTransfer.effectAllowed = "move";
+            onRowDragStart(row.sn);
+          }}
+          title="拖动调整段落顺序"
+        >
+          ⋮⋮
+        </span>
         {row.speaker && <span className="tr-speaker">{row.speaker}</span>}
+        {gapAt(-1)}
         {row.words.map((w, i) => (
-          <span
-            key={i}
-            ref={i === currentIdx ? currentRef : undefined}
-            className={`tr-word${i === currentIdx ? " current" : ""}${selected.has(i) ? " selected" : ""}${
-              matched.has(i) ? " matched" : ""
-            }`}
-            onMouseDown={(e) => {
-              e.preventDefault();
-              onWordClick(wordKey(row.sn, i), e);
-            }}
-          >
-            {w.text}
+          <span key={i}>
+            <span
+              ref={i === currentIdx ? currentRef : undefined}
+              className={`tr-word${i === currentIdx ? " current" : ""}${selected.has(wordKey(row.sn, i)) ? " selected" : ""}${
+                matched.has(i) ? " matched" : ""
+              }`}
+              onMouseDown={(e) => {
+                e.preventDefault();
+                onWordClick(wordKey(row.sn, i), e);
+              }}
+            >
+              {w.text}
+            </span>
+            {gapAt(i)}
           </span>
         ))}
       </p>
@@ -68,16 +128,15 @@ const TranscriptRow = memo(function TranscriptRow({
 });
 
 /**
- * 逐字稿编辑器：选中文字按 ⌫ 删除 = 剪掉对应画面与声音。
+ * 逐字稿编辑器：选中文字按 ⌫ 删除 = 剪掉对应画面与声音；已剪掉的原文以灰色显示，可选中恢复；拖动 ⋮⋮ 调整段落顺序。
  * 与 AI 剪口播走同一套流程（切点吸附真实静音、交叉淡化、字幕重建、其他轨道联动），可 ⌘Z 撤回。
  */
 export const TranscriptPanel = memo(function TranscriptPanel({
-  docKey,
+  timeline,
   playheadFrame,
-  fps,
   loadView,
   onSeek,
-  onDeleteWords,
+  onApplyEdits,
 }: TranscriptPanelProps) {
   const [view, setView] = useState<TranscriptView | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -86,10 +145,16 @@ export const TranscriptPanel = memo(function TranscriptPanel({
   const [selection, setSelection] = useState<Set<string>>(new Set());
   const [anchor, setAnchor] = useState<string | null>(null);
   const [query, setQuery] = useState("");
+  const [showRemoved, setShowRemoved] = useState(true);
+  const [dragSn, setDragSn] = useState<number | null>(null);
+  const [dragOverSn, setDragOverSn] = useState<number | null>(null);
+  const [reloadTick, setReloadTick] = useState(0);
   const currentRef = useRef<HTMLSpanElement | null>(null);
   const loadSeq = useRef(0);
+  const fps = Math.max(1, timeline.fps);
 
-  // 工程变化后（防抖）重新读取逐字稿
+  // 只有口播轨内容（或字幕条数）变化时才重新读取逐字稿；只改画面 / 调色等不触发落盘刷新
+  const signature = useMemo(() => transcriptSignature(timeline, view?.trackId ?? null), [timeline, view?.trackId]);
   useEffect(() => {
     const seq = ++loadSeq.current;
     const timer = window.setTimeout(() => {
@@ -109,9 +174,11 @@ export const TranscriptPanel = memo(function TranscriptPanel({
         .finally(() => {
           if (seq === loadSeq.current) setLoading(false);
         });
-    }, 400);
+    }, 300);
     return () => window.clearTimeout(timer);
-  }, [docKey, loadView]);
+    // loadView 随文档变化，刷新时机只看签名
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [signature, reloadTick]);
 
   const currentKey = useMemo(() => wordAtFrame(view, playheadFrame), [view, playheadFrame]);
   useEffect(() => {
@@ -120,28 +187,33 @@ export const TranscriptPanel = memo(function TranscriptPanel({
 
   const matches = useMemo(() => findWordMatches(view, query), [view, query]);
   const matchedKeys = useMemo(() => new Set(matches.flat()), [matches]);
-
-  const masksBySn = useCallback((keys: Set<string>) => {
+  const matchedBySn = useMemo(() => {
     const m = new Map<number, number[]>();
-    for (const k of keys) {
+    for (const k of matchedKeys) {
       const [sn, i] = k.split(":").map(Number);
-      const list = m.get(sn) ?? [];
-      list.push(i);
-      m.set(sn, list);
+      m.set(sn, [...(m.get(sn) ?? []), i]);
     }
     return m;
-  }, []);
-  const selectedBySn = useMemo(() => masksBySn(selection), [masksBySn, selection]);
-  const matchedBySn = useMemo(() => masksBySn(matchedKeys), [masksBySn, matchedKeys]);
+  }, [matchedKeys]);
+  const selectedBySn = useMemo(() => {
+    const m = new Map<number, string[]>();
+    for (const k of selection) {
+      const sn = k.startsWith("r|") ? Number(k.split("|")[1]) : Number(k.split(":")[0]);
+      m.set(sn, [...(m.get(sn) ?? []), k]);
+    }
+    return m;
+  }, [selection]);
 
   const onWordClick = useCallback(
     (key: string, e: React.MouseEvent) => {
       if (!view) return;
-      if (e.shiftKey && anchor) {
+      const isRemoved = key.startsWith("r|");
+      if (e.shiftKey && anchor && !isRemoved && !anchor.startsWith("r|")) {
         setSelection(new Set(wordRange(view, anchor, key)));
-      } else if (e.metaKey || e.ctrlKey) {
+      } else if (e.metaKey || e.ctrlKey || isRemoved) {
+        // 被剪掉的字点一下就加入 / 移出选择（方便挑几个词恢复）
         setSelection((prev) => {
-          const next = new Set(prev);
+          const next = new Set(isRemoved && !(e.metaKey || e.ctrlKey) ? Array.from(prev).filter((k) => k.startsWith("r|")) : prev);
           if (next.has(key)) next.delete(key);
           else next.add(key);
           return next;
@@ -158,39 +230,63 @@ export const TranscriptPanel = memo(function TranscriptPanel({
     [anchor, onSeek, view]
   );
 
-  const deleteSelection = useCallback(async () => {
-    if (!view || selection.size === 0 || busy) return;
-    setBusy(true);
-    try {
-      await onDeleteWords(view.stamp, selectionToDeletions(selection));
-      setSelection(new Set());
-    } catch (e) {
-      setError(String(e));
-    } finally {
-      setBusy(false);
-    }
-  }, [busy, onDeleteWords, selection, view]);
+  const apply = useCallback(
+    async (edits: TranscriptEditPayload) => {
+      if (!view || busy) return;
+      setBusy(true);
+      try {
+        await onApplyEdits(view.stamp, edits);
+        setSelection(new Set());
+      } catch (e) {
+        setError(String(e));
+      } finally {
+        setBusy(false);
+      }
+    },
+    [busy, onApplyEdits, view]
+  );
 
-  const selectedSec = useMemo(() => {
-    if (!view) return 0;
+  const counts = useMemo(() => {
+    let kept = 0;
+    let removed = 0;
     let frames = 0;
-    for (const row of view.rows) {
-      row.words.forEach((w, i) => {
-        if (selection.has(wordKey(row.sn, i))) frames += w.endFrame - w.startFrame;
-      });
+    for (const k of selection) {
+      if (k.startsWith("r|")) {
+        removed += 1;
+        continue;
+      }
+      kept += 1;
+      const [sn, i] = k.split(":").map(Number);
+      const w = view?.rows.find((r) => r.sn === sn)?.words[i];
+      if (w) frames += w.endFrame - w.startFrame;
     }
-    return frames / Math.max(1, fps);
+    return { kept, removed, sec: frames / fps };
   }, [fps, selection, view]);
+
+  const onRowDrop = useCallback(
+    (target: number) => {
+      setDragOverSn(null);
+      if (!view || dragSn === null || dragSn === target) return;
+      const order = moveRow(
+        view.rows.map((r) => r.sn),
+        dragSn,
+        target
+      );
+      setDragSn(null);
+      void apply({ deletions: [], restores: [], order });
+    },
+    [apply, dragSn, view]
+  );
 
   return (
     <div
       className="transcript-panel"
       tabIndex={0}
       onKeyDown={(e) => {
-        if ((e.key === "Backspace" || e.key === "Delete") && selection.size > 0) {
+        if ((e.key === "Backspace" || e.key === "Delete") && counts.kept > 0) {
           e.preventDefault();
           e.stopPropagation();
-          void deleteSelection();
+          void apply(selectionToEdits(Array.from(selection).filter((k) => !k.startsWith("r|"))));
         } else if (e.key === "Escape") {
           setSelection(new Set());
         }
@@ -212,15 +308,30 @@ export const TranscriptPanel = memo(function TranscriptPanel({
         )}
         <button
           className="btn-xs danger"
-          disabled={selection.size === 0 || busy}
-          onClick={() => void deleteSelection()}
+          disabled={counts.kept === 0 || busy}
+          onClick={() => void apply(selectionToEdits(Array.from(selection).filter((k) => !k.startsWith("r|"))))}
           title="剪掉选中文字对应的画面与声音（⌫），可 ⌘Z 撤回"
         >
-          {busy ? "剪辑中…" : `删除选中${selection.size ? `（${selection.size} 词 · ${selectedSec.toFixed(1)}s）` : ""}`}
+          {busy ? "剪辑中…" : `删除${counts.kept ? `（${counts.kept} 词 · ${counts.sec.toFixed(1)}s）` : ""}`}
+        </button>
+        <button
+          className="btn-xs primary"
+          disabled={counts.removed === 0 || busy}
+          onClick={() => void apply(selectionToEdits(Array.from(selection).filter((k) => k.startsWith("r|"))))}
+          title="把选中的已剪掉原文放回成片"
+        >
+          恢复{counts.removed ? `（${counts.removed} 词）` : ""}
+        </button>
+        <label className="tr-toggle" title="显示已剪掉的原文（灰色），可选中后恢复">
+          <input type="checkbox" checked={showRemoved} onChange={(e) => setShowRemoved(e.target.checked)} />
+          已剪内容
+        </label>
+        <button className="btn-xs" onClick={() => setReloadTick((t) => t + 1)} title="重新读取逐字稿（转写完成后）">
+          刷新
         </button>
       </div>
 
-      <div className="tr-body">
+      <div className="tr-body" onDragEnd={() => setDragOverSn(null)}>
         {error && <div className="tr-empty">{error.includes("转写") || error.includes("口播") ? error : `读取逐字稿失败：${error}`}</div>}
         {!error && !view && <div className="tr-empty">{loading ? "读取逐字稿…" : "暂无逐字稿"}</div>}
         {view && view.rows.length === 0 && (
@@ -233,15 +344,20 @@ export const TranscriptPanel = memo(function TranscriptPanel({
               key={row.sn}
               row={row}
               currentIdx={csn === row.sn ? ci : -1}
-              selectedMask={(selectedBySn.get(row.sn) ?? []).join(",")}
+              selectedKeys={(selectedBySn.get(row.sn) ?? []).join(",")}
               matchMask={(matchedBySn.get(row.sn) ?? []).join(",")}
+              showRemoved={showRemoved}
+              dragOver={dragOverSn === row.sn && dragSn !== row.sn}
               onWordClick={onWordClick}
+              onRowDragStart={setDragSn}
+              onRowDragOver={setDragOverSn}
+              onRowDrop={onRowDrop}
               currentRef={currentRef}
             />
           );
         })}
       </div>
-      <div className="tr-hint">点字跳转 · ⇧ 点击连选 · ⌘ 点击多选 · ⌫ 删除（与 AI 剪辑同样吸附静音、同步字幕）</div>
+      <div className="tr-hint">点字跳转 · ⇧ 连选 · ⌘ 多选 · ⌫ 删除 · 点灰色原文选中后「恢复」· 拖 ⋮⋮ 调整段落顺序</div>
     </div>
   );
 });

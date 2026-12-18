@@ -305,6 +305,7 @@ async fn run_project_tool(
         "reframe_timeline",
         "read_transcript_view",
         "apply_transcript_deletions",
+        "apply_transcript_edits",
     ];
     if !ALLOWED.contains(&name.as_str()) {
         return Err(format!("不允许从界面调用的工具: {name}"));
