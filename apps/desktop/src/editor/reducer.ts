@@ -66,6 +66,10 @@ export type AtomicAction =
       durationFrames: number;
       stillItemId?: string;
     }
+  /** 倒放：片段改为指向倒序文件（覆盖原片段的源区间），源区间对齐的关联片段一起倒放 */
+  | { type: "item.reverse"; itemId: string; reversedAsset: MediaAsset }
+  /** 取消倒放：恢复原素材（倒放后又修剪过也能换算回原区间） */
+  | { type: "item.unreverse"; itemId: string }
   /** 滚动编辑：移动相邻两段之间的切点（⌥ 拖动切点） */
   | { type: "item.roll"; leftItemId: string; rightItemId: string; deltaFrames: number }
   | { type: "item.split"; itemId: string; splitFrame: number; rightItemId?: string }
@@ -128,6 +132,8 @@ export const MUTATING_ACTION_TYPES = new Set<AtomicAction["type"]>([
   "item.jlCut",
   "item.roll",
   "item.freezeFrame",
+  "item.reverse",
+  "item.unreverse",
   "item.split",
   "item.splitAtPlayhead",
   "item.trimToPlayheadLeft",
@@ -947,6 +953,57 @@ function reduceAction(doc: ProjectDoc, action: AtomicAction): ProjectDoc {
         return { ...tl, items, selectedId: still.id, selectedIds: [still.id] };
       });
     }
+
+    case "item.reverse": {
+      const tl0 = getActiveTimeline(doc);
+      const item = tl0.items.find((i) => i.id === action.itemId);
+      if (!item || !item.sourceAssetId || item.reversedFrom || tl0.tracks[item.trackId]?.locked) return doc;
+      const srcLength = item.durationInFrames * item.playbackRate;
+      const same = (i: TimelineItem) =>
+        i.sourceAssetId === item.sourceAssetId && i.srcInFrame === item.srcInFrame &&
+        i.startFrame === item.startFrame && i.durationInFrames === item.durationInFrames;
+      const targets = new Set([item.id, ...partnersOf(tl0, item).filter(same).map((p) => p.id)]);
+      const next = reduceAction(doc, { type: "asset.add", assets: [action.reversedAsset] });
+      return updateActiveTimeline(next, (tl) => ({
+        ...tl,
+        items: tl.items.map((i) =>
+          targets.has(i.id)
+            ? {
+                ...i,
+                sourceAssetId: action.reversedAsset.id,
+                srcInFrame: 0,
+                reversedFrom: { assetId: item.sourceAssetId as string, srcInFrame: item.srcInFrame, srcLengthFrames: srcLength },
+                label: `倒放 · ${i.label ?? ""}`.trim(),
+              }
+            : i
+        ),
+      }));
+    }
+
+    case "item.unreverse":
+      return updateActiveTimeline(doc, (tl) => {
+        const item = tl.items.find((i) => i.id === action.itemId);
+        const rf = item?.reversedFrom;
+        if (!item || !rf || tl.tracks[item.trackId]?.locked) return tl;
+        const targets = new Set([item.id, ...partnersOf(tl, item).filter((p) => p.reversedFrom && p.sourceAssetId === item.sourceAssetId).map((p) => p.id)]);
+        return {
+          ...tl,
+          items: tl.items.map((i) => {
+            if (!targets.has(i.id) || !i.reversedFrom) return i;
+            const f = i.reversedFrom;
+            // 倒序文件里的 [r, r + 长度] 对应原素材的 [起点 + 总长 − r − 长度, 起点 + 总长 − r]
+            const len = i.durationInFrames * i.playbackRate;
+            const srcIn = Math.max(0, Math.round(f.srcInFrame + f.srcLengthFrames - i.srcInFrame - len));
+            return {
+              ...i,
+              sourceAssetId: f.assetId,
+              srcInFrame: srcIn,
+              reversedFrom: null,
+              label: (i.label ?? "").replace(/^倒放 · /, ""),
+            };
+          }),
+        };
+      });
 
     case "item.roll":
       return updateActiveTimeline(doc, (tl) =>

@@ -1005,6 +1005,7 @@ fn dispatch_tool(state: &McpServerState, name: &str, args: &Value) -> Result<Val
                     link_group: None,
                     audio_detached: false,
                     preserve_pitch: true,
+                    reversed_from: None,
             };
             let created_id = item.id.clone();
             tl.items.push(item.clone());
@@ -1366,6 +1367,7 @@ fn dispatch_tool(state: &McpServerState, name: &str, args: &Value) -> Result<Val
                         link_group: None,
                         audio_detached: false,
                         preserve_pitch: true,
+                        reversed_from: None,
                     });
                 }
                 let saved = save_and_notify(state, doc, expected)?;
@@ -1988,6 +1990,7 @@ fn dispatch_tool(state: &McpServerState, name: &str, args: &Value) -> Result<Val
                 link_group: None,
                 audio_detached: false,
                 preserve_pitch: true,
+                reversed_from: None,
             });
             let mut mapping = std::collections::HashMap::new();
             mapping.insert(
@@ -2510,6 +2513,7 @@ fn dispatch_tool(state: &McpServerState, name: &str, args: &Value) -> Result<Val
                     link_group: None,
                     audio_detached: false,
                     preserve_pitch: true,
+                    reversed_from: None,
                 });
                 cursor += dur;
             }

@@ -347,6 +347,19 @@ pub struct TimelineItem {
     /// 变速时保持原音调（默认开启；关闭则随倍速变调，如 2 倍速声音变尖）
     #[serde(default = "default_true")]
     pub preserve_pitch: bool,
+    /// 倒放片段：指向生成的倒序文件，这里记住原素材与源区间（取消倒放时恢复）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reversed_from: Option<ReversedFrom>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct ReversedFrom {
+    pub asset_id: String,
+    /// 倒序文件开头对应的原素材源帧
+    pub src_in_frame: i64,
+    /// 倒序文件覆盖的原素材源长度（源帧）
+    pub src_length_frames: f64,
 }
 
 impl TimelineItem {
@@ -811,6 +824,7 @@ mod tests {
             link_group: None,
             audio_detached: false,
             preserve_pitch: true,
+            reversed_from: None,
         }
     }
 

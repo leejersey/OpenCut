@@ -5,6 +5,7 @@ pub mod decode;
 pub mod face_detect;
 pub mod proxy;
 pub mod relink;
+pub mod reverse;
 pub mod stream_decoder;
 
 pub use cache::DerivativeCache;

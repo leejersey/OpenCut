@@ -127,6 +127,8 @@ interface TimelinePanelProps {
   onDuplicateItem: (itemId: string) => void;
   /** 定格帧：在播放头处插入 3 秒静帧 */
   onFreezeFrame: (itemId: string) => void;
+  /** 倒放 / 取消倒放 */
+  onReverse: (itemId: string) => void;
   onAddTextAtFrame: (frame: number) => void;
   onAddTrack: (kind: TrackKind) => void;
   onRemoveTrack: (trackId: string) => void;
@@ -357,6 +359,7 @@ export const TimelinePanel = memo(function TimelinePanel({
   onPasteAtFrame,
   onDuplicateItem,
   onFreezeFrame,
+  onReverse,
   onAddTextAtFrame,
   onAddTrack,
   onRemoveTrack,
@@ -1978,6 +1981,17 @@ export const TimelinePanel = memo(function TimelinePanel({
                   title="在播放头处插入 3 秒静帧，后面的内容顺延"
                 >
                   定格帧（3 秒）
+                </button>
+              )}
+              {(contextMenu.item.kind === "video" || contextMenu.item.kind === "audio") && (
+                <button
+                  onClick={() => {
+                    onReverse(contextMenu.item.id);
+                    setContextMenu(null);
+                  }}
+                  title={contextMenu.item.reversedFrom ? "恢复为正放" : "画面与声音都倒放（会生成一段倒序文件）"}
+                >
+                  {contextMenu.item.reversedFrom ? "取消倒放" : "倒放"}
                 </button>
               )}
               <button

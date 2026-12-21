@@ -175,6 +175,7 @@ mod tests {
             link_group: None,
             audio_detached: false,
             preserve_pitch: true,
+            reversed_from: None,
         }
     }
 

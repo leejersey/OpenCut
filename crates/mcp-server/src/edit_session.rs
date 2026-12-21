@@ -252,6 +252,7 @@ mod tests {
             link_group: None,
             audio_detached: false,
             preserve_pitch: true,
+            reversed_from: None,
         });
         let saved = store.save_project(doc.clone(), Some(doc.revision)).unwrap();
         let (tx, _rx) = tokio::sync::broadcast::channel(16);

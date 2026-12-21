@@ -1353,6 +1353,55 @@ export function App() {
     [dispatch, doc.assets, timeline]
   );
 
+  // 倒放 / 取消倒放：生成片段源区间的倒序文件（画面与声音都倒放），片段改为指向它
+  const reversingRef = useRef(false);
+  const handleReverse = useCallback(
+    async (itemId: string) => {
+      const item = timeline.items.find((i) => i.id === itemId);
+      if (!item || (item.kind !== "video" && item.kind !== "audio")) return;
+      if (item.reversedFrom) {
+        dispatch({ type: "item.unreverse", itemId });
+        setStatusMessage("已取消倒放（⌘Z 撤回）");
+        return;
+      }
+      const asset = doc.assets.find((a) => a.id === item.sourceAssetId);
+      const path = asset?.originalFilePath || asset?.src;
+      if (!asset || !path || reversingRef.current) return;
+      const fps = Math.max(1, timeline.fps);
+      const startSec = item.srcInFrame / fps;
+      const durationSec = (item.durationInFrames * item.playbackRate) / fps;
+      reversingRef.current = true;
+      let unlisten: (() => void) | null = null;
+      try {
+        unlisten = await listen<number>("reverse-progress", (e) =>
+          setStatusMessage(`正在生成倒放片段… ${Math.round(e.payload * 100)}%`)
+        );
+        setStatusMessage("正在生成倒放片段…");
+        const revPath = await desktopBridge.reverseClip(path, startSec, durationSec);
+        if (!revPath) return;
+        const reversedAsset: MediaAsset = {
+          id: `asset_rev_${crypto.randomUUID().replace(/-/g, "")}`,
+          kind: asset.kind,
+          name: `倒放 · ${asset.name}`,
+          src: revPath,
+          originalFilePath: revPath,
+          durationSec,
+          width: asset.width,
+          height: asset.height,
+          fps: asset.fps,
+        };
+        dispatch({ type: "item.reverse", itemId, reversedAsset });
+        setStatusMessage("已倒放（画面与声音都倒放，⌘Z 撤回或右键「取消倒放」）");
+      } catch (err) {
+        setStatusMessage(`倒放失败: ${String(err)}`);
+      } finally {
+        unlisten?.();
+        reversingRef.current = false;
+      }
+    },
+    [dispatch, doc.assets, timeline]
+  );
+
   const handleRefineCuts = useCallback(async () => {
     try {
       await flushSaveNow();
@@ -2119,6 +2168,7 @@ export function App() {
           }}
           onDuplicateItem={(itemId) => dispatch({ type: "item.duplicate", itemId })}
           onFreezeFrame={(itemId) => void handleFreezeFrame(itemId)}
+          onReverse={(itemId) => void handleReverse(itemId)}
           onAddTextAtFrame={(frame) => {
             const clip = buildTextClip(doc, "OpenCut 文字层", frame, timeline.fps * 3);
             dispatch({ type: "item.add", item: clip });

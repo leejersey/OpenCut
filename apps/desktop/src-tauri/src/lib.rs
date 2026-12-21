@@ -497,6 +497,32 @@ async fn extract_still_frame(
     .map_err(|e| format!("截取定格帧任务异常: {e}"))?
 }
 
+/// 倒放：把原素材 [start_sec, start_sec + duration_sec) 倒放成新文件（~/.opencut/reversed），返回路径
+#[tauri::command]
+async fn reverse_clip(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    path: String,
+    start_sec: f64,
+    duration_sec: f64,
+) -> Result<String, String> {
+    if duration_sec > 600.0 {
+        return Err("倒放片段最长 10 分钟，请先分割成更短的片段".into());
+    }
+    let dir = state.diag_dir.parent().map(|p| p.join("reversed")).ok_or_else(|| "数据目录异常".to_string())?;
+    tokio::task::spawn_blocking(move || {
+        std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        let out = dir.join(format!("rev_{}.mp4", uuid::Uuid::new_v4().simple()));
+        opencut_media_io::reverse::reverse_segment(std::path::Path::new(&path), &out, start_sec, duration_sec, |p| {
+            let _ = app.emit("reverse-progress", p);
+        })
+        .map_err(|e| e.to_string())?;
+        Ok(out.to_string_lossy().into_owned())
+    })
+    .await
+    .map_err(|e| format!("倒放任务异常: {e}"))?
+}
+
 /// 前端未捕获异常写进日志（发布版看不到控制台）
 #[tauri::command]
 fn report_frontend_error(message: String) {
@@ -873,6 +899,7 @@ pub fn run() {
             exit_app,
             report_frontend_error,
             extract_still_frame,
+            reverse_clip,
             find_relink_candidates_in,
             probe_relink_file,
             get_edit_proxy_statuses,

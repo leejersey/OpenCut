@@ -562,6 +562,12 @@ export const desktopBridge = {
     return invoke("find_relink_candidates_in", { folder, targets });
   },
 
+  /** 倒放：生成原素材某段的倒序文件，返回路径（进度通过 reverse-progress 事件推送） */
+  async reverseClip(path: string, startSec: number, durationSec: number): Promise<string | null> {
+    if (!isTauriRuntime()) return null;
+    return invoke<string>("reverse_clip", { path, startSec, durationSec });
+  },
+
   /** 定格帧：从原片截一帧 PNG，返回文件路径 */
   async extractStillFrame(path: string, timeSec: number, width: number, height: number): Promise<string | null> {
     if (!isTauriRuntime()) return null;

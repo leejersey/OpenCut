@@ -488,6 +488,7 @@ mod tests {
                 link_group: None,
                 audio_detached: false,
                 preserve_pitch: true,
+                reversed_from: None,
             });
             tl.items.push(TimelineItem {
                 id: "c1".into(),
@@ -509,6 +510,7 @@ mod tests {
                 link_group: None,
                 audio_detached: false,
                 preserve_pitch: true,
+                reversed_from: None,
             });
         }
 
@@ -582,6 +584,7 @@ mod tests {
                 link_group: None,
                 audio_detached: false,
                 preserve_pitch: true,
+                reversed_from: None,
             });
         }
         let (tx, rx) = std::sync::mpsc::channel();

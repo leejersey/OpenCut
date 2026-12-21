@@ -105,6 +105,8 @@ export interface TimelineItem {
   audioDetached?: boolean;
   /** 变速时保持原音调（缺省 = 保持；false = 随倍速变调） */
   preservePitch?: boolean;
+  /** 倒放片段：原素材与源区间（取消倒放时恢复） */
+  reversedFrom?: { assetId: string; srcInFrame: number; srcLengthFrames: number } | null;
 }
 
 export interface CaptionStyle {
