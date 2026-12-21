@@ -16,6 +16,15 @@ export interface CaptionCue {
   text: string;
 }
 
+export interface TrashedProject {
+  id: string;
+  name: string;
+  updatedAt: string;
+  deletedAt: string;
+  assetCount: number;
+  itemCount: number;
+}
+
 export interface AsrModelInfo {
   id: string;
   file: string;
@@ -387,6 +396,19 @@ export const desktopBridge = {
     map[copy.id] = copy;
     writeBrowserStore(map);
     return copy;
+  },
+
+  async listTrash(): Promise<TrashedProject[]> {
+    if (!isTauriRuntime()) return [];
+    return invoke<TrashedProject[]>("list_trash");
+  },
+
+  async restoreProject(id: string): Promise<boolean> {
+    return invoke<boolean>("restore_project", { id });
+  },
+
+  async purgeProject(id: string): Promise<boolean> {
+    return invoke<boolean>("purge_project", { id });
   },
 
   async deleteProject(id: string): Promise<boolean> {

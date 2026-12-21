@@ -42,6 +42,19 @@ impl ProjectDoc {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
+pub struct TrashedProject {
+    pub id: String,
+    pub name: String,
+    pub updated_at: String,
+    /// 移入回收站的时间
+    pub deleted_at: String,
+    pub asset_count: usize,
+    /// 全部时间轴的片段总数（用于在回收站里区分同名工程）
+    pub item_count: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
 pub struct ProjectSummary {
     pub id: String,
     pub name: String,

@@ -45,6 +45,7 @@ import { playbackDiag } from "./editor/playbackDiag";
 import { relativeTime, snapshotTitle } from "./editor/versions";
 import { srcLength, srcOffset } from "./editor/speedCurve";
 import { AsrModelDownloads } from "./components/AsrModelDownloads";
+import { TrashModal } from "./components/TrashModal";
 import { compoundPath, flattenTimeline, frameInAncestor, frameInsideCompound } from "./editor/compound";
 import {
   BITRATE_OPTIONS,
@@ -165,6 +166,7 @@ export function App() {
   const [showShortcutsModal, setShowShortcutsModal] = useState(false);
   const [showVersions, setShowVersions] = useState(false);
   const [showProjectMenu, setShowProjectMenu] = useState(false);
+  const [showTrash, setShowTrash] = useState(false);
   const [layoutSizes, setLayoutSizes] = useState(() => {
     try {
       const raw = localStorage.getItem("opencut.layoutSizes.v1");
@@ -1512,8 +1514,13 @@ export function App() {
 
   const handleCreateProject = async () => {
     if (!(await prepareLeaveProject())) return;
-    const name = window.prompt("新建工程名称", `新剪辑工程 ${projects.length + 1}`);
+    const names = new Set(projects.map((p) => p.name));
+    let suggested = `新剪辑工程 ${projects.length + 1}`;
+    for (let n = projects.length + 2; names.has(suggested); n += 1) suggested = `新剪辑工程 ${n}`;
+    const name = window.prompt("新建工程名称", suggested)?.trim();
     if (!name) return;
+    // 同名工程很容易在切换 / 删除时认错
+    if (names.has(name) && !window.confirm(`已经有一个叫「${name}」的工程，同名工程在切换和删除时容易认错。仍要使用这个名字吗？`)) return;
     const created = await desktopBridge.createProject(name);
     await refreshProjectList();
     setIsPlaying(false);
@@ -1525,20 +1532,44 @@ export function App() {
   };
 
   const handleDeleteCurrentProject = async () => {
-    if (projects.length <= 1) {
-      setStatusMessage("至少保留 1 个工程");
-      return;
-    }
     if (agentRunningRef.current) {
       setStatusMessage("AI 正在修改当前工程，请等它完成或点「停止」后再删除");
       return;
     }
-    if (!window.confirm(`确定删除工程「${doc.name}」吗？`)) return;
+    // 确认框写清楚是哪个工程（片段数 / 时长 / 最后修改），同名工程也能区分
+    const itemCount = doc.timelines.reduce((n, t) => n + t.items.length, 0);
+    const activeTl = getActiveTimeline(doc);
+    const endFrame = activeTl.items.reduce((m, i) => Math.max(m, i.startFrame + i.durationInFrames), 0);
+    const durSec = Math.round(endFrame / Math.max(1, activeTl.fps));
+    const summary = projects.find((p) => p.id === doc.id);
+    const updated = summary ? new Date(summary.updatedAt).toLocaleString("zh-CN", { month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit" }) : "";
+    const sameName = projects.filter((p) => p.name === doc.name).length;
+    if (
+      !window.confirm(
+        `把当前打开的工程「${doc.name}」移到回收站？\n\n` +
+          `${itemCount} 个片段 · 时长 ${Math.floor(durSec / 60)}分${durSec % 60}秒 · ${doc.assets.length} 个素材${updated ? ` · 最后修改 ${updated}` : ""}\n` +
+          (sameName > 1 ? `注意：还有 ${sameName - 1} 个同名工程，请确认删的是这一个。\n` : "") +
+          `\n30 天内可在「工程管理 → 回收站」恢复。`
+      )
+    )
+      return;
+    const deletedName = doc.name;
+    try {
+      await flushSaveNow();
+    } catch {
+      // 保存失败也继续：回收站里保留的是最后一次成功保存的状态
+    }
     await desktopBridge.deleteProject(doc.id);
     const remaining = await desktopBridge.listProjects();
     setProjects(remaining);
     if (remaining[0]) {
       await openProjectInEditor(remaining[0].id);
+      setStatusMessage(`已把「${deletedName}」移到回收站（工程管理 → 回收站可恢复）。现在打开的是「${remaining[0].name}」`);
+    } else {
+      const created = await desktopBridge.createProject("新剪辑工程");
+      await refreshProjectList();
+      await openProjectInEditor(created.id);
+      setStatusMessage(`已把「${deletedName}」移到回收站（工程管理 → 回收站可恢复）`);
     }
   };
 
@@ -1817,16 +1848,26 @@ export function App() {
                   <IconPlus size={13} />
                   <span>新建工程</span>
                 </button>
-                <div className="popover-divider" />
                 <button
-                  className="danger"
                   onClick={() => {
                     setShowProjectMenu(false);
-                    handleDeleteCurrentProject();
+                    setShowTrash(true);
                   }}
                 >
                   <IconTrash size={13} />
-                  <span>删除当前工程</span>
+                  <span>回收站</span>
+                </button>
+                <div className="popover-divider" />
+                <button
+                  className="danger"
+                  disabled={agentRunning}
+                  onClick={() => {
+                    setShowProjectMenu(false);
+                    void handleDeleteCurrentProject();
+                  }}
+                >
+                  <IconTrash size={13} />
+                  <span>删除当前工程「{doc.name}」</span>
                 </button>
               </div>
             )}
@@ -2584,6 +2625,18 @@ export function App() {
             </div>
           </div>
         </div>
+      )}
+
+      {showTrash && (
+        <TrashModal
+          onClose={() => setShowTrash(false)}
+          onRestored={async (id) => {
+            setShowTrash(false);
+            await refreshProjectList();
+            if (await prepareLeaveProject()) await openProjectInEditor(id);
+            setStatusMessage("已从回收站恢复工程");
+          }}
+        />
       )}
 
       {showSettingsModal && (

@@ -158,6 +158,23 @@ fn delete_project(state: State<'_, AppState>, id: String) -> Result<bool, String
     state.store.delete_project(&id).map_err(|e| e.to_string())
 }
 
+/// 回收站里的工程（30 天后自动彻底清除）
+#[tauri::command]
+fn list_trash(state: State<'_, AppState>) -> Result<Vec<opencut_core::TrashedProject>, String> {
+    state.store.list_trash().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn restore_project(state: State<'_, AppState>, id: String) -> Result<bool, String> {
+    state.store.restore_project(&id).map_err(|e| e.to_string())
+}
+
+/// 彻底删除（只对回收站里的工程有效）
+#[tauri::command]
+fn purge_project(state: State<'_, AppState>, id: String) -> Result<bool, String> {
+    state.store.purge_project(&id).map_err(|e| e.to_string())
+}
+
 #[tauri::command]
 fn get_last_project_id(state: State<'_, AppState>) -> Result<Option<String>, String> {
     state
@@ -1065,6 +1082,9 @@ pub fn run() {
             rename_project,
             duplicate_project,
             delete_project,
+            list_trash,
+            restore_project,
+            purge_project,
             get_last_project_id,
             import_local_media,
             reveal_in_file_manager,

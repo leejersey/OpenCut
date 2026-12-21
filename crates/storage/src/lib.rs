@@ -1,6 +1,6 @@
 //! SQLite 单一事实源存储层（`rusqlite` bundled + WAL + CAS 乐观锁 + 完整工程 CRUD）
 
-use opencut_core::{ProjectDoc, ProjectSummary};
+use opencut_core::{ProjectDoc, ProjectSummary, TrashedProject};
 use rusqlite::{params, Connection, OptionalExtension};
 use std::path::Path;
 use std::sync::Mutex;
@@ -14,6 +14,8 @@ pub enum StorageError {
     Serde(#[from] serde_json::Error),
     #[error("工程不存在: {0}")]
     NotFound(String),
+    #[error("工程已在回收站中，恢复后才能修改: {0}")]
+    InTrash(String),
     #[error("工程写入版本冲突（期望 revision={expected}，实际={actual}）")]
     RevisionConflict { expected: u64, actual: u64 },
 }
@@ -22,6 +24,8 @@ pub type StorageResult<T> = Result<T, StorageError>;
 
 /// 自动版本间隔：距离上一个版本超过这么久，保存前先把旧状态存成版本
 pub const AUTO_SNAPSHOT_INTERVAL_SECS: i64 = 5 * 60;
+/// 回收站保留天数：超过后打开数据库时彻底清除
+pub const TRASH_RETENTION_DAYS: i64 = 30;
 /// 每个工程保留的自动 / AI 版本数（手动版本不自动删除）
 pub const MAX_AUTO_SNAPSHOTS: usize = 60;
 
@@ -85,6 +89,20 @@ impl ProjectStore {
             CREATE INDEX IF NOT EXISTS idx_snapshots_project ON snapshots(project_id, id);
             "#,
         )?;
+        // 回收站：删除只做标记（deleted_at），旧库自动补列
+        let has_deleted_at = conn
+            .prepare("SELECT 1 FROM pragma_table_info('projects') WHERE name = 'deleted_at'")?
+            .exists([])?;
+        if !has_deleted_at {
+            conn.execute("ALTER TABLE projects ADD COLUMN deleted_at TEXT", [])?;
+        }
+        // 清除超过保留期的回收站工程（连同版本）
+        let cutoff = (chrono::Utc::now() - chrono::Duration::days(TRASH_RETENTION_DAYS)).to_rfc3339();
+        conn.execute(
+            "DELETE FROM snapshots WHERE project_id IN (SELECT id FROM projects WHERE deleted_at IS NOT NULL AND deleted_at < ?1)",
+            params![&cutoff],
+        )?;
+        conn.execute("DELETE FROM projects WHERE deleted_at IS NOT NULL AND deleted_at < ?1", params![&cutoff])?;
         Ok(Self {
             conn: Mutex::new(conn),
         })
@@ -103,13 +121,18 @@ impl ProjectStore {
         expected_revision: Option<u64>,
     ) -> StorageResult<ProjectDoc> {
         let conn = self.conn.lock().expect("storage mutex poisoned");
-        let current_rev: Option<u64> = conn
+        let current: Option<(u64, Option<String>)> = conn
             .query_row(
-                "SELECT revision FROM projects WHERE id = ?1",
+                "SELECT revision, deleted_at FROM projects WHERE id = ?1",
                 params![&doc.id],
-                |row| row.get(0),
+                |row| Ok((row.get(0)?, row.get(1)?)),
             )
             .optional()?;
+        // 回收站里的工程不接受写入（避免删除后迟到的自动保存 / Agent 修改改动它）
+        if current.as_ref().is_some_and(|(_, d)| d.is_some()) {
+            return Err(StorageError::InTrash(doc.id.clone()));
+        }
+        let current_rev = current.map(|(r, _)| r);
 
         if let (Some(expected), Some(actual)) = (expected_revision, current_rev) {
             if expected != actual {
@@ -156,7 +179,7 @@ impl ProjectStore {
         let conn = self.conn.lock().expect("storage mutex poisoned");
         let raw: Option<String> = conn
             .query_row(
-                "SELECT doc_json FROM projects WHERE id = ?1",
+                "SELECT doc_json FROM projects WHERE id = ?1 AND deleted_at IS NULL",
                 params![id],
                 |row| row.get(0),
             )
@@ -174,7 +197,7 @@ impl ProjectStore {
             "SELECT id, name, revision, updated_at,
                     COALESCE(json_array_length(doc_json, '$.timelines'), 0),
                     COALESCE(json_array_length(doc_json, '$.assets'), 0)
-             FROM projects ORDER BY updated_at DESC",
+             FROM projects WHERE deleted_at IS NULL ORDER BY updated_at DESC",
         )?;
         let rows = stmt.query_map([], |row| {
             Ok(ProjectSummary {
@@ -211,11 +234,66 @@ impl ProjectStore {
         self.save_project(doc, None)
     }
 
+    /// 删除工程：移入回收站（保留工程与全部版本，TRASH_RETENTION_DAYS 天内可恢复）
     pub fn delete_project(&self, id: &str) -> StorageResult<bool> {
         let conn = self.conn.lock().expect("storage mutex poisoned");
-        conn.execute("DELETE FROM snapshots WHERE project_id = ?1", params![id])?;
-        let affected = conn.execute("DELETE FROM projects WHERE id = ?1", params![id])?;
+        let now = chrono::Utc::now().to_rfc3339();
+        let affected =
+            conn.execute("UPDATE projects SET deleted_at = ?2 WHERE id = ?1 AND deleted_at IS NULL", params![id, &now])?;
         Ok(affected > 0)
+    }
+
+    /// 回收站列表（最近删除的在前）
+    pub fn list_trash(&self) -> StorageResult<Vec<TrashedProject>> {
+        let conn = self.conn.lock().expect("storage mutex poisoned");
+        let mut stmt = conn.prepare(
+            "SELECT id, name, updated_at, deleted_at,
+                    COALESCE(json_array_length(doc_json, '$.assets'), 0),
+                    (SELECT COALESCE(SUM(json_array_length(t.value, '$.items')), 0) FROM json_each(doc_json, '$.timelines') t)
+             FROM projects WHERE deleted_at IS NOT NULL ORDER BY deleted_at DESC",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok(TrashedProject {
+                id: row.get(0)?,
+                name: row.get(1)?,
+                updated_at: row.get(2)?,
+                deleted_at: row.get(3)?,
+                asset_count: row.get::<_, i64>(4)? as usize,
+                item_count: row.get::<_, i64>(5)? as usize,
+            })
+        })?;
+        Ok(rows.collect::<Result<Vec<_>, _>>()?)
+    }
+
+    /// 从回收站恢复
+    pub fn restore_project(&self, id: &str) -> StorageResult<bool> {
+        let conn = self.conn.lock().expect("storage mutex poisoned");
+        Ok(conn.execute("UPDATE projects SET deleted_at = NULL WHERE id = ?1 AND deleted_at IS NOT NULL", params![id])? > 0)
+    }
+
+    /// 彻底删除（只允许回收站里的工程），连同全部版本
+    pub fn purge_project(&self, id: &str) -> StorageResult<bool> {
+        let conn = self.conn.lock().expect("storage mutex poisoned");
+        let in_trash = conn
+            .prepare("SELECT 1 FROM projects WHERE id = ?1 AND deleted_at IS NOT NULL")?
+            .exists(params![id])?;
+        if !in_trash {
+            return Ok(false);
+        }
+        conn.execute("DELETE FROM snapshots WHERE project_id = ?1", params![id])?;
+        Ok(conn.execute("DELETE FROM projects WHERE id = ?1", params![id])? > 0)
+    }
+
+    /// 把一份工程文档直接放进回收站（用于找回的数据：由用户在回收站里决定是否恢复）
+    pub fn insert_into_trash(&self, doc: &ProjectDoc) -> StorageResult<()> {
+        let conn = self.conn.lock().expect("storage mutex poisoned");
+        let now = chrono::Utc::now().to_rfc3339();
+        conn.execute(
+            "INSERT INTO projects (id, name, revision, updated_at, doc_json, deleted_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(id) DO NOTHING",
+            params![&doc.id, &doc.name, doc.revision, &doc.updated_at, serde_json::to_string(doc)?, &now],
+        )?;
+        Ok(())
     }
 
     /// 把库里当前保存的工程状态存成一个版本（调用方已持锁）；返回版本 ID（工程不存在时 None）
@@ -439,8 +517,42 @@ mod tests {
         let projects = store.list_projects().unwrap();
         assert_eq!(projects[0].timeline_count, 1);
 
-        // 删除工程连带删除版本
+        // 删除只移入回收站：版本保留；彻底删除才连带删除版本
         assert!(store.delete_project(&doc.id).unwrap());
+        assert!(!store.list_snapshots(&doc.id).unwrap().is_empty());
+        assert!(store.purge_project(&doc.id).unwrap());
         assert!(store.list_snapshots(&doc.id).unwrap().is_empty());
+    }
+
+    #[test]
+    fn deleted_projects_go_to_trash_and_can_be_restored() {
+        let store = ProjectStore::open_in_memory().unwrap();
+        let mut doc = store.create_project("口播").unwrap();
+        doc.timelines[0].items.push(serde_json::from_value(serde_json::json!({
+            "id": "c1", "kind": "video", "trackId": "V1", "startFrame": 0, "durationInFrames": 30
+        })).unwrap());
+        let doc = store.save_project(doc.clone(), Some(doc.revision)).unwrap();
+        let keep = store.create_project("另一个").unwrap();
+
+        assert!(store.delete_project(&doc.id).unwrap());
+        assert!(!store.delete_project(&doc.id).unwrap(), "已在回收站");
+        assert!(store.load_project(&doc.id).unwrap().is_none(), "回收站里的工程不能打开");
+        assert_eq!(store.list_projects().unwrap().iter().map(|p| p.id.clone()).collect::<Vec<_>>(), vec![keep.id.clone()]);
+        let trash = store.list_trash().unwrap();
+        assert_eq!(trash.len(), 1);
+        assert_eq!((trash[0].name.as_str(), trash[0].item_count), ("口播", 1));
+        // 删除后迟到的保存被拒绝
+        assert!(matches!(store.save_project(doc.clone(), Some(doc.revision)), Err(StorageError::InTrash(_))));
+        assert!(!store.purge_project(&keep.id).unwrap(), "不在回收站的工程不能彻底删除");
+
+        assert!(store.restore_project(&doc.id).unwrap());
+        assert_eq!(store.load_project(&doc.id).unwrap().unwrap().timelines[0].items.len(), 1);
+        assert!(store.list_trash().unwrap().is_empty());
+
+        // 找回的数据直接放进回收站，由用户决定是否恢复
+        let mut found = doc.clone();
+        found.id = "proj_found".into();
+        store.insert_into_trash(&found).unwrap();
+        assert_eq!(store.list_trash().unwrap()[0].id, "proj_found");
     }
 }
