@@ -430,10 +430,12 @@ impl ProxyQueue {
                 Err(e) => return ProxyStatus::Failed { error: e.to_string() },
             }
         }
+        // 先发出「排队中」再交给后台线程：否则后台线程可能先发出「生成中」，界面最后停在「排队中」
+        self.state.0.lock().unwrap().status.insert(src.to_path_buf(), ProxyStatus::Queued);
+        self.emit(src, ProxyStatus::Queued);
         {
             let (lock, cv) = &*self.state;
             let mut guard = lock.lock().unwrap();
-            guard.status.insert(src.to_path_buf(), ProxyStatus::Queued);
             guard.pending.push_back(src.to_path_buf());
             if !guard.worker_started {
                 guard.worker_started = true;
@@ -445,7 +447,6 @@ impl ProxyQueue {
             }
             cv.notify_one();
         }
-        self.emit(src, ProxyStatus::Queued);
         ProxyStatus::Queued
     }
 
