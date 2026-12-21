@@ -5,12 +5,12 @@
 //! 超 4K 或硬件编码失败时自动无缝回退至 `libx264`，确保 100% 导出成功率。
 
 use opencut_audio_engine::{
-    mix_timeline_window, AudioEngineSpec, DecodedAudioSource, WavStreamWriter, INTERNAL_CHANNELS,
+    mix_timeline_window, AudioEngineSpec, DecodedAudioSource, PcmSpan, WavStreamWriter, INTERNAL_CHANNELS,
     INTERNAL_SAMPLE_RATE,
 };
 use opencut_core::ProjectDoc;
 use opencut_gpu_engine::GpuCompositor;
-use opencut_media_io::{extract_pcm_f32_range, resolve_ffmpeg_bin};
+use opencut_media_io::{extract_pcm_f32_range, probe_media_file, resolve_ffmpeg_bin};
 use opencut_pal::current_hw_codec;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -35,6 +35,12 @@ pub enum ExportError {
     Encoder(String),
     #[error("IO 错误: {0}")]
     Io(#[from] std::io::Error),
+    #[error("素材缺失，无法完整导出：{0}")]
+    MissingMedia(String),
+    #[error("画面解码失败，为避免成片缺画面已停止导出：{0}")]
+    Decode(String),
+    #[error("导出文件校验未通过：{0}")]
+    Verify(String),
 }
 
 pub type ExportResult<T> = Result<T, ExportError>;
@@ -115,14 +121,42 @@ fn compute_timeline_end_frame(doc: &ProjectDoc) -> ExportResult<(u32, u32, u32, 
     Ok((tl.width, tl.height, tl.fps.max(1), total_frames))
 }
 
-/// 解码时间轴实际用到的音频源区间（前后留余量），供混音使用
-pub fn decode_timeline_audio(doc: &ProjectDoc, tl: &opencut_core::Timeline) -> HashMap<String, DecodedAudioSource> {
+/// 解码前后留的源余量（秒）：覆盖交叉淡化 / 转场越过切点所需的源素材
+const AUDIO_SPAN_MARGIN_SEC: f64 = 3.0;
+/// 同一素材两段用到的区间相距小于这个值就合并解码（避免过多零碎解码进程）
+const AUDIO_SPAN_MERGE_GAP_SEC: f64 = 20.0;
+
+/// 把片段用到的源区间（秒）加上余量后合并：相距很远的区间分开解码，长素材只用开头结尾时不会解码中间整段
+pub fn merge_audio_spans(mut spans: Vec<(f64, f64)>) -> Vec<(f64, f64)> {
+    spans.retain(|(a, b)| b > a);
+    spans.sort_by(|x, y| x.0.total_cmp(&y.0));
+    let mut out: Vec<(f64, f64)> = Vec::new();
+    for (a, b) in spans {
+        let (a, b) = ((a - AUDIO_SPAN_MARGIN_SEC).max(0.0), b + AUDIO_SPAN_MARGIN_SEC);
+        match out.last_mut() {
+            Some(last) if a - last.1 <= AUDIO_SPAN_MERGE_GAP_SEC => last.1 = last.1.max(b),
+            _ => out.push((a, b)),
+        }
+    }
+    out
+}
+
+fn fmt_sec(sec: f64) -> String {
+    let s = sec.max(0.0);
+    format!("{:02}:{:04.1}", (s / 60.0).floor() as u64, s % 60.0)
+}
+
+/// 解码时间轴实际用到的音频源区间，供混音使用。
+/// 解码失败时报错（指出素材与时间点），不会静默丢掉一段声音；素材本身没有音轨（无声视频）时跳过。
+pub fn decode_timeline_audio(
+    doc: &ProjectDoc,
+    tl: &opencut_core::Timeline,
+) -> ExportResult<HashMap<String, DecodedAudioSource>> {
     let asset_map: HashMap<&str, &opencut_core::MediaAsset> =
         doc.assets.iter().map(|a| (a.id.as_str(), a)).collect();
 
-    // 按素材汇总时间轴实际用到的源区间，只解码该区间（前后留余量），避免整片长素材全量入内存
     let fps = tl.fps.max(1) as f64;
-    let mut used_spans: HashMap<&str, (f64, f64)> = HashMap::new();
+    let mut used: HashMap<&str, Vec<(f64, f64)>> = HashMap::new();
     for item in &tl.items {
         if !item.emits_audio() {
             continue;
@@ -133,44 +167,70 @@ pub fn decode_timeline_audio(doc: &ProjectDoc, tl: &opencut_core::Timeline) -> H
         let src_start = item.src_in_frame.max(0) as f64 / fps;
         let speed = opencut_core::SpeedMap::new(item);
         let src_end = src_start + speed.src_offset(item.duration_in_frames.max(0) as f64 + 1.0) / fps;
-        let span = used_spans.entry(asset_id.as_str()).or_insert((src_start, src_end));
-        span.0 = span.0.min(src_start);
-        span.1 = span.1.max(src_end);
+        used.entry(asset_id.as_str()).or_default().push((src_start, src_end));
     }
 
     let mut decoded_audio: HashMap<String, DecodedAudioSource> = HashMap::new();
-    for (asset_id, (span_start, span_end)) in used_spans {
+    for (asset_id, spans) in used {
         let Some(asset) = asset_map.get(asset_id) else {
-            continue;
+            return Err(ExportError::Audio(format!("时间轴引用的素材不存在（{asset_id}），请重新链接或删除该片段")));
         };
-        let path_str = asset
-            .original_file_path
-            .as_deref()
-            .unwrap_or(asset.src.as_str());
-        // 前后各留 3 秒：覆盖交叉淡化 / 转场越过切点所需的源余量
-        let decode_start = (span_start - 3.0).max(0.0);
-        let decode_dur = span_end - decode_start + 3.0;
-        if let Ok(pcm) = extract_pcm_f32_range(
-            Path::new(path_str),
-            INTERNAL_SAMPLE_RATE,
-            INTERNAL_CHANNELS,
-            decode_start,
-            Some(decode_dur),
-        ) {
-            decoded_audio.insert(
-                asset_id.to_string(),
-                DecodedAudioSource {
-                    sample_rate: INTERNAL_SAMPLE_RATE,
-                    channels: INTERNAL_CHANNELS,
-                    interleaved: pcm,
-                    kept_segments: None,
-                    src_offset_frames: (decode_start * INTERNAL_SAMPLE_RATE as f64).round() as usize,
-                    extra_spans: Vec::new(),
-                },
-            );
+        let path_str = asset.original_file_path.as_deref().unwrap_or(asset.src.as_str());
+        let path = Path::new(path_str);
+        let mut pieces: Vec<PcmSpan> = Vec::new();
+        for (start, end) in merge_audio_spans(spans) {
+            match extract_pcm_f32_range(path, INTERNAL_SAMPLE_RATE, INTERNAL_CHANNELS, start, Some(end - start)) {
+                Ok(pcm) => {
+                    // 文件中途损坏 / 截断时 ffmpeg 会正常结束但声音变短：按素材自身时长核对
+                    let got = pcm.len() as f64 / INTERNAL_CHANNELS as f64 / INTERNAL_SAMPLE_RATE as f64;
+                    if let Some(total) = asset.duration_sec {
+                        let want = (end.min(total) - start).max(0.0);
+                        if got + 0.5 < want {
+                            return Err(ExportError::Audio(format!(
+                                "素材「{}」的声音在 {} 之后读不出来（文件可能损坏或不完整）。为避免成片缺声音已停止导出",
+                                asset.name,
+                                fmt_sec(start + got)
+                            )));
+                        }
+                    }
+                    pieces.push(PcmSpan {
+                        src_offset_frames: (start * INTERNAL_SAMPLE_RATE as f64).round() as usize,
+                        interleaved: pcm,
+                    });
+                }
+                Err(err) => {
+                    if !path.is_file() {
+                        return Err(ExportError::Audio(format!("素材「{}」的文件不存在：{path_str}，请在素材池重新链接", asset.name)));
+                    }
+                    // 没有音轨的素材（无声视频）本来就不出声
+                    if probe_media_file(path).is_ok_and(|p| !p.has_audio) {
+                        break;
+                    }
+                    return Err(ExportError::Audio(format!(
+                        "素材「{}」的声音在 {} 附近解码失败：{err}。为避免成片缺声音已停止导出",
+                        asset.name,
+                        fmt_sec(start + AUDIO_SPAN_MARGIN_SEC)
+                    )));
+                }
+            }
         }
+        if pieces.is_empty() {
+            continue;
+        }
+        let first = pieces.remove(0);
+        decoded_audio.insert(
+            asset_id.to_string(),
+            DecodedAudioSource {
+                sample_rate: INTERNAL_SAMPLE_RATE,
+                channels: INTERNAL_CHANNELS,
+                interleaved: first.interleaved,
+                kept_segments: None,
+                src_offset_frames: first.src_offset_frames,
+                extra_spans: pieces,
+            },
+        );
     }
-    decoded_audio
+    Ok(decoded_audio)
 }
 
 /// 混音响度扫描结果
@@ -194,7 +254,7 @@ pub fn scan_mix_peaks(doc: &ProjectDoc) -> ExportResult<MixPeakScan> {
         .find(|t| t.id == doc.active_timeline_id)
         .or_else(|| doc.timelines.first())
         .ok_or(ExportError::MissingTimeline)?;
-    let decoded = decode_timeline_audio(doc, tl);
+    let decoded = decode_timeline_audio(doc, tl)?;
     let spec = AudioEngineSpec::default();
     let fps = fps.max(1) as i64;
     let samples_per_frame = spec.sample_rate as f64 / fps as f64;
@@ -245,7 +305,7 @@ fn prepare_mixed_audio_wav(
         .or_else(|| doc.timelines.first())
         .ok_or(ExportError::MissingTimeline)?;
 
-    let decoded_audio = decode_timeline_audio(doc, tl);
+    let decoded_audio = decode_timeline_audio(doc, tl)?;
 
     // 分窗（10 秒）混音并流式写 WAV，混音缓冲内存与时间轴总时长无关
     let spec = AudioEngineSpec::default();
@@ -359,6 +419,7 @@ where
     };
 
     let mut write_err: Option<String> = None;
+    let _ = compositor.take_decode_failures();
     for frame in 0..total_frames {
         if cancel_flag.load(Ordering::Relaxed) {
             drop(frame_tx);
@@ -378,6 +439,16 @@ where
                 return Err(ExportError::Gpu(e.to_string()));
             }
         };
+
+        let failures = compositor.take_decode_failures();
+        if let Some(first) = failures.first() {
+            drop(frame_tx);
+            abort(&mut child);
+            let _ = writer.join();
+            compositor.release_decoders();
+            let sec = timeline_frame_for_output(frame, tl_fps, fps) as f64 / tl_fps.max(1) as f64;
+            return Err(ExportError::Decode(format!("成片 {} 处：{first}", fmt_sec(sec))));
+        }
 
         if frame_tx.send(rendered.frame.data).is_err() {
             // 写线程已因编码器退出而结束，具体错误在 join 时取回
@@ -412,6 +483,59 @@ where
     Ok(())
 }
 
+/// 导出前检查：时间轴上会用到的素材文件都在（缺了就直接告诉用户是哪些，而不是导出一个缺画面 / 缺声音的成片）
+pub fn missing_media(doc: &ProjectDoc) -> Vec<String> {
+    let Some(tl) = doc.timelines.iter().find(|t| t.id == doc.active_timeline_id).or_else(|| doc.timelines.first()) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for item in tl.items.iter().filter(|i| !i.disabled && !tl.tracks.get(&i.track_id).is_some_and(|t| t.hidden)) {
+        if !matches!(item.kind, opencut_core::ClipKind::Video | opencut_core::ClipKind::Audio | opencut_core::ClipKind::Image) {
+            continue;
+        }
+        let Some(id) = item.source_asset_id.as_deref() else { continue };
+        let missing = match doc.assets.iter().find(|a| a.id == id) {
+            None => Some(format!("片段「{}」引用的素材已从素材池删除", item.label.clone().unwrap_or_default())),
+            Some(a) => {
+                let path = a.original_file_path.as_deref().unwrap_or(a.src.as_str());
+                let remote = path.starts_with("http://") || path.starts_with("https://") || path.starts_with("blob:");
+                (!remote && !Path::new(path).is_file()).then(|| format!("「{}」（{path}）", a.name))
+            }
+        };
+        if let Some(m) = missing {
+            if !out.contains(&m) {
+                out.push(m);
+            }
+        }
+    }
+    out
+}
+
+/// 写到同目录的临时文件，成功后再替换目标：导出失败 / 取消时不会破坏已有的同名文件
+fn partial_path(output: &Path) -> PathBuf {
+    let stem = output.file_stem().and_then(|s| s.to_str()).unwrap_or("export");
+    let ext = output.extension().and_then(|s| s.to_str()).unwrap_or("mp4");
+    output.with_file_name(format!(".{stem}.opencut-partial.{ext}"))
+}
+
+/// 导出后校验：时长与预期一致、该有的画面 / 声音轨都在
+fn verify_output(path: &Path, expected_sec: f64, expect_video: bool) -> ExportResult<()> {
+    let info = probe_media_file(path).map_err(|e| ExportError::Verify(format!("无法读取导出的文件：{e}")))?;
+    if expect_video && info.width.is_none() {
+        return Err(ExportError::Verify("导出的文件里没有画面".into()));
+    }
+    if !info.has_audio {
+        return Err(ExportError::Verify("导出的文件里没有声音轨".into()));
+    }
+    if let Some(d) = info.duration_sec {
+        let tolerance = (expected_sec * 0.02).max(0.5);
+        if (d - expected_sec).abs() > tolerance {
+            return Err(ExportError::Verify(format!("导出时长 {d:.2}s 与时间轴 {expected_sec:.2}s 不一致")));
+        }
+    }
+    Ok(())
+}
+
 /// 完整离线导出 MP4：GPU 逐帧合成 + 音频混音 + 硬件编码（自动回退 libx264）
 pub fn export_project_to_mp4<F>(
     doc: &ProjectDoc,
@@ -439,6 +563,14 @@ where
             std::fs::create_dir_all(parent)?;
         }
     }
+    let missing = missing_media(doc);
+    if !missing.is_empty() {
+        let more = if missing.len() > 5 { format!(" 等 {} 个", missing.len()) } else { String::new() };
+        return Err(ExportError::MissingMedia(format!("{}{more}，请先在素材池重新链接", missing.iter().take(5).cloned().collect::<Vec<_>>().join("、"))));
+    }
+    let partial = partial_path(&req.output_path);
+    let _ = std::fs::remove_file(&partial);
+    let expected_sec = tl_total_frames as f64 / tl_fps.max(1) as f64;
 
     let tmp_wav = std::env::temp_dir().join(format!(
         "opencut_export_mix_{}.wav",
@@ -450,13 +582,13 @@ where
         // 只导出声音：WAV 直接拷贝，其余编码为 AAC
         let wav_out = req.output_path.extension().is_some_and(|e| e.eq_ignore_ascii_case("wav"));
         let result = if wav_out {
-            std::fs::copy(&tmp_wav, &req.output_path).map(|_| ()).map_err(ExportError::from)
+            std::fs::copy(&tmp_wav, &partial).map(|_| ()).map_err(ExportError::from)
         } else {
             let out = Command::new(resolve_ffmpeg_bin())
                 .args(["-y", "-v", "error", "-i"])
                 .arg(&tmp_wav)
-                .args(["-c:a", "aac", "-b:a", "256k", "-movflags", "+faststart"])
-                .arg(&req.output_path)
+                .args(["-c:a", "aac", "-b:a", "256k", "-movflags", "+faststart", "-f", "mp4"])
+                .arg(&partial)
                 .output()?;
             if out.status.success() {
                 Ok(())
@@ -465,7 +597,12 @@ where
             }
         };
         let _ = std::fs::remove_file(&tmp_wav);
-        result?;
+        let result = result.and_then(|_| verify_output(&partial, expected_sec, false));
+        if let Err(e) = result {
+            let _ = std::fs::remove_file(&partial);
+            return Err(e);
+        }
+        std::fs::rename(&partial, &req.output_path)?;
         return Ok(ExportSummary {
             output_path: req.output_path.to_string_lossy().to_string(),
             width: 0,
@@ -491,7 +628,7 @@ where
         doc,
         &mut compositor,
         &tmp_wav,
-        &req.output_path,
+        &partial,
         width,
         height,
         fps,
@@ -515,7 +652,7 @@ where
             doc,
             &mut compositor,
             &tmp_wav,
-            &req.output_path,
+            &partial,
             width,
             height,
             fps,
@@ -534,6 +671,12 @@ where
     }
 
     let _ = std::fs::remove_file(&tmp_wav);
+    if let Err(e) = verify_output(&partial, expected_sec, true) {
+        let _ = std::fs::remove_file(&partial);
+        return Err(e);
+    }
+    // 校验通过才替换目标文件
+    std::fs::rename(&partial, &req.output_path)?;
     let file_size_bytes = std::fs::metadata(&req.output_path)?.len();
 
     Ok(ExportSummary {
@@ -786,6 +929,128 @@ mod tests {
             .expect("导出成功");
         assert_eq!(frames, 60);
         let _ = std::fs::remove_file(&src);
+        let _ = std::fs::remove_file(&out);
+    }
+
+    #[test]
+    fn audio_spans_only_cover_what_the_timeline_uses() {
+        // 2 小时素材只用开头和结尾：分两段解码，不解码中间整段
+        let spans = merge_audio_spans(vec![(7190.0, 7200.0), (0.0, 10.0), (12.0, 15.0)]);
+        assert_eq!(spans, vec![(0.0, 18.0), (7187.0, 7203.0)]);
+        // 相距不到 20 秒的合并
+        assert_eq!(merge_audio_spans(vec![(0.0, 5.0), (25.0, 30.0)]), vec![(0.0, 33.0)]);
+        assert!(merge_audio_spans(vec![(5.0, 5.0)]).is_empty());
+    }
+
+    fn one_clip_doc(asset: &opencut_core::MediaAsset, frames: i64) -> ProjectDoc {
+        let mut doc = ProjectDoc::new("导出可靠性");
+        doc.assets.push(asset.clone());
+        let tl = &mut doc.timelines[0];
+        tl.fps = 30;
+        tl.width = 320;
+        tl.height = 180;
+        tl.items.push(serde_json::from_value(serde_json::json!({
+            "id": "v", "kind": "video", "trackId": "V1", "startFrame": 0, "durationInFrames": frames,
+            "srcInFrame": 0, "playbackRate": 1.0, "sourceAssetId": asset.id, "volume": 1.0,
+            "fadeInFrames": 0, "fadeOutFrames": 0, "label": "测试片段"
+        })).unwrap());
+        doc
+    }
+
+    fn run_export(doc: &ProjectDoc, out: &Path) -> ExportResult<ExportSummary> {
+        let cancel = AtomicBool::new(false);
+        export_project_to_mp4(
+            doc,
+            &ExportRequest { output_path: out.to_path_buf(), width: Some(320), height: Some(180), use_hardware_encoder: true, fps: None, video_bitrate_kbps: None, audio_only: false },
+            &cancel,
+            |_| {},
+        )
+    }
+
+    #[test]
+    fn export_never_silently_drops_media_and_keeps_existing_file_on_failure() {
+        let id = uuid::Uuid::new_v4().simple().to_string();
+        let dir = std::env::temp_dir().join(format!("opencut_reliab_{id}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        let src = dir.join("src.mp4");
+        let ok = Command::new("ffmpeg")
+            .args(["-v", "error", "-y", "-f", "lavfi", "-i", "testsrc2=s=320x180:r=30:d=4", "-f", "lavfi", "-i", "sine=duration=4", "-shortest", "-pix_fmt", "yuv420p", "-movflags", "+faststart"])
+            .arg(&src)
+            .status()
+            .unwrap();
+        assert!(ok.success());
+        let asset = register_local_media(&src).unwrap();
+        let out = dir.join("成片.mp4");
+        std::fs::write(&out, b"OLD").unwrap();
+        let untouched = || std::fs::read(&out).unwrap() == b"OLD" && !partial_path(&out).exists();
+
+        // 1. 素材文件不在：导出前直接报出是哪个素材，旧文件不动
+        let mut gone = asset.clone();
+        gone.original_file_path = Some(dir.join("不存在.mp4").to_string_lossy().into_owned());
+        gone.src = gone.original_file_path.clone().unwrap();
+        let err = run_export(&one_clip_doc(&gone, 120), &out).unwrap_err();
+        eprintln!("缺素材导出报错：{err}");
+        assert!(matches!(err, ExportError::MissingMedia(_)), "{err}");
+        assert!(untouched());
+
+        // 2. 文件后半段损坏（截断）：报错指出素材与时间点，而不是导出一个后半段缺画面 / 缺声音的成片
+        let bytes = std::fs::read(&src).unwrap();
+        let broken = dir.join("broken.mp4");
+        std::fs::write(&broken, &bytes[..bytes.len() * 2 / 5]).unwrap();
+        let mut half = asset.clone();
+        half.original_file_path = Some(broken.to_string_lossy().into_owned());
+        half.src = half.original_file_path.clone().unwrap();
+        let err = run_export(&one_clip_doc(&half, 120), &out).unwrap_err();
+        eprintln!("截断文件导出报错：{err}");
+        assert!(matches!(err, ExportError::Audio(_) | ExportError::Decode(_)), "{err}");
+        assert!(err.to_string().contains("src.mp4") || err.to_string().contains("测试片段"), "错误里要指出素材: {err}");
+        assert!(untouched());
+
+        // 2b. 无声视频后半段损坏：声音本来就没有，靠逐帧画面检查拦下
+        let silent = dir.join("silent.mp4");
+        let ok = Command::new("ffmpeg")
+            .args(["-v", "error", "-y", "-f", "lavfi", "-i", "testsrc2=s=320x180:r=30:d=4", "-an", "-pix_fmt", "yuv420p", "-movflags", "+faststart"])
+            .arg(&silent)
+            .status()
+            .unwrap();
+        assert!(ok.success());
+        let silent_asset = register_local_media(&silent).unwrap();
+        let sbytes = std::fs::read(&silent).unwrap();
+        std::fs::write(&silent, &sbytes[..sbytes.len() * 2 / 5]).unwrap();
+        let err = run_export(&one_clip_doc(&silent_asset, 120), &out).unwrap_err();
+        eprintln!("无声视频截断导出报错：{err}");
+        assert!(matches!(err, ExportError::Decode(_)), "{err}");
+        assert!(untouched());
+
+        // 3. 正常导出：校验通过后才替换旧文件
+        let summary = run_export(&one_clip_doc(&asset, 120), &out).expect("正常导出");
+        assert!(summary.file_size_bytes > 5_000);
+        assert!(probe_media_file(&out).unwrap().has_video && !partial_path(&out).exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod real_project {
+    use super::*;
+
+    /// 用真实工程跑一遍严格导出（手动运行：OPENCUT_REAL_DOC=/path/doc.json cargo test -p opencut-export -- --ignored real_project）
+    #[test]
+    #[ignore]
+    fn real_project_exports_without_false_alarms() {
+        let Ok(path) = std::env::var("OPENCUT_REAL_DOC") else { return };
+        let doc: ProjectDoc = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+        let out = std::env::temp_dir().join("opencut_real_project_check.mp4");
+        let cancel = AtomicBool::new(false);
+        let started = Instant::now();
+        let res = export_project_to_mp4(
+            &doc,
+            &ExportRequest { output_path: out.clone(), width: Some(320), height: Some(180), use_hardware_encoder: true, fps: None, video_bitrate_kbps: Some(600), audio_only: false },
+            &cancel,
+            |_| {},
+        );
+        eprintln!("真实工程导出：{:?}，用时 {:.1}s", res.as_ref().map(|s| (s.total_frames, s.file_size_bytes)), started.elapsed().as_secs_f64());
+        res.expect("真实工程应能完整导出");
         let _ = std::fs::remove_file(&out);
     }
 }

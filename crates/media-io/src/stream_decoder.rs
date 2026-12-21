@@ -40,6 +40,9 @@ impl Drop for Session {
     }
 }
 
+/// 判定「文件中途断了」时距离标称末尾的最小余量（秒）
+const EARLY_EOF_TOLERANCE_SEC: f64 = 1.5;
+
 pub struct VideoStreamDecoder {
     path: PathBuf,
     width: u32,
@@ -48,6 +51,8 @@ pub struct VideoStreamDecoder {
     session: Option<Session>,
     last: Option<(i64, Arc<RgbaFrame>)>,
     restarts: u64,
+    /// 素材标称时长：在它之前就读到文件末尾说明文件损坏 / 不完整（报错而不是定格最后一帧）
+    expected_duration: Option<f64>,
 }
 
 impl VideoStreamDecoder {
@@ -61,7 +66,14 @@ impl VideoStreamDecoder {
             session: None,
             last: None,
             restarts: 0,
+            expected_duration: None,
         }
+    }
+
+    /// 告知素材标称时长（导入时探测到的）；用于区分「正常读到末尾」与「文件中途断了」
+    pub fn with_expected_duration(mut self, duration_sec: Option<f64>) -> Self {
+        self.expected_duration = duration_sec.filter(|d| d.is_finite() && *d > 0.0);
+        self
     }
 
     /// 会话（ffmpeg 进程）启动次数，用于测试与性能观测
@@ -115,6 +127,16 @@ impl VideoStreamDecoder {
                 Ok(frame)
             }
             _ => {
+                // 还没到素材标称末尾就读不出帧：文件损坏或不完整。
+                // 留 1.5 秒余量：很多录屏 / 手机视频的画面轨比声音轨短一点，标称时长按较长的轨算
+                if let Some(total) = self.expected_duration {
+                    if time_sec < total - (2.0 / self.grid_fps).max(EARLY_EOF_TOLERANCE_SEC) {
+                        return Err(MediaIoError::Process(format!(
+                            "{:.2}s 处读不出画面（素材时长 {total:.2}s，文件可能损坏或不完整）",
+                            time_sec
+                        )));
+                    }
+                }
                 // 读到素材末尾：沿用最后一帧（与 NLE 末帧定格行为一致）
                 if let Some((_, ref frame)) = self.last {
                     return Ok(frame.clone());

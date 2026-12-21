@@ -227,6 +227,8 @@ pub struct GpuCompositor {
     frame_cache: FrameLruCache,
     decoders: HashMap<String, (VideoStreamDecoder, u64)>,
     decoder_clock: u64,
+    /// 片段画面取不到时的记录（素材缺失 / 解码失败）：预览照常跳过该层，导出据此报错而不是静默缺画面
+    decode_failures: Vec<String>,
     gpu_pool: RefCell<GpuResourcePool>,
     /// 按路径缓存已上传的 3D LUT；解析失败记为 None，不反复重试
     lut_cache: RefCell<HashMap<String, Option<wgpu::TextureView>>>,
@@ -467,6 +469,7 @@ impl GpuCompositor {
             default_lut_view,
             frame_cache: FrameLruCache::new(FRAME_CACHE_CAPACITY),
             decoders: HashMap::new(),
+            decode_failures: Vec::new(),
             decoder_clock: 0,
             gpu_pool: RefCell::new(GpuResourcePool::default()),
             lut_cache: RefCell::new(HashMap::new()),
@@ -689,7 +692,8 @@ impl GpuCompositor {
         w: u32,
         h: u32,
         grid_fps: f64,
-    ) -> Option<Arc<RgbaFrame>> {
+        duration_sec: Option<f64>,
+    ) -> Result<Arc<RgbaFrame>, String> {
         self.decoder_clock += 1;
         let clock = self.decoder_clock;
         if !self.decoders.contains_key(key) {
@@ -705,12 +709,24 @@ impl GpuCompositor {
             }
             self.decoders.insert(
                 key.to_string(),
-                (VideoStreamDecoder::new(path, w, h, grid_fps), clock),
+                (VideoStreamDecoder::new(path, w, h, grid_fps).with_expected_duration(duration_sec), clock),
             );
         }
-        let entry = self.decoders.get_mut(key)?;
+        let entry = self.decoders.get_mut(key).ok_or("解码会话创建失败")?;
         entry.1 = clock;
-        entry.0.frame_at(src_sec).ok()
+        entry.0.frame_at(src_sec).map_err(|e| e.to_string())
+    }
+
+    /// 预览不读取这份记录，只保留最近的少量条目
+    fn record_decode_failure(&mut self, msg: String) {
+        if self.decode_failures.len() < 32 {
+            self.decode_failures.push(msg);
+        }
+    }
+
+    /// 取出并清空画面缺失记录（导出每帧检查）
+    pub fn take_decode_failures(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.decode_failures)
     }
 
     /// 释放全部流式解码会话（导出结束 / 工程切换时调用）
@@ -966,17 +982,33 @@ impl GpuCompositor {
         let fade_frame = frame_index.clamp(item.start_frame, item.start_frame + item.duration_in_frames - 1);
         match item.kind {
             ClipKind::Video | ClipKind::Image => {
-                let asset = asset_map.get(item.source_asset_id.as_deref()?)?;
+                // 只记录片段时长内的缺失（转场借用切点外的余量取不到时不算错误）
+                let in_clip = frame_index >= item.start_frame && frame_index < item.start_frame + item.duration_in_frames;
+                let label = item.label.clone().filter(|l| !l.trim().is_empty()).unwrap_or_else(|| item.id.clone());
+                let Some(asset) = item.source_asset_id.as_deref().and_then(|id| asset_map.get(id)) else {
+                    if in_clip {
+                        self.record_decode_failure(format!("片段「{label}」引用的素材不存在"));
+                    }
+                    return None;
+                };
                 let path_str = asset.original_file_path.as_deref().unwrap_or(asset.src.as_str());
                 let decoded = if item.kind == ClipKind::Image {
                     let cache_key = format!("img@{path_str}@{preview_w}x{preview_h}");
                     match self.frame_cache.get(&cache_key) {
                         Some(cached) => cached,
-                        None => {
-                            let f = Arc::new(decode_frame_rgba(Path::new(path_str), 0.0, preview_w, preview_h).ok()?);
-                            self.frame_cache.insert(cache_key, f.clone());
-                            f
-                        }
+                        None => match decode_frame_rgba(Path::new(path_str), 0.0, preview_w, preview_h) {
+                            Ok(f) => {
+                                let f = Arc::new(f);
+                                self.frame_cache.insert(cache_key, f.clone());
+                                f
+                            }
+                            Err(e) => {
+                                if in_clip {
+                                    self.record_decode_failure(format!("图片「{}」读取失败：{e}", asset.name));
+                                }
+                                return None;
+                            }
+                        },
                     }
                 } else {
                     // 精确到时间轴帧网格（60fps 工程每帧都是独立画面）
@@ -987,7 +1019,20 @@ impl GpuCompositor {
                     // 按片段 ID 建会话：同一素材的画中画 / 多段并存时互不抢占解码位置；
                     // 键里带路径：素材切换到剪辑代理（或删掉代理换回原片）时重建会话
                     let decoder_key = format!("{}@{path_str}@{preview_w}x{preview_h}@{grid_fps}", item.id);
-                    self.stream_frame(&decoder_key, Path::new(path_str), src_sec, preview_w, preview_h, grid_fps)?
+                    match self.stream_frame(&decoder_key, Path::new(path_str), src_sec, preview_w, preview_h, grid_fps, asset.duration_sec) {
+                        Ok(f) => f,
+                        Err(e) => {
+                            // 素材最后一两帧取不到（时长取整误差）不算错误
+                            let near_end = asset.duration_sec.is_some_and(|d| src_sec >= d - 2.0 / grid_fps);
+                            if in_clip && !near_end {
+                                self.record_decode_failure(format!(
+                                    "视频「{}」在源素材 {:.2}s 处解码失败：{e}",
+                                    asset.name, src_sec
+                                ));
+                            }
+                            return None;
+                        }
+                    }
                 };
                 let mut layer = layer_input(item, fade_frame, decoded, blur_scale);
                 if item.transform.has_crop() {
