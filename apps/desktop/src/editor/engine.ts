@@ -209,3 +209,37 @@ export function engineDetachAudio(tl: Timeline, itemIds: string[]): Timeline {
 export function engineReattachAudio(tl: Timeline, itemIds: string[]): Timeline {
   return run("reattachAudio", tl, { itemIds }).tl;
 }
+
+/** 不走补丁的引擎调用（复合片段等涉及多条时间轴的操作），返回解析后的 JSON */
+export function engineRaw(op: string, input: unknown): unknown {
+  return engineCall(op, input) as unknown;
+}
+
+function mergeItem(orig: TimelineItem | undefined, item: TimelineItem): TimelineItem {
+  if (!orig) return item;
+  const merged = { ...orig, ...item, transform: { ...orig.transform, ...item.transform }, filters: { ...orig.filters, ...item.filters } } as TimelineItem;
+  return JSON.stringify(merged) === JSON.stringify(orig) ? orig : merged;
+}
+
+/** 引擎返回的整组时间轴合并回去：按 ID 保留前端独有字段与未改动的对象；新时间轴补上选择状态 */
+export function mergeTimelines(prev: Timeline[], next: Timeline[]): Timeline[] {
+  const byId = new Map(prev.map((t) => [t.id, t]));
+  return next.map((n) => {
+    const o = byId.get(n.id);
+    if (!o) return { ...n, selectedId: n.selectedId ?? null, selectedIds: n.selectedIds ?? [] };
+    const items = new Map(o.items.map((i) => [i.id, i]));
+    const merged: Timeline = {
+      ...o,
+      ...n,
+      items: n.items.map((i) => mergeItem(items.get(i.id), i)),
+      tracks: mergeTracks(o.tracks, n.tracks),
+      selectedId: o.selectedId,
+      selectedIds: o.selectedIds,
+    };
+    const same =
+      merged.items.length === o.items.length &&
+      merged.items.every((i, k) => i === o.items[k]) &&
+      JSON.stringify({ ...merged, items: [] }) === JSON.stringify({ ...o, items: [] });
+    return same ? o : merged;
+  });
+}

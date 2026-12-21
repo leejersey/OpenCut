@@ -132,6 +132,55 @@ struct MagnetizeInput {
     force: bool,
 }
 
+/// 涉及多条时间轴的操作（复合片段）用整份工程作输入
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct DocInput {
+    doc: opencut_core::ProjectDoc,
+    #[serde(default)]
+    timeline_id: String,
+    #[serde(default)]
+    item_ids: Vec<String>,
+    #[serde(default)]
+    item_id: String,
+    #[serde(default)]
+    compound_id: String,
+    #[serde(default)]
+    sub_timeline_id: String,
+    #[serde(default)]
+    suffix: String,
+}
+
+/// 时间轴转 JSON：f32 最短表示，片段的空值字段显式写出
+fn timeline_value(tl: &Timeline) -> Value {
+    let mut v: Value = serde_json::to_string(tl).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or(Value::Null);
+    if let Some(o) = v.as_object_mut() {
+        o.insert("items".into(), Value::Array(tl.items.iter().map(explicit_item).collect()));
+    }
+    v
+}
+
+/// 复合片段：展开（预览 / 合成 / 导出同一规则）、打包、解包
+fn call_doc(op: &str, input: &str) -> Result<Value, String> {
+    let mut inp: DocInput = serde_json::from_str(input).map_err(|e| format!("输入解析失败: {e}"))?;
+    let tl_id = if inp.timeline_id.is_empty() { inp.doc.active_timeline_id.clone() } else { inp.timeline_id.clone() };
+    match op {
+        "flatten" => {
+            let tl = inp.doc.timelines.iter().find(|t| t.id == tl_id).ok_or("未找到时间轴")?;
+            Ok(json!({ "timeline": opencut_core::compound::flatten_timeline(&inp.doc, tl).map(|t| timeline_value(&t)) }))
+        }
+        "pack" => {
+            let id = opencut_core::compound::pack_compound(&mut inp.doc, &tl_id, &inp.item_ids, &inp.compound_id, &inp.sub_timeline_id);
+            Ok(json!({ "result": id, "timelines": inp.doc.timelines.iter().map(timeline_value).collect::<Vec<_>>() }))
+        }
+        "unpack" => {
+            let ids = opencut_core::compound::unpack_compound(&mut inp.doc, &tl_id, &inp.item_id, &inp.suffix)?;
+            Ok(json!({ "result": ids, "timelines": inp.doc.timelines.iter().map(timeline_value).collect::<Vec<_>>() }))
+        }
+        _ => Err(format!("未知操作 {op}")),
+    }
+}
+
 /// 执行一个剪辑操作，返回补丁 JSON（出错时 `{"error": "..."}`）
 pub fn call(op: &str, input: &str) -> Value {
     serde_json::from_str(&call_str(op, input)).unwrap_or(Value::Null)
@@ -139,6 +188,12 @@ pub fn call(op: &str, input: &str) -> Value {
 
 /// 同 `call`，直接输出 JSON 字符串（f32 字段保持最短表示）
 pub fn call_str(op: &str, input: &str) -> String {
+    if matches!(op, "flatten" | "pack" | "unpack") {
+        return match call_doc(op, input) {
+            Ok(v) => v.to_string(),
+            Err(e) => json!({ "error": e }).to_string(),
+        };
+    }
     let result: Result<Patch, String> = (|| match op {
         "split" | "remove" | "rippleDelete" | "move" | "trimLeft" | "trimRight" | "trimToPlayhead" | "roll" | "jlCut"
         | "detachAudio" | "reattachAudio" | "speedCurve" | "freeze" | "reverse" | "unreverse" => {

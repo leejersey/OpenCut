@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { buildClipFromAsset } from "./commands.ts";
-import { composeTransform, flattenTimeline } from "./compound.ts";
+import { flattenTimeline, flattenTimelineFull } from "./compound.ts";
 import { createLocalProjectDoc, defaultClipTransform, getActiveTimeline, type ProjectDoc, type Timeline, type TimelineItem } from "./types.ts";
 
 const asset = { id: "talk", kind: "video" as const, name: "t.mp4", src: "/t.mp4", durationSec: 60 };
@@ -64,12 +64,14 @@ test("outer transform, opacity, volume and nesting compose", () => {
 });
 
 test("transform composition handles rotation in pixel space", () => {
-  const outer = { ...defaultClipTransform(), rotation: 90 };
-  const inner = { ...defaultClipTransform(), x: 25 };
-  const r = composeTransform(outer, inner, 1920, 1080);
-  // 右移 480px 旋转 90° → 下移 480px = 1080 的 44.44%
-  assert.ok(Math.abs(r.x) < 1e-9);
-  assert.ok(Math.abs(r.y - (480 / 1080) * 100) < 1e-9);
+  const { doc, tl } = setup();
+  const c = tl.items.find((i) => i.id === "C")!;
+  c.transform = { ...defaultClipTransform(), rotation: 90 };
+  doc.timelines[1].items[0].transform = { ...defaultClipTransform(), x: 25 };
+  const r = flattenTimeline(doc, tl).items.find((i) => i.id === "C::x")!.transform;
+  // 右移 480px 旋转 90° → 下移 480px = 1080 的 44.44%（画布 1920x1080）
+  assert.ok(Math.abs(r.x) < 1e-3, `${r.x}`);
+  assert.ok(Math.abs(r.y - (480 / 1080) * 100) < 1e-3, `${r.y}`);
   assert.equal(r.rotation, 90);
 });
 
@@ -141,7 +143,7 @@ test("outer filters multiply and constant speed compresses inner timing", () => 
   const flat = flattenTimeline(doc, tl);
   const x = flat.items.find((i) => i.id === "C::x")!;
   const y = flat.items.find((i) => i.id === "C::y")!;
-  assert.ok(Math.abs(x.filters.brightness - 1.8) < 1e-9);
+  assert.ok(Math.abs(x.filters.brightness - 1.8) < 1e-5, "单精度计算（与导出同一份代码）");
   assert.equal(x.filters.saturation, 0);
   // x 子时间轴 [30,100) → 复合片段内 [0,35)，y [50,150) → [10,60)
   assert.deepEqual([x.startFrame, x.durationInFrames, x.srcInFrame, x.playbackRate], [90, 35, 530, 2]);
@@ -159,4 +161,41 @@ test("breadcrumb path and playhead mapping in and out of a compound", async () =
   assert.equal(frameInsideCompound(c, 0), 30, "播放头在片段前面时取入点");
   assert.equal(frameInAncestor(doc, "sub1", tl.id, 40), 100);
   assert.equal(frameInAncestor(doc, "sub1", tl.id, 5000), 209, "超出范围时停在片段末尾");
+});
+
+test("cached per-compound flatten matches the engine's full flatten", () => {
+  const { doc, tl } = setup();
+  const sub = doc.timelines[1];
+  const sub2: Timeline = { ...sub, id: "sub2", items: [clip(doc, "z", "V1", 0, 40, 900)] };
+  sub.items.push({ ...clip(doc, "C2", "V1", 100, 40, 0), kind: "sequence", sourceAssetId: "sub2" });
+  doc.timelines.push(sub2);
+  tl.items.find((i) => i.id === "C")!.transform = {
+    ...defaultClipTransform(),
+    keyframes: [
+      { frame: 0, prop: "opacity", value: 0, easing: "linear" },
+      { frame: 60, prop: "opacity", value: 1, easing: "linear" },
+    ],
+  };
+  // 比较展开出的虚拟片段 / 虚拟轨道内容，以及全部片段与轨道的顺序（普通片段保留原对象，表示形式可以不同）
+  const norm = (t: Timeline) =>
+    JSON.parse(
+      JSON.stringify({
+        order: t.items.map((i) => i.id),
+        virtual: t.items.filter((i) => i.id.includes("::")),
+        trackOrder: t.trackOrder,
+        virtualTracks: Object.fromEntries(Object.entries(t.tracks).filter(([id]) => id.includes("::"))),
+        transitions: t.transitions,
+      })
+    );
+  const cached = flattenTimeline(doc, tl);
+  assert.deepEqual(norm(cached), norm(flattenTimelineFull(doc, tl)));
+  // 只改普通片段：复合片段的展开结果直接复用（同一批对象）
+  const tl2: Timeline = { ...tl, items: tl.items.map((i) => (i.id === "a" ? { ...i, volume: 0.5 } : i)) };
+  const again = flattenTimeline({ ...doc, timelines: [tl2, ...doc.timelines.slice(1)] }, tl2);
+  assert.equal(again.items.find((i) => i.id === "C::x"), cached.items.find((i) => i.id === "C::x"));
+  // 改了子时间轴：重新展开
+  const sub1b: Timeline = { ...sub, items: sub.items.map((i) => (i.id === "x" ? { ...i, srcInFrame: 510 } : i)) };
+  const doc3 = { ...doc, timelines: [tl, sub1b, ...doc.timelines.slice(2)] };
+  assert.deepEqual(norm(flattenTimeline(doc3, tl)), norm(flattenTimelineFull(doc3, tl)));
+  assert.equal(flattenTimeline(doc3, tl).items.find((i) => i.id === "C::x")!.srcInFrame, 540);
 });
