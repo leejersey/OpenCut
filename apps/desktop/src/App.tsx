@@ -15,6 +15,16 @@ import {
   type SystemDiagnostics,
 } from "./bridge";
 import { AgentPanel } from "./components/AgentPanel";
+import {
+  IconExport,
+  IconKeyboard,
+  IconMore,
+  IconPlus,
+  IconRedo,
+  IconSettings,
+  IconTrash,
+  IconUndo,
+} from "./components/Icons";
 import { InspectorPanel } from "./components/InspectorPanel";
 import { MediaPool } from "./components/MediaPool";
 import { PreviewStage } from "./components/PreviewStage";
@@ -133,6 +143,76 @@ export function App() {
     kind: "in" | "out" | "fit";
   } | null>(null);
   const [showShortcutsModal, setShowShortcutsModal] = useState(false);
+  const [showProjectMenu, setShowProjectMenu] = useState(false);
+  const [layoutSizes, setLayoutSizes] = useState(() => {
+    try {
+      const raw = localStorage.getItem("opencut.layoutSizes.v1");
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        return {
+          left: Math.min(420, Math.max(200, Number(parsed.left) || 268)),
+          right: Math.min(520, Math.max(270, Number(parsed.right) || 336)),
+          timeline: Math.min(520, Math.max(200, Number(parsed.timeline) || 296)),
+        };
+      }
+    } catch {
+      // ignore
+    }
+    return { left: 268, right: 336, timeline: 296 };
+  });
+  useEffect(() => {
+    try {
+      localStorage.setItem("opencut.layoutSizes.v1", JSON.stringify(layoutSizes));
+    } catch {
+      // ignore
+    }
+  }, [layoutSizes]);
+  useEffect(() => {
+    if (!showProjectMenu) return;
+    const onDown = (e: PointerEvent) => {
+      if (!(e.target as HTMLElement)?.closest(".project-menu-wrap")) {
+        setShowProjectMenu(false);
+      }
+    };
+    window.addEventListener("pointerdown", onDown);
+    return () => window.removeEventListener("pointerdown", onDown);
+  }, [showProjectMenu]);
+
+  const startLayoutResize = useCallback(
+    (axis: "left" | "right" | "timeline", e: React.PointerEvent) => {
+      e.preventDefault();
+      const startX = e.clientX;
+      const startY = e.clientY;
+      const init = layoutSizes;
+      document.body.style.cursor = axis === "timeline" ? "ns-resize" : "ew-resize";
+      const onMove = (ev: PointerEvent) => {
+        if (axis === "left") {
+          setLayoutSizes((prev) => ({
+            ...prev,
+            left: Math.min(420, Math.max(200, Math.round(init.left + (ev.clientX - startX)))),
+          }));
+        } else if (axis === "right") {
+          setLayoutSizes((prev) => ({
+            ...prev,
+            right: Math.min(520, Math.max(270, Math.round(init.right - (ev.clientX - startX)))),
+          }));
+        } else {
+          setLayoutSizes((prev) => ({
+            ...prev,
+            timeline: Math.min(520, Math.max(200, Math.round(init.timeline - (ev.clientY - startY)))),
+          }));
+        }
+      };
+      const onUp = () => {
+        document.body.style.cursor = "";
+        window.removeEventListener("pointermove", onMove);
+        window.removeEventListener("pointerup", onUp);
+      };
+      window.addEventListener("pointermove", onMove);
+      window.addEventListener("pointerup", onUp);
+    },
+    [layoutSizes]
+  );
   const [showSettingsModal, setShowSettingsModal] = useState(false);
   const [settingsTab, setSettingsTab] = useState<"asr" | "mcp" | "system">("asr");
   const [diag, setDiag] = useState<SystemDiagnostics | null>(null);
@@ -1510,88 +1590,155 @@ export function App() {
   };
 
   return (
-    <div className="editor-shell">
+    <div
+      className="editor-shell"
+      style={{
+        gridTemplateRows: `42px minmax(260px, 1fr) 4px ${layoutSizes.timeline}px`,
+      }}
+    >
       <header className="topbar">
         <div className="topbar-left">
-          <img src="/opencut-icon.png" alt="OpenCut" className="brand-logo" />
-          <strong className="brand-title">OpenCut</strong>
+          <div className="brand-lockup">
+            <img src="/opencut-icon.png" alt="OpenCut" className="brand-logo" />
+            <strong className="brand-title">OpenCut</strong>
+          </div>
+          <span className="topbar-sep" aria-hidden="true" />
           <select
             className="project-select"
             value={doc.id}
             onChange={(e) => handleSwitchProject(e.target.value)}
+            title="切换工程"
           >
             {projects.map((p) => (
               <option key={p.id} value={p.id}>
-                {p.name} (r{p.revision})
+                {p.name}
               </option>
             ))}
           </select>
-          <button className="btn-xs" onClick={handleCreateProject}>
-            + 新工程
-          </button>
-          <button className="btn-xs danger" onClick={handleDeleteCurrentProject}>
-            删工程
-          </button>
+          <div className="project-menu-wrap">
+            <button
+              className={`btn-icon ${showProjectMenu ? "active" : ""}`}
+              onClick={() => setShowProjectMenu((v) => !v)}
+              title="工程管理（新建 / 删除）"
+              aria-label="工程管理"
+            >
+              <IconMore size={15} />
+            </button>
+            {showProjectMenu && (
+              <div className="popover-menu">
+                <button
+                  onClick={() => {
+                    setShowProjectMenu(false);
+                    handleCreateProject();
+                  }}
+                >
+                  <IconPlus size={13} />
+                  <span>新建工程</span>
+                </button>
+                <div className="popover-divider" />
+                <button
+                  className="danger"
+                  onClick={() => {
+                    setShowProjectMenu(false);
+                    handleDeleteCurrentProject();
+                  }}
+                >
+                  <IconTrash size={13} />
+                  <span>删除当前工程</span>
+                </button>
+              </div>
+            )}
+          </div>
         </div>
 
         <div className="topbar-center">
-          <button
-            className="btn-xs"
-            disabled={history.past.length === 0}
-            onClick={() => dispatch({ type: "undo" })}
-            title="撤销 (⌘Z)"
+          <div className="icon-group">
+            <button
+              className="btn-icon"
+              disabled={history.past.length === 0}
+              onClick={() => dispatch({ type: "undo" })}
+              title={`撤销 (⌘Z) · 可撤销 ${history.past.length} 步`}
+              aria-label="撤销"
+            >
+              <IconUndo size={14} />
+            </button>
+            <button
+              className="btn-icon"
+              disabled={history.future.length === 0}
+              onClick={() => dispatch({ type: "redo" })}
+              title={`重做 (⇧⌘Z) · 可重做 ${history.future.length} 步`}
+              aria-label="重做"
+            >
+              <IconRedo size={14} />
+            </button>
+          </div>
+          <span
+            className={`save-indicator ${saveStatus}`}
+            title={
+              saveStatus === "saving"
+                ? "正在写入本地 SQLite 数据库…"
+                : saveStatus === "saved"
+                ? `SQLite 已保存 · 版本 r${doc.revision}`
+                : saveStatus === "error"
+                ? "保存冲突或写入异常"
+                : "工程就绪"
+            }
           >
-            ↶ 撤销 ({history.past.length})
-          </button>
-          <button
-            className="btn-xs"
-            disabled={history.future.length === 0}
-            onClick={() => dispatch({ type: "redo" })}
-            title="重做 (⇧⌘Z)"
-          >
-            ↷ 重做 ({history.future.length})
-          </button>
-          <span className={`save-pill ${saveStatus}`}>
-            {saveStatus === "saving"
-              ? "保存中…"
-              : saveStatus === "saved"
-              ? `SQLite 已保存 · r${doc.revision}`
-              : saveStatus === "error"
-              ? "保存冲突/异常"
-              : "就绪"}
+            <span className="save-dot" />
+            <span>
+              {saveStatus === "saving"
+                ? "保存中"
+                : saveStatus === "saved"
+                ? "已保存"
+                : saveStatus === "error"
+                ? "保存异常"
+                : "就绪"}
+            </span>
           </span>
         </div>
 
         <div className="topbar-right">
           {statusMessage && (
-            <span className="status-toast" onClick={() => setStatusMessage(null)}>
+            <span className="status-toast" onClick={() => setStatusMessage(null)} title="点击关闭提示">
               {statusMessage}
             </span>
           )}
-          <button className="btn-xs" onClick={() => setShowShortcutsModal(true)} title="查看剪映专业版快捷键表">
-            ⌨ 快捷键
-          </button>
           <button
-            className="btn-xs"
-            onClick={() => handleOpenSettingsModal("asr")}
-            title="打开设置中心（ASR 语音转写 / MCP 连接 / 系统硬件诊断，快捷键 ⌘,）"
+            className="btn-icon"
+            onClick={() => setShowShortcutsModal(true)}
+            title="快捷键一览（剪映专业版布局）"
+            aria-label="快捷键"
           >
-            ⚙ 设置
+            <IconKeyboard size={15} />
           </button>
           <button
-            className="btn-xs primary"
+            className="btn-icon"
+            onClick={() => handleOpenSettingsModal("asr")}
+            title="设置中心（ASR / MCP / 系统硬件，⌘,）"
+            aria-label="设置"
+          >
+            <IconSettings size={15} />
+          </button>
+          <button
+            className="btn-export"
             onClick={() => {
               setExportSummary(null);
               setShowExportModal(true);
             }}
             title="导出 MP4 (⌘E)"
           >
-            导出 MP4
+            <IconExport size={13} />
+            <span>导出</span>
           </button>
         </div>
       </header>
 
-      <div className="workspace-upper">
+      <div
+        className="workspace-upper"
+        style={{
+          gridTemplateColumns: `${layoutSizes.left}px 4px minmax(360px, 1fr) 4px ${layoutSizes.right}px`,
+        }}
+      >
         <MediaPool
           assets={doc.assets}
           importing={importing}
@@ -1618,6 +1765,12 @@ export function App() {
               desktopBridge.revealInFileManager(asset.originalFilePath).catch(() => {});
             }
           }}
+        />
+
+        <div
+          className="resize-handle-v"
+          onPointerDown={(e) => startLayoutResize("left", e)}
+          title="拖动调整素材库宽度"
         />
 
         <WithPlayhead store={playheadStore}>
@@ -1654,34 +1807,50 @@ export function App() {
           )}
         </WithPlayhead>
 
+        <div
+          className="resize-handle-v"
+          onPointerDown={(e) => startLayoutResize("right", e)}
+          title="拖动调整右侧面板宽度"
+        />
+
         <aside className="panel right-dock">
-          <div className="dock-tabs">
-            <button
-              className={`dock-tab ${rightTab === "agent" ? "active" : ""}`}
-              onClick={() => setRightTab("agent")}
-            >
-              AI 剪辑 Agent {pendingProposal ? "●" : ""}
-            </button>
-            <button
-              className={`dock-tab ${rightTab === "inspector" ? "active" : ""}`}
-              onClick={() => setRightTab("inspector")}
-            >
-              属性检查器
-            </button>
-            <button
-              className={`dock-tab ${rightTab === "transcript" ? "active" : ""}`}
-              onClick={() => setRightTab("transcript")}
-              title="按文字剪辑：删字 = 剪掉对应画面与声音"
-            >
-              逐字稿
-            </button>
-            <button
-              className={`dock-tab ${rightTab === "captions" ? "active" : ""}`}
-              onClick={() => setRightTab("captions")}
-              title="字幕逐条校对、查找替换"
-            >
-              字幕
-            </button>
+          <div className="dock-tabs-wrap">
+            <div className="dock-tabs" role="tablist">
+              <button
+                role="tab"
+                aria-selected={rightTab === "agent"}
+                className={`dock-tab ${rightTab === "agent" ? "active" : ""}`}
+                onClick={() => setRightTab("agent")}
+              >
+                AI 剪辑{pendingProposal ? " ·" : ""}
+              </button>
+              <button
+                role="tab"
+                aria-selected={rightTab === "inspector"}
+                className={`dock-tab ${rightTab === "inspector" ? "active" : ""}`}
+                onClick={() => setRightTab("inspector")}
+              >
+                属性
+              </button>
+              <button
+                role="tab"
+                aria-selected={rightTab === "transcript"}
+                className={`dock-tab ${rightTab === "transcript" ? "active" : ""}`}
+                onClick={() => setRightTab("transcript")}
+                title="按文字剪辑：删字 = 剪掉对应画面与声音"
+              >
+                逐字稿
+              </button>
+              <button
+                role="tab"
+                aria-selected={rightTab === "captions"}
+                className={`dock-tab ${rightTab === "captions" ? "active" : ""}`}
+                onClick={() => setRightTab("captions")}
+                title="字幕逐条校对、查找替换"
+              >
+                字幕
+              </button>
+            </div>
           </div>
           {rightTab === "transcript" ? (
             <WithPlayhead store={playheadStore}>
@@ -1803,6 +1972,12 @@ export function App() {
           )}
         </aside>
       </div>
+
+      <div
+        className="resize-handle-h"
+        onPointerDown={(e) => startLayoutResize("timeline", e)}
+        title="拖动调整时间轴高度"
+      />
 
       <div className={agentRunning ? "timeline-shell timeline-locked" : "timeline-shell"}>
         <TimelinePanel

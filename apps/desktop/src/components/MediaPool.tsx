@@ -1,6 +1,22 @@
-import { memo } from "react";
+import { convertFileSrc } from "@tauri-apps/api/core";
+import { memo, useEffect, useRef, useState } from "react";
+import { desktopBridge, isTauriRuntime, resolvePlayableMediaUrl } from "../bridge";
 import type { MediaAsset } from "../editor/types";
 import { assetSourcePath, proxyBadge, type ProxyStatus } from "../editor/proxies";
+import {
+  IconCaptions,
+  IconFilm,
+  IconFolder,
+  IconGrid,
+  IconImage,
+  IconList,
+  IconMore,
+  IconMusic,
+  IconPlus,
+  IconTrash,
+  IconType,
+  IconUpload,
+} from "./Icons";
 
 interface MediaPoolProps {
   assets: MediaAsset[];
@@ -25,7 +41,7 @@ interface MediaPoolProps {
 }
 
 function formatDuration(sec?: number | null): string {
-  if (!sec || !Number.isFinite(sec)) return "--";
+  if (!sec || !Number.isFinite(sec)) return "--:--";
   const m = Math.floor(sec / 60);
   const s = Math.floor(sec % 60);
   return `${m}:${String(s).padStart(2, "0")}`;
@@ -50,10 +66,60 @@ export const MediaPool = memo(function MediaPool({
   onRelinkAsset,
   onRelinkFromFolder,
 }: MediaPoolProps) {
+  const [viewMode, setViewMode] = useState<"grid" | "list">(() =>
+    localStorage.getItem("opencut.mediaView") === "list" ? "list" : "grid"
+  );
+  const [thumbs, setThumbs] = useState<Record<string, string>>({});
+  const requestedThumbsRef = useRef<Set<string>>(new Set());
+  const [openMenuId, setOpenMenuId] = useState<string | null>(null);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem("opencut.mediaView", viewMode);
+    } catch {
+      // ignore
+    }
+  }, [viewMode]);
+
+  useEffect(() => {
+    if (!openMenuId) return;
+    const onDown = (e: PointerEvent) => {
+      if (!(e.target as HTMLElement)?.closest(".asset-menu-wrap")) {
+        setOpenMenuId(null);
+      }
+    };
+    window.addEventListener("pointerdown", onDown);
+    return () => window.removeEventListener("pointerdown", onDown);
+  }, [openMenuId]);
+
+  // 异步懒加载视频封面缩略图（不阻塞主线程）
+  useEffect(() => {
+    if (!isTauriRuntime()) return;
+    let alive = true;
+    for (const asset of assets) {
+      if (asset.kind !== "video" || offlineAssetIds.has(asset.id)) continue;
+      if (requestedThumbsRef.current.has(asset.id)) continue;
+      const rawPath = asset.originalFilePath || asset.src;
+      if (!rawPath || rawPath.startsWith("http://") || rawPath.startsWith("https://")) continue;
+      requestedThumbsRef.current.add(asset.id);
+      desktopBridge
+        .getAssetThumbnail(rawPath)
+        .then((thumbPath) => {
+          if (!alive || !thumbPath) return;
+          const url = thumbPath.startsWith("data:") ? thumbPath : convertFileSrc(thumbPath);
+          setThumbs((prev) => ({ ...prev, [asset.id]: url }));
+        })
+        .catch(() => {});
+    }
+    return () => {
+      alive = false;
+    };
+  }, [assets, offlineAssetIds]);
+
   const handleAssetPointerDown = (e: React.PointerEvent, asset: MediaAsset) => {
     if (e.button !== 0) return;
     const target = e.target as HTMLElement;
-    if (target.closest("button")) return;
+    if (target.closest("button") || target.closest(".popover-menu")) return;
 
     const startX = e.clientX;
     const startY = e.clientY;
@@ -76,16 +142,125 @@ export const MediaPool = memo(function MediaPool({
     window.addEventListener("pointercancel", cleanup);
   };
 
+  const renderAssetMenu = (asset: MediaAsset) => {
+    const state = proxyStatuses[assetSourcePath(asset)]?.state;
+    return (
+      <div className="asset-menu-wrap">
+        <button
+          className={`btn-icon btn-icon-sm ${openMenuId === asset.id ? "active" : ""}`}
+          onClick={(e) => {
+            e.stopPropagation();
+            setOpenMenuId((cur) => (cur === asset.id ? null : asset.id));
+          }}
+          title="更多操作"
+          aria-label="更多操作"
+        >
+          <IconMore size={13} />
+        </button>
+        {openMenuId === asset.id && (
+          <div className="popover-menu popover-right">
+            {(asset.kind === "video" || asset.kind === "audio") && (
+              <button
+                disabled={transcribingAssetId !== null}
+                onClick={() => {
+                  setOpenMenuId(null);
+                  onTranscribeAsset(asset);
+                }}
+              >
+                <IconCaptions size={13} />
+                <span>{transcribingAssetId === asset.id ? "转写中…" : "语音转写字幕"}</span>
+              </button>
+            )}
+            {asset.kind === "video" && state === "ready" && (
+              <button
+                onClick={() => {
+                  setOpenMenuId(null);
+                  onDeleteProxy(asset);
+                }}
+              >
+                <span>删除剪辑代理</span>
+              </button>
+            )}
+            {asset.kind === "video" && (state === "queued" || state === "building") && (
+              <button
+                onClick={() => {
+                  setOpenMenuId(null);
+                  onCancelProxy(asset);
+                }}
+              >
+                <span>取消代理生成</span>
+              </button>
+            )}
+            {asset.kind === "video" && state !== "ready" && state !== "queued" && state !== "building" && (
+              <button
+                onClick={() => {
+                  setOpenMenuId(null);
+                  onGenerateProxy(asset);
+                }}
+              >
+                <span>生成 720p 剪辑代理</span>
+              </button>
+            )}
+            {asset.originalFilePath && (
+              <button
+                onClick={() => {
+                  setOpenMenuId(null);
+                  onRevealAsset(asset);
+                }}
+              >
+                <IconFolder size={13} />
+                <span>在访达中定位</span>
+              </button>
+            )}
+            <div className="popover-divider" />
+            <button
+              className="danger"
+              onClick={() => {
+                setOpenMenuId(null);
+                onRemoveAsset(asset.id);
+              }}
+            >
+              <IconTrash size={13} />
+              <span>从素材库移除</span>
+            </button>
+          </div>
+        )}
+      </div>
+    );
+  };
+
   return (
     <aside className="panel media-pool">
       <div className="panel-header">
-        <span>素材池 ({assets.length})</span>
+        <span className="panel-title-with-count">
+          <span>素材</span>
+          <span className="count-badge">{assets.length}</span>
+        </span>
         <div className="header-actions">
-          <button className="btn-xs" onClick={onAddTextClip} title="在播放头添加文字/字幕片段">
-            + 文字
+          <button
+            className="btn-icon"
+            onClick={() => setViewMode((v) => (v === "grid" ? "list" : "grid"))}
+            title={viewMode === "grid" ? "切换紧凑列表视图" : "切换封面画廊视图"}
+            aria-label="切换视图"
+          >
+            {viewMode === "grid" ? <IconList size={14} /> : <IconGrid size={14} />}
           </button>
-          <button className="btn-xs primary" onClick={onImportClick} disabled={importing}>
-            {importing ? "探针中…" : "+ 导入媒体"}
+          <button
+            className="btn-icon"
+            onClick={onAddTextClip}
+            title="在播放头添加文字片段"
+            aria-label="添加文字"
+          >
+            <IconType size={14} />
+          </button>
+          <button
+            className="btn-pill btn-pill-bright"
+            onClick={onImportClick}
+            disabled={importing}
+            title="导入本地视频 / 音频 / 图片 (⌘I)"
+          >
+            <IconPlus size={12} />
+            <span>{importing ? "导入中…" : "导入"}</span>
           </button>
         </div>
       </div>
@@ -93,125 +268,169 @@ export const MediaPool = memo(function MediaPool({
       <div className="panel-body">
         {offlineAssetIds.size > 0 && (
           <div className="offline-banner">
-            <span>⚠ {offlineAssetIds.size} 个素材离线（文件被移动、改名或删除）</span>
-            <button className="btn-xs primary" onClick={onRelinkFromFolder} title="选择文件夹，按内容指纹 / 文件名 + 时长自动找回">
-              在文件夹中查找
+            <span>{offlineAssetIds.size} 个素材离线</span>
+            <button
+              className="btn-pill active"
+              onClick={onRelinkFromFolder}
+              title="选择文件夹自动找回移动或改名的原文件"
+            >
+              批量找回
             </button>
           </div>
         )}
         {assets.length === 0 ? (
-          <div className="empty-drop">
-            <p>拖拽本地视频 / 音频 / 图片到窗口</p>
-            <span>导入后可直接按住素材卡片拖到下方任意轨道与时间点</span>
+          <div className="empty-drop" onClick={onImportClick} role="button" tabIndex={0}>
+            <div className="empty-drop-icon">
+              <IconUpload size={20} />
+            </div>
+            <p>拖入或点击导入素材</p>
+            <span>支持 MP4 / MKV / MOV / WAV / PNG，拖入即可直拖上轨</span>
           </div>
+        ) : viewMode === "grid" ? (
+          <ul className="asset-grid">
+            {assets.map((asset) => {
+              const isOffline = offlineAssetIds.has(asset.id);
+              const status = proxyStatuses[assetSourcePath(asset)];
+              const badge = proxyBadge(status);
+              const thumbUrl =
+                asset.kind === "image"
+                  ? resolvePlayableMediaUrl(asset)
+                  : thumbs[asset.id] || null;
+              return (
+                <li
+                  key={asset.id}
+                  className={`asset-tile draggable-asset${isOffline ? " offline" : ""}`}
+                  onPointerDown={(e) => handleAssetPointerDown(e, asset)}
+                  onDoubleClick={() => onAddToTimeline(asset)}
+                  title="按住拖入时间轴任意轨道，或双击直接入轨"
+                >
+                  <div className="asset-thumb-box">
+                    {thumbUrl ? (
+                      <img src={thumbUrl} alt={asset.name} className="asset-thumb-img" draggable={false} />
+                    ) : (
+                      <div className={`asset-thumb-placeholder ${asset.kind}`}>
+                        {asset.kind === "audio" ? (
+                          <IconMusic size={20} />
+                        ) : asset.kind === "image" ? (
+                          <IconImage size={20} />
+                        ) : (
+                          <IconFilm size={20} />
+                        )}
+                      </div>
+                    )}
+                    <span className="asset-dur-badge mono">{formatDuration(asset.durationSec)}</span>
+                    {isOffline ? (
+                      <span className="asset-corner-tag offline">离线</span>
+                    ) : badge ? (
+                      <span className={`asset-corner-tag proxy ${status?.state ?? ""}`}>{badge}</span>
+                    ) : null}
+                    <div className="asset-tile-overlay">
+                      {isOffline ? (
+                        <button
+                          className="tile-quick-btn primary"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            onRelinkAsset(asset);
+                          }}
+                        >
+                          重新链接
+                        </button>
+                      ) : (
+                        <button
+                          className="tile-quick-btn primary"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            onAddToTimeline(asset);
+                          }}
+                          title="添加到时间轴"
+                        >
+                          <IconPlus size={12} />
+                          <span>入轨</span>
+                        </button>
+                      )}
+                      {(asset.kind === "video" || asset.kind === "audio") && !isOffline && (
+                        <button
+                          className="tile-quick-btn"
+                          disabled={transcribingAssetId !== null}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            onTranscribeAsset(asset);
+                          }}
+                          title="语音转写字幕"
+                        >
+                          <IconCaptions size={12} />
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                  <div className="asset-tile-foot">
+                    <span className="asset-tile-name" title={asset.originalFilePath ?? asset.name}>
+                      {asset.name}
+                    </span>
+                    {renderAssetMenu(asset)}
+                  </div>
+                </li>
+              );
+            })}
+          </ul>
         ) : (
           <ul className="asset-list">
-            {assets.map((asset) => (
-              <li
-                key={asset.id}
-                className={`asset-card draggable-asset${offlineAssetIds.has(asset.id) ? " offline" : ""}`}
-                onPointerDown={(e) => handleAssetPointerDown(e, asset)}
-                onDoubleClick={() => onAddToTimeline(asset)}
-                title="按住拖入下方任意轨道与时间点，或双击追加到轨道"
-              >
-                <div className="asset-top">
-                  <span className={`kind-tag ${asset.kind}`}>{asset.kind.toUpperCase()}</span>
-                  {offlineAssetIds.has(asset.id) && (
-                    <span className="offline-tag" title={`找不到文件：${asset.originalFilePath ?? asset.src}`}>
-                      离线
-                    </span>
-                  )}
-                  <strong className="asset-name" title={asset.originalFilePath ?? asset.name}>
-                    {asset.name}
-                  </strong>
-                  <span className="drag-grip" aria-hidden="true">
-                    ⋮⋮
+            {assets.map((asset) => {
+              const isOffline = offlineAssetIds.has(asset.id);
+              const status = proxyStatuses[assetSourcePath(asset)];
+              const badge = proxyBadge(status);
+              return (
+                <li
+                  key={asset.id}
+                  className={`asset-row draggable-asset${isOffline ? " offline" : ""}`}
+                  onPointerDown={(e) => handleAssetPointerDown(e, asset)}
+                  onDoubleClick={() => onAddToTimeline(asset)}
+                  title="按住拖入下方任意轨道与时间点，或双击追加到轨道"
+                >
+                  <span className={`asset-row-icon ${asset.kind}`}>
+                    {asset.kind === "audio" ? (
+                      <IconMusic size={14} />
+                    ) : asset.kind === "image" ? (
+                      <IconImage size={14} />
+                    ) : (
+                      <IconFilm size={14} />
+                    )}
                   </span>
-                </div>
-                <div className="asset-meta">
-                  <span>{formatDuration(asset.durationSec)}</span>
-                  {asset.width && asset.height && (
-                    <span>
-                      {asset.width}×{asset.height}
-                    </span>
-                  )}
-                  {asset.fps && <span>{Math.round(asset.fps)}fps</span>}
-                  {(() => {
-                    const status = proxyStatuses[assetSourcePath(asset)];
-                    const badge = proxyBadge(status);
-                    if (!badge) return null;
-                    return (
-                      <span
-                        className={`proxy-badge ${status?.state ?? ""}`}
-                        title={
-                          status?.state === "failed"
-                            ? status.error
-                            : "剪辑代理（720p 短 GOP）：预览拖动更流畅，导出始终使用原片"
-                        }
+                  <div className="asset-row-info">
+                    <strong className="asset-name" title={asset.originalFilePath ?? asset.name}>
+                      {asset.name}
+                    </strong>
+                    <div className="asset-meta mono">
+                      <span>{formatDuration(asset.durationSec)}</span>
+                      {asset.width && asset.height && (
+                        <span>
+                          {asset.width}×{asset.height}
+                        </span>
+                      )}
+                      {asset.fps && <span>{Math.round(asset.fps)}fps</span>}
+                      {isOffline && <span className="offline-tag">离线</span>}
+                      {badge && <span className={`proxy-badge ${status?.state ?? ""}`}>{badge}</span>}
+                    </div>
+                  </div>
+                  <div className="asset-row-actions">
+                    {isOffline ? (
+                      <button className="btn-pill active" onClick={() => onRelinkAsset(asset)}>
+                        链接
+                      </button>
+                    ) : (
+                      <button
+                        className="btn-icon btn-icon-sm"
+                        onClick={() => onAddToTimeline(asset)}
+                        title="入轨"
                       >
-                        {badge}
-                      </span>
-                    );
-                  })()}
-                </div>
-                <div className="asset-actions">
-                  {offlineAssetIds.has(asset.id) ? (
-                    <button className="btn-xs primary" onClick={() => onRelinkAsset(asset)} title="选择移动 / 改名后的文件">
-                      重新链接
-                    </button>
-                  ) : (
-                    <button className="btn-xs primary" onClick={() => onAddToTimeline(asset)}>
-                      入轨
-                    </button>
-                  )}
-                  {(asset.kind === "video" || asset.kind === "audio") && (
-                    <button
-                      className="btn-xs"
-                      disabled={transcribingAssetId !== null}
-                      onClick={() => onTranscribeAsset(asset)}
-                      title="调用本地 whisper.cpp 离线转写并生成字幕轨"
-                    >
-                      {transcribingAssetId === asset.id ? "转写中…" : "转写字幕"}
-                    </button>
-                  )}
-                  {asset.kind === "video" &&
-                    (() => {
-                      const state = proxyStatuses[assetSourcePath(asset)]?.state;
-                      if (state === "ready") {
-                        return (
-                          <button className="btn-xs" onClick={() => onDeleteProxy(asset)} title="删除剪辑代理，预览改回原片">
-                            删代理
-                          </button>
-                        );
-                      }
-                      if (state === "queued" || state === "building") {
-                        return (
-                          <button className="btn-xs" onClick={() => onCancelProxy(asset)}>
-                            取消代理
-                          </button>
-                        );
-                      }
-                      return (
-                        <button
-                          className="btn-xs"
-                          onClick={() => onGenerateProxy(asset)}
-                          title="生成 720p 短 GOP 剪辑代理：拖动播放头 / 倒放更流畅，导出仍用原片"
-                        >
-                          生成代理
-                        </button>
-                      );
-                    })()}
-                  {asset.originalFilePath && (
-                    <button className="btn-xs" onClick={() => onRevealAsset(asset)}>
-                      定位
-                    </button>
-                  )}
-                  <button className="btn-xs danger" onClick={() => onRemoveAsset(asset.id)}>
-                    移除
-                  </button>
-                </div>
-              </li>
-            ))}
+                        <IconPlus size={13} />
+                      </button>
+                    )}
+                    {renderAssetMenu(asset)}
+                  </div>
+                </li>
+              );
+            })}
           </ul>
         )}
       </div>

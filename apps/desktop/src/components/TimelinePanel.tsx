@@ -1,4 +1,27 @@
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import {
+  IconCaptions,
+  IconChevronDown,
+  IconClose,
+  IconDucking,
+  IconEye,
+  IconEyeOff,
+  IconFit,
+  IconLink,
+  IconLock,
+  IconMagnet,
+  IconMarker,
+  IconPlus,
+  IconPointer,
+  IconScissors,
+  IconSparkles,
+  IconSplit,
+  IconTrash,
+  IconTrimLeft,
+  IconTrimRight,
+  IconVolume,
+  IconVolumeMute,
+} from "./Icons";
 import { resolveTransitions, transitionLabel } from "../editor/transitions";
 import { defaultTrackKindForClip, isClipCompatibleWithTrack } from "../editor/reducer";
 import type { EditorToolMode } from "../editor/shortcuts";
@@ -363,6 +386,17 @@ export const TimelinePanel = memo(function TimelinePanel({
   const dragHudPosRef = useRef<{ x: number; y: number }>({ x: 0, y: 0 });
   const bladeRafRef = useRef<number>(0);
   const dragRef = useRef<DragState | null>(null);
+  const [openToolbarMenu, setOpenToolbarMenu] = useState<"smart" | "tracks" | null>(null);
+  useEffect(() => {
+    if (!openToolbarMenu) return;
+    const close = (e: PointerEvent) => {
+      if (!(e.target as HTMLElement)?.closest(".tl-popover-wrap")) {
+        setOpenToolbarMenu(null);
+      }
+    };
+    window.addEventListener("pointerdown", close);
+    return () => window.removeEventListener("pointerdown", close);
+  }, [openToolbarMenu]);
 
   // 视口（虚拟化）：只渲染可见范围 ± 一屏内的片段 / 刻度 / 标记
   const [viewport, setViewport] = useState({ left: 0, width: 1600 });
@@ -1143,151 +1177,252 @@ export const TimelinePanel = memo(function TimelinePanel({
 
   const selectedSet = new Set(timeline.selectedIds);
 
+  const hasSmartActions = Boolean(
+    onReframe || onNormalizeLoudness || onZoomJumpCuts || onRefineCuts
+  );
+
   return (
     <section className="panel timeline-panel">
       <div className="timeline-toolbar">
-        <div className="header-actions">
+        <div className="header-actions tl-toolbar-group">
           <div className="tool-mode-group" role="group" aria-label="剪辑工具模式">
             <button
-              className={`btn-xs ${toolMode === "select" ? "active" : ""}`}
+              className={`btn-icon ${toolMode === "select" ? "active" : ""}`}
               onClick={() => onChangeToolMode("select")}
               title="选择指针模式 (A)"
+              aria-label="选择模式"
             >
-              ↖ 选择 (A)
+              <IconPointer size={14} />
             </button>
             <button
-              className={`btn-xs ${toolMode === "blade" ? "active" : ""}`}
+              className={`btn-icon ${toolMode === "blade" ? "active" : ""}`}
               onClick={() => onChangeToolMode("blade")}
               title="剃刀分割模式：点击片段任意位置一刀切开 (B)"
+              aria-label="剃刀模式"
             >
-              ✂ 剃刀 (B)
+              <IconScissors size={14} />
             </button>
           </div>
+
+          <span className="toolbar-sep" aria-hidden="true" />
+
           <button
-            className="btn-xs"
+            className="btn-icon"
             onClick={() => onSplitAtPlayhead(false)}
             title="在播放头分割选中片段 (⌘B) · 批量分割全轨 (⇧⌘B)"
+            aria-label="分割"
           >
-            分割 (⌘B)
+            <IconSplit size={14} />
           </button>
-          {timelineList && timelineList.length > 1 && onSwitchTimeline && (
-            <select
-              className="quality-select timeline-switcher"
-              value={timeline.id}
-              onChange={(e) => onSwitchTimeline(e.target.value)}
-              title="切换时间轴（如 AI 生成的高光切片）"
-            >
-              {timelineList.map((t) => (
-                <option key={t.id} value={t.id}>
-                  {t.name}
-                </option>
-              ))}
-            </select>
-          )}
-          {onReframe && (
-            <button
-              className="btn-xs"
-              onClick={onReframe}
-              title="复制为 9:16 竖屏时间轴：口播画面填满并跟随主讲人脸；录屏 + 小摄像头窗会完整保留画面（原时间轴不变）"
-            >
-              📱 转竖屏
-            </button>
-          )}
-          {onNormalizeLoudness && (
-            <button
-              className="btn-xs"
-              onClick={onNormalizeLoudness}
-              title="按 EBU R128 测量素材响度：人声轨统一到 -16 LUFS，开启闪避的背景音乐轨到 -28 LUFS（可 ⌘Z 撤回）"
-            >
-              🔊 响度标准化
-            </button>
-          )}
-          {onZoomJumpCuts && (
-            <button
-              className="btn-xs"
-              onClick={onZoomJumpCuts}
-              title="口播轨每遇到一个跳剪，在「推近 12% / 原尺寸」之间交替，用景别变化掩盖跳剪（可 ⌘Z 撤回）"
-            >
-              🔍 跳剪推近
-            </button>
-          )}
-          {onRefineCuts && (
-            <button
-              className="btn-xs"
-              onClick={onRefineCuts}
-              title="按源音频把口播轨每个切点吸附到真实静音，补回被吞掉的字尾 / 字头（可 ⌘Z 撤回）"
-            >
-              🎧 修复切点
-            </button>
-          )}
           <button
-            className="btn-xs"
+            className="btn-icon"
             onClick={onTrimToPlayheadLeft}
             title="向左快裁：裁掉播放头左侧并波纹贴齐 (Q)"
+            aria-label="左裁"
           >
-            ◧ 左裁 (Q)
+            <IconTrimLeft size={14} />
           </button>
           <button
-            className="btn-xs"
+            className="btn-icon"
             onClick={onTrimToPlayheadRight}
             title="向右快裁：裁掉播放头右侧并波纹贴齐 (W)"
+            aria-label="右裁"
           >
-            ◨ 右裁 (W)
+            <IconTrimRight size={14} />
           </button>
           <button
-            className="btn-xs"
+            className="btn-icon"
             onClick={onToggleDisabledSelected}
             disabled={timeline.selectedIds.length === 0}
             title="启用 / 停用选中片段 (V)"
+            aria-label="启停片段"
           >
-            启停 (V)
+            <IconEyeOff size={14} />
           </button>
           <button
-            className="btn-xs"
+            className="btn-icon"
             onClick={onAddMarkerAtPlayhead}
             title="在播放头添加时间轴标记 (M)"
+            aria-label="添加标记"
           >
-            ◆ 标记 (M)
+            <IconMarker size={13} />
           </button>
           <button
-            className="btn-xs danger"
+            className="btn-icon danger-icon"
             onClick={onRippleDeleteSelected}
             disabled={timeline.selectedIds.length === 0}
             title="波纹删除：删除并自动左移后续片段补空 (⇧Delete)"
+            aria-label="波纹删除"
           >
-            波纹删
+            <IconTrash size={14} />
           </button>
-          <button
-            className={`btn-xs ${snapEnabled ? "active" : ""}`}
-            onClick={onToggleSnap}
-            title="开启 / 关闭磁性吸附 (N)"
-          >
-            🧲 吸附 (N)
-          </button>
-          <button
-            className={`btn-xs ${timeline.magnetic !== false ? "active" : ""}`}
-            onClick={onToggleMagnetic}
-            title="主轨磁吸：最底层视频轨的片段自动首尾相接，B-Roll / 字幕 / 音乐跟随主轨内容移动（可 ⌘Z 撤回）"
-          >
-            主轨磁吸
-          </button>
+
+          {timelineList && timelineList.length > 1 && onSwitchTimeline && (
+            <>
+              <span className="toolbar-sep" aria-hidden="true" />
+              <select
+                className="quality-select timeline-switcher"
+                value={timeline.id}
+                onChange={(e) => onSwitchTimeline(e.target.value)}
+                title="切换时间轴（如 AI 生成的高光切片）"
+              >
+                {timelineList.map((t) => (
+                  <option key={t.id} value={t.id}>
+                    {t.name}
+                  </option>
+                ))}
+              </select>
+            </>
+          )}
+
+          {hasSmartActions && (
+            <>
+              <span className="toolbar-sep" aria-hidden="true" />
+              <div className="tl-popover-wrap">
+                <button
+                  className={`btn-pill ${openToolbarMenu === "smart" ? "active" : ""}`}
+                  onClick={() => setOpenToolbarMenu((m) => (m === "smart" ? null : "smart"))}
+                  title="智能成片增强工具"
+                >
+                  <IconSparkles size={12} />
+                  <span>智能增强</span>
+                  <IconChevronDown size={11} />
+                </button>
+                {openToolbarMenu === "smart" && (
+                  <div className="popover-menu popover-up">
+                    {onRefineCuts && (
+                      <button
+                        onClick={() => {
+                          setOpenToolbarMenu(null);
+                          onRefineCuts();
+                        }}
+                        title="按源音频把口播轨切点吸附到真实静音，补回被吞字尾/字头"
+                      >
+                        <span>修复切点静音吸附</span>
+                      </button>
+                    )}
+                    {onZoomJumpCuts && (
+                      <button
+                        onClick={() => {
+                          setOpenToolbarMenu(null);
+                          onZoomJumpCuts();
+                        }}
+                        title="在口播跳剪处自动交替推近 12%，自然掩盖跳剪"
+                      >
+                        <span>跳剪自动推近</span>
+                      </button>
+                    )}
+                    {onNormalizeLoudness && (
+                      <button
+                        onClick={() => {
+                          setOpenToolbarMenu(null);
+                          onNormalizeLoudness();
+                        }}
+                        title="按 EBU R128 统一响度：人声 -16 LUFS / 背景音乐 -28 LUFS"
+                      >
+                        <span>EBU R128 响度标准化</span>
+                      </button>
+                    )}
+                    {onReframe && (
+                      <button
+                        onClick={() => {
+                          setOpenToolbarMenu(null);
+                          onReframe();
+                        }}
+                        title="复制为 9:16 竖屏时间轴并智能居中主讲人脸"
+                      >
+                        <span>一键转 9:16 竖屏</span>
+                      </button>
+                    )}
+                  </div>
+                )}
+              </div>
+            </>
+          )}
         </div>
 
-        <div className="header-actions">
-          <button className="btn-xs" onClick={onImportSrt}>
-            导入 SRT
+        <div className="header-actions tl-toolbar-group">
+          <button
+            className={`btn-icon ${snapEnabled ? "active" : ""}`}
+            onClick={onToggleSnap}
+            title="开启 / 关闭磁性吸附 (N)"
+            aria-label="磁性吸附"
+          >
+            <IconMagnet size={14} />
           </button>
-          <button className="btn-xs" onClick={onExportSrt}>
-            导出 SRT
+          <button
+            className={`btn-icon ${timeline.magnetic !== false ? "active" : ""}`}
+            onClick={onToggleMagnetic}
+            title="主轨磁吸：主视频轨片段自动首尾相接，上层素材跟随移动"
+            aria-label="主轨磁吸"
+          >
+            <IconLink size={14} />
           </button>
-          <button className="btn-xs" onClick={() => onAddTrack("video")}>
-            + 视频轨
-          </button>
-          <button className="btn-xs" onClick={() => onAddTrack("audio")}>
-            + 音频轨
-          </button>
-          <button className="btn-xs" onClick={fitTimelineToViewport} title="一键适配整条时间轴 (⇧Z)">
-            适配 (⇧Z)
+
+          <span className="toolbar-sep" aria-hidden="true" />
+
+          <div className="tl-popover-wrap">
+            <button
+              className={`btn-pill ${openToolbarMenu === "tracks" ? "active" : ""}`}
+              onClick={() => setOpenToolbarMenu((m) => (m === "tracks" ? null : "tracks"))}
+              title="新建轨道与导入导出 SRT 字幕"
+            >
+              <IconPlus size={12} />
+              <span>轨道 / 字幕</span>
+              <IconChevronDown size={11} />
+            </button>
+            {openToolbarMenu === "tracks" && (
+              <div className="popover-menu popover-up popover-right">
+                <button
+                  onClick={() => {
+                    setOpenToolbarMenu(null);
+                    onAddTrack("video");
+                  }}
+                >
+                  <IconPlus size={13} />
+                  <span>新建视频轨</span>
+                </button>
+                <button
+                  onClick={() => {
+                    setOpenToolbarMenu(null);
+                    onAddTrack("audio");
+                  }}
+                >
+                  <IconPlus size={13} />
+                  <span>新建音频轨</span>
+                </button>
+                <div className="popover-divider" />
+                <button
+                  onClick={() => {
+                    setOpenToolbarMenu(null);
+                    onImportSrt();
+                  }}
+                >
+                  <IconCaptions size={13} />
+                  <span>导入 SRT 字幕</span>
+                </button>
+                <button
+                  onClick={() => {
+                    setOpenToolbarMenu(null);
+                    onExportSrt();
+                  }}
+                >
+                  <IconCaptions size={13} />
+                  <span>导出 SRT 字幕</span>
+                </button>
+              </div>
+            )}
+          </div>
+
+          <span className="toolbar-sep" aria-hidden="true" />
+
+          <button
+            className="btn-icon"
+            onClick={fitTimelineToViewport}
+            title="一键适配整条时间轴 (⇧Z)"
+            aria-label="适配整屏"
+          >
+            <IconFit size={14} />
           </button>
           <label className="zoom-control" title="⌘+/⌘- 或 ⌘+滚轮以鼠标位置为中心缩放">
             <input
@@ -1304,7 +1439,7 @@ export const TimelinePanel = memo(function TimelinePanel({
 
       <div className="timeline-body">
         <div className="track-headers" ref={trackHeadersRef}>
-          <div className="ruler-corner">轨道 ({timeline.trackOrder.length})</div>
+          <div className="ruler-corner">轨道 · {timeline.trackOrder.length}</div>
           {timeline.trackOrder.map((trackId) => {
             const flags = timeline.tracks[trackId];
             if (!flags) return null;
@@ -1314,36 +1449,40 @@ export const TimelinePanel = memo(function TimelinePanel({
                 key={trackId}
                 className={`track-header ${flags.kind} ${hoverTrackId === trackId ? "drop-target" : ""}`}
               >
-                <span className="track-name">{trackId}</span>
+                <span className="track-name mono">{trackId}</span>
                 <div className="track-flags">
                   <button
                     className={`flag-btn ${flags.hidden ? "on" : ""}`}
                     onClick={() => onToggleTrackFlag(trackId, "hidden")}
-                    title="隐藏/显示轨道"
+                    title={flags.hidden ? "取消隐藏轨道" : "隐藏轨道"}
+                    aria-label="隐藏轨道"
                   >
-                    隐
+                    {flags.hidden ? <IconEyeOff size={12} /> : <IconEye size={12} />}
                   </button>
                   <button
                     className={`flag-btn ${flags.muted ? "on" : ""}`}
                     onClick={() => onToggleTrackFlag(trackId, "muted")}
-                    title="静音轨道"
+                    title={flags.muted ? "取消轨道静音" : "静音轨道"}
+                    aria-label="静音轨道"
                   >
-                    静
+                    {flags.muted ? <IconVolumeMute size={12} /> : <IconVolume size={12} />}
                   </button>
                   <button
                     className={`flag-btn ${flags.locked ? "on" : ""}`}
                     onClick={() => onToggleTrackFlag(trackId, "locked")}
-                    title="锁定轨道"
+                    title={flags.locked ? "解锁轨道" : "锁定轨道"}
+                    aria-label="锁定轨道"
                   >
-                    锁
+                    <IconLock size={12} />
                   </button>
                   {flags.kind === "audio" && (
                     <button
-                      className={`flag-btn ${flags.ducking ? "on" : ""}`}
+                      className={`flag-btn ${flags.ducking ? "on accent-on" : ""}`}
                       onClick={() => onToggleTrackFlag(trackId, "ducking")}
-                      title="自动闪避：其他轨道有人声时压低本轨（背景音乐轨用），默认 -12dB"
+                      title="自动闪避：有人声时压低本轨音量 (-12dB)"
+                      aria-label="自动闪避"
                     >
-                      闪
+                      <IconDucking size={12} />
                     </button>
                   )}
                   {isEmpty && (
@@ -1351,8 +1490,9 @@ export const TimelinePanel = memo(function TimelinePanel({
                       className="flag-btn"
                       onClick={() => onRemoveTrack(trackId)}
                       title="删除空轨道"
+                      aria-label="删除空轨道"
                     >
-                      ×
+                      <IconClose size={11} />
                     </button>
                   )}
                 </div>

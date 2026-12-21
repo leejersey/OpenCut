@@ -8,6 +8,16 @@ import {
   useState,
   type MutableRefObject,
 } from "react";
+import {
+  IconGpu,
+  IconPause,
+  IconPlay,
+  IconSkipStart,
+  IconStepBack,
+  IconStepForward,
+  IconVolume,
+  IconVolumeMute,
+} from "./Icons";
 import { captionCss, captionStyleOf } from "../editor/captions";
 import { evalFilters, evalTransform, setPropValue, valueAt } from "../editor/keyframes";
 import { PROXY_MODES, type ProxyMode } from "../editor/proxies";
@@ -1107,9 +1117,11 @@ export const PreviewStage = memo(function PreviewStage({
 
   return (
     <section className="panel preview-stage">
-      <div className="panel-header">
+      <div className="panel-header preview-header">
         <span className="monitor-title-row">
-          <span>监视器 · {timeline.width}×{timeline.height} @</span>
+          <span className="monitor-res mono">
+            {timeline.width}×{timeline.height}
+          </span>
           {onChangeFps ? (
             <select
               className="quality-select"
@@ -1119,24 +1131,28 @@ export const PreviewStage = memo(function PreviewStage({
             >
               {[24, 25, 30, 50, 60].map((f) => (
                 <option key={f} value={f}>
-                  {f}fps
+                  {f} fps
                 </option>
               ))}
             </select>
           ) : (
-            <span>{timeline.fps}fps</span>
+            <span className="monitor-res mono">{timeline.fps} fps</span>
           )}
-        </span>
-        <div className="header-actions">
-          {previewingDraft && <span className="save-pill saving">Draft 草稿预览中</span>}
+          <span
+            className={`engine-dot-pill ${effectiveUseGpu ? "gpu" : "hw"}`}
+            title={
+              effectiveUseGpu && gpuFrame
+                ? `Rust wgpu (${gpuFrame.backend}) · ${gpuFrame.width}×${gpuFrame.height} · ${gpuFrame.renderMs.toFixed(1)}ms`
+                : `Apple VideoToolbox 原画硬件直出 ${timeline.fps}fps`
+            }
+          >
+            <span className="status-dot-sm" />
+            <span>{effectiveUseGpu ? "wgpu" : "硬件直出"}</span>
+          </span>
+          {previewingDraft && <span className="save-pill saving">草稿预览</span>}
           {buildingVideoProxyIds.size > 0 && (
-            <span className="save-pill saving" title="正在将视频无损重封装为 Apple 硬解 faststart 格式，完成后自动切回 60fps 硬件直出">
-              硬解代理准备中…
-            </span>
-          )}
-          {!effectiveUseGpu && (
-            <span className="save-pill saved" title="VideoToolbox 原画硬件解码直出（零 PNG 编码开销）">
-              ⚡ 硬件直出 · 原画 {timeline.fps}fps
+            <span className="save-pill saving" title="正在将视频无损重封装为 Apple 硬解 faststart 格式">
+              硬解准备中…
             </span>
           )}
           {videoDiag && (
@@ -1144,13 +1160,9 @@ export const PreviewStage = memo(function PreviewStage({
               {videoDiag}
             </span>
           )}
-          {effectiveUseGpu && gpuFrame && (
-            <span className="save-pill saved">
-              Rust wgpu ({gpuFrame.backend}) · {gpuFrame.width}×{gpuFrame.height} ·{" "}
-              {gpuFrame.renderMs.toFixed(1)}ms
-            </span>
-          )}
           {gpuError && effectiveUseGpu && <span className="save-pill error">GPU 回退</span>}
+        </span>
+        <div className="header-actions">
           {isTauriRuntime() && effectiveUseGpu && (
             <select
               className="quality-select"
@@ -1158,19 +1170,18 @@ export const PreviewStage = memo(function PreviewStage({
               onChange={(e) => setPreviewQuality(e.target.value as "1080p" | "720p" | "540p")}
               title="切换 Rust wgpu 逐帧合成画质"
             >
-              <option value="1080p">1080p 高清</option>
-              <option value="720p">720p 流畅</option>
-              <option value="540p">540p 极速</option>
+              <option value="1080p">1080p</option>
+              <option value="720p">720p</option>
+              <option value="540p">540p</option>
             </select>
           )}
           {isTauriRuntime() && onToggleEditProxies && (
             <button
-              className={`btn-xs ${useEditProxies ? "active" : ""}`}
+              className={`btn-pill ${useEditProxies ? "active" : ""}`}
               onClick={onToggleEditProxies}
-              title="剪辑代理：为 4K / HEVC / ProRes 等素材生成 720p 短 GOP 代理，拖动播放头与倒放更流畅（导出始终使用原片）"
+              title="剪辑代理：为 4K / HEVC 等素材生成 720p 短 GOP 代理，拖动与倒放更流畅（导出始终使用原片）"
             >
-              {useEditProxies ? "代理 开" : "代理 关"}
-              {pendingProxyCount > 0 ? ` · 生成中 ${pendingProxyCount}` : ""}
+              代理{pendingProxyCount > 0 ? ` (${pendingProxyCount})` : ""}
             </button>
           )}
           {isTauriRuntime() && onChangeProxyMode && useEditProxies && (
@@ -1182,18 +1193,19 @@ export const PreviewStage = memo(function PreviewStage({
             >
               {PROXY_MODES.map((m) => (
                 <option key={m.value} value={m.value} title={m.hint}>
-                  代理：{m.label}
+                  {m.label}
                 </option>
               ))}
             </select>
           )}
           {isTauriRuntime() && (
             <button
-              className={`btn-xs ${useGpuEngine ? "active" : ""}`}
+              className={`btn-pill ${useGpuEngine ? "active" : ""}`}
               onClick={() => setUseGpuEngine((v) => !v)}
-              title="切换 硬件直出（1080p 60fps 流畅播放） / Rust wgpu 逐帧精绘（像素级校验）"
+              title="切换 硬件直出（60fps 流畅播放） / Rust wgpu 逐帧精绘（像素级校验）"
             >
-              {useGpuEngine ? "🎨 wgpu 精绘" : "⚡ 硬件直出"}
+              <IconGpu size={12} />
+              <span>{useGpuEngine ? "wgpu" : "精绘"}</span>
             </button>
           )}
         </div>
@@ -1380,50 +1392,53 @@ export const PreviewStage = memo(function PreviewStage({
       </div>
 
       <div className="transport-bar">
+        <div className="timecode-readout">
+          <strong className="mono timecode-cur">{formatTimecode(playheadFrame, timeline.fps)}</strong>
+          <span className="mono timecode-total">/ {formatTimecode(endFrame, timeline.fps)}</span>
+        </div>
+
         <div className="transport-controls">
-          <button className="btn-xs" onClick={() => onSeekFrame(0)} title="回到起点">
-            ⏮
+          <button className="btn-icon" onClick={() => onSeekFrame(0)} title="回到起点 (Home)" aria-label="回到起点">
+            <IconSkipStart size={14} />
           </button>
           <button
-            className="btn-xs"
+            className="btn-icon"
             onClick={() => onSeekFrame(Math.max(0, playheadFrame - 1))}
             title="上一帧 (←)"
+            aria-label="上一帧"
           >
-            ◀
+            <IconStepBack size={15} />
           </button>
           <button
-            className="btn-xs primary"
+            className={`btn-play-main ${isPlaying ? "playing" : ""}`}
             onClick={() => {
               unlockVideoAndAudio();
               onTogglePlay();
             }}
             title="播放 / 暂停 (Space)"
+            aria-label={isPlaying ? "暂停" : "播放"}
           >
-            {isPlaying ? "⏸ 暂停" : "▶ 播放"}
+            {isPlaying ? <IconPause size={14} /> : <IconPlay size={14} />}
           </button>
-          {isPlaying && playbackSpeed !== 1 && (
-            <span className="save-pill saving mono">
-              {playbackSpeed > 0 ? `${playbackSpeed}x ▶` : `${playbackSpeed}x ◀`}
-            </span>
-          )}
           <button
-            className="btn-xs"
+            className="btn-icon"
             onClick={() => onSeekFrame(playheadFrame + 1)}
             title="下一帧 (→)"
+            aria-label="下一帧"
           >
-            ▶
+            <IconStepForward size={15} />
           </button>
-        </div>
-
-        <div className="timecode-readout">
-          <strong className="mono">{formatTimecode(playheadFrame, timeline.fps)}</strong>
-          <span className="mono muted">/ {formatTimecode(endFrame, timeline.fps)}</span>
+          {isPlaying && playbackSpeed !== 1 && (
+            <span className="speed-pill mono">
+              {playbackSpeed}×
+            </span>
+          )}
         </div>
 
         <div className="transport-right">
           <div className="preview-volume-ctrl">
             <button
-              className={`btn-xs ${masterMuted || masterVolume === 0 ? "danger" : ""}`}
+              className={`btn-icon ${masterMuted || masterVolume === 0 ? "danger-icon" : ""}`}
               onClick={() => {
                 unlockVideoAndAudio();
                 setMasterMuted((m) => !m);
@@ -1431,7 +1446,7 @@ export const PreviewStage = memo(function PreviewStage({
               title={masterMuted ? "取消预览静音" : "静音预览"}
               aria-label={masterMuted ? "已静音" : "声音开启"}
             >
-              {masterMuted || masterVolume === 0 ? "静音" : "声音"}
+              {masterMuted || masterVolume === 0 ? <IconVolumeMute size={15} /> : <IconVolume size={15} />}
             </button>
             <input
               type="range"
@@ -1451,11 +1466,11 @@ export const PreviewStage = memo(function PreviewStage({
             {audioStatus.blocked && (
               <button
                 type="button"
-                className="btn-xs primary"
+                className="btn-pill active"
                 onClick={unlockVideoAndAudio}
                 title="WebView 自动播放策略拦截了声音，点击立即解锁"
               >
-                🔊 解锁声音
+                解锁声音
               </button>
             )}
             {audioStatus.lastError && (
@@ -1463,9 +1478,6 @@ export const PreviewStage = memo(function PreviewStage({
                 音频异常
               </span>
             )}
-          </div>
-          <div className="active-layer-count muted">
-            活跃层：{effectiveUseGpu && gpuFrame ? gpuFrame.activeLayers : activeItems.length}
           </div>
         </div>
       </div>
