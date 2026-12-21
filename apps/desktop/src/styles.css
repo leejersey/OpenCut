@@ -3026,3 +3026,8 @@ body,
 .clip-block.sequence .clip-label::before {
   content: "▣ ";
 }
+/* 菜单项多时不超出窗口：超高时内部滚动 */
+.ctx-menu {
+  max-height: calc(100vh - 16px);
+  overflow-y: auto;
+}

@@ -391,6 +391,9 @@ export const TimelinePanel = memo(function TimelinePanel({
   const [kfDrag, setKfDrag] = useState<{ itemId: string; frames: Set<number>; delta: number } | null>(null);
   // 选中的关键帧（⇧ / ⌘ 点击加选），键为 `片段ID:帧`
   const [kfSel, setKfSel] = useState<Set<string>>(new Set());
+  // 右键菜单限制在窗口内：时间轴在窗口底部，菜单向下展开会被截掉，量出实际尺寸后上移 / 左移
+  const ctxMenuRef = useRef<HTMLDivElement | null>(null);
+  const [ctxMenuPos, setCtxMenuPos] = useState<{ x: number; y: number } | null>(null);
 
   const tracksContainerRef = useRef<HTMLDivElement | null>(null);
   const trackHeadersRef = useRef<HTMLDivElement | null>(null);
@@ -512,6 +515,25 @@ export const TimelinePanel = memo(function TimelinePanel({
     }
     return map;
   }, [timeline.items]);
+
+  useLayoutEffect(() => {
+    if (!contextMenu) {
+      setCtxMenuPos(null);
+      return;
+    }
+    const el = ctxMenuRef.current;
+    if (!el) return;
+    const margin = 8;
+    const { width, height } = el.getBoundingClientRect();
+    let x = contextMenu.x;
+    let y = contextMenu.y;
+    if (x + width > window.innerWidth - margin) x = Math.max(margin, window.innerWidth - width - margin);
+    if (y + height > window.innerHeight - margin) {
+      // 优先翻到点击位置上方，放不下就贴着窗口底部
+      y = contextMenu.y - height >= margin ? contextMenu.y - height : Math.max(margin, window.innerHeight - height - margin);
+    }
+    setCtxMenuPos((prev) => (prev && prev.x === x && prev.y === y ? prev : { x, y }));
+  }, [contextMenu]);
 
   // 关闭右键菜单
   useEffect(() => {
@@ -1916,7 +1938,8 @@ export const TimelinePanel = memo(function TimelinePanel({
       {contextMenu && (
         <div
           className="ctx-menu"
-          style={{ left: `${contextMenu.x}px`, top: `${contextMenu.y}px` }}
+          ref={ctxMenuRef}
+          style={{ left: `${ctxMenuPos?.x ?? contextMenu.x}px`, top: `${ctxMenuPos?.y ?? contextMenu.y}px` }}
           onPointerDown={(e) => e.stopPropagation()}
         >
           {contextMenu.kind === "clip" ? (
