@@ -34,6 +34,14 @@ export const IconRedo = (p: IconProps) => (
   </svg>
 );
 
+export const IconHistory = (p: IconProps) => (
+  <svg {...base(p.size ?? 14, p)}>
+    <path d="M3 12a9 9 0 1 0 3-6.7" />
+    <path d="M3 4v4h4" />
+    <path d="M12 7.5V12l3 2" />
+  </svg>
+);
+
 export const IconKeyboard = (p: IconProps) => (
   <svg {...base(p.size ?? 14, p)}>
     <rect x="2" y="5" width="20" height="14" rx="2.5" />

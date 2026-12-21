@@ -100,6 +100,8 @@ pub fn discard(project_id: &str) -> bool {
 /// 把草稿一次性写回数据库：以开启会话时的 revision 做 CAS，期间工程被改过则拒绝覆盖
 pub fn commit(store: &ProjectStore, project_id: &str) -> Result<ProjectDoc, String> {
     let session = get(project_id).ok_or_else(|| "当前没有待提交的草稿".to_string())?;
+    // 批准 AI 草稿前先存一个版本，随时可以回到 AI 修改之前
+    let _ = store.create_snapshot(project_id, "tool", Some("批准 AI 草稿"), 0);
     let saved = store
         .save_project(session.doc.clone(), Some(session.base_revision))
         .map_err(|e| {

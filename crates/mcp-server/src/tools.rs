@@ -654,6 +654,8 @@ fn save_and_notify(state: &McpServerState, doc: ProjectDoc, expected_rev: u64) -
         let _ = state.change_tx.send(format!("draft:{project_id}"));
         return Ok(doc);
     }
+    // 工具（Agent / 逐字稿剪辑等）改工程前先存一个版本，20 秒内的连续修改只存一次
+    let _ = state.store.create_snapshot(&project_id, "tool", Some(tool.as_str()), 20);
     let saved = state
         .store
         .save_project(doc, Some(expected_rev))

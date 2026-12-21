@@ -21,7 +21,7 @@ use opencut_media_io::{
     check_paths_exist, file_fingerprint, find_relink_candidates, RelinkReport, RelinkTarget,
 };
 use opencut_pal::{current_hw_codec, current_platform, AppPaths, HardwareProfile};
-use opencut_storage::ProjectStore;
+use opencut_storage::{ProjectStore, SnapshotInfo};
 use serde::Serialize;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -523,6 +523,53 @@ async fn reverse_clip(
     .map_err(|e| format!("倒放任务异常: {e}"))?
 }
 
+/// 工程历史版本列表（新到旧）
+#[tauri::command]
+async fn list_snapshots(state: State<'_, AppState>, project_id: String) -> Result<Vec<SnapshotInfo>, String> {
+    let store = Arc::clone(&state.store);
+    tokio::task::spawn_blocking(move || store.list_snapshots(&project_id).map_err(|e| e.to_string()))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+/// 手动存一个版本（存的是已保存的状态，前端调用前先落盘）
+#[tauri::command]
+async fn create_snapshot(state: State<'_, AppState>, project_id: String, label: Option<String>) -> Result<Option<i64>, String> {
+    let store = Arc::clone(&state.store);
+    tokio::task::spawn_blocking(move || {
+        store
+            .create_snapshot(&project_id, "manual", label.as_deref().filter(|l| !l.trim().is_empty()), 0)
+            .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+/// 恢复到某个版本（先自动存下当前状态），返回恢复后的工程
+#[tauri::command]
+async fn restore_snapshot(state: State<'_, AppState>, snapshot_id: i64) -> Result<ProjectDoc, String> {
+    let store = Arc::clone(&state.store);
+    tokio::task::spawn_blocking(move || store.restore_snapshot(snapshot_id).map_err(|e| e.to_string()))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn rename_snapshot(state: State<'_, AppState>, snapshot_id: i64, label: String) -> Result<(), String> {
+    let store = Arc::clone(&state.store);
+    tokio::task::spawn_blocking(move || store.rename_snapshot(snapshot_id, &label).map_err(|e| e.to_string()))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn delete_snapshot(state: State<'_, AppState>, snapshot_id: i64) -> Result<bool, String> {
+    let store = Arc::clone(&state.store);
+    tokio::task::spawn_blocking(move || store.delete_snapshot(snapshot_id).map_err(|e| e.to_string()))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
 /// 前端未捕获异常写进日志（发布版看不到控制台）
 #[tauri::command]
 fn report_frontend_error(message: String) {
@@ -900,6 +947,11 @@ pub fn run() {
             report_frontend_error,
             extract_still_frame,
             reverse_clip,
+            list_snapshots,
+            create_snapshot,
+            restore_snapshot,
+            rename_snapshot,
+            delete_snapshot,
             find_relink_candidates_in,
             probe_relink_file,
             get_edit_proxy_statuses,

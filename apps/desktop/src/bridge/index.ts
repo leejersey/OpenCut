@@ -1,6 +1,7 @@
 import { convertFileSrc, invoke } from "@tauri-apps/api/core";
 import { open, save } from "@tauri-apps/plugin-dialog";
 import type { ProxyStatus } from "../editor/proxies";
+import type { SnapshotInfo } from "../editor/versions";
 import {
   createLocalProjectDoc,
   type MediaAsset,
@@ -560,6 +561,31 @@ export const desktopBridge = {
     targets: Array<{ assetId: string; name: string; kind: string; durationSec: number | null; fingerprint: string | null }>
   ): Promise<{ matches: Array<{ assetId: string; path: string; method: string }>; scannedFiles: number; truncated: boolean }> {
     return invoke("find_relink_candidates_in", { folder, targets });
+  },
+
+  async listSnapshots(projectId: string): Promise<SnapshotInfo[]> {
+    if (!isTauriRuntime()) return [];
+    return invoke<SnapshotInfo[]>("list_snapshots", { projectId });
+  },
+
+  async createSnapshot(projectId: string, label?: string): Promise<number | null> {
+    if (!isTauriRuntime()) return null;
+    return invoke<number | null>("create_snapshot", { projectId, label: label ?? null });
+  },
+
+  async restoreSnapshot(snapshotId: number): Promise<ProjectDoc | null> {
+    if (!isTauriRuntime()) return null;
+    return invoke<ProjectDoc>("restore_snapshot", { snapshotId });
+  },
+
+  async renameSnapshot(snapshotId: number, label: string): Promise<void> {
+    if (!isTauriRuntime()) return;
+    await invoke("rename_snapshot", { snapshotId, label });
+  },
+
+  async deleteSnapshot(snapshotId: number): Promise<void> {
+    if (!isTauriRuntime()) return;
+    await invoke("delete_snapshot", { snapshotId });
   },
 
   /** 倒放：生成原素材某段的倒序文件，返回路径（进度通过 reverse-progress 事件推送） */

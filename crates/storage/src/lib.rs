@@ -20,6 +20,26 @@ pub enum StorageError {
 
 pub type StorageResult<T> = Result<T, StorageError>;
 
+/// 自动版本间隔：距离上一个版本超过这么久，保存前先把旧状态存成版本
+pub const AUTO_SNAPSHOT_INTERVAL_SECS: i64 = 5 * 60;
+/// 每个工程保留的自动 / AI 版本数（手动版本不自动删除）
+pub const MAX_AUTO_SNAPSHOTS: usize = 60;
+
+/// 工程历史版本（列表用，不含完整文档）
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SnapshotInfo {
+    pub id: i64,
+    pub project_id: String,
+    pub created_at: String,
+    pub revision: u64,
+    /// auto | manual | ai | before-restore
+    pub reason: String,
+    pub label: Option<String>,
+    pub duration_sec: f64,
+    pub item_count: usize,
+}
+
 pub struct ProjectStore {
     conn: Mutex<Connection>,
 }
@@ -51,6 +71,18 @@ impl ProjectStore {
                 k TEXT PRIMARY KEY,
                 v TEXT NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS snapshots (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                project_id TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                revision INTEGER NOT NULL,
+                reason TEXT NOT NULL,
+                label TEXT,
+                duration_sec REAL NOT NULL DEFAULT 0,
+                item_count INTEGER NOT NULL DEFAULT 0,
+                doc_json TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_snapshots_project ON snapshots(project_id, id);
             "#,
         )?;
         Ok(Self {
@@ -82,6 +114,23 @@ impl ProjectStore {
         if let (Some(expected), Some(actual)) = (expected_revision, current_rev) {
             if expected != actual {
                 return Err(StorageError::RevisionConflict { expected, actual });
+            }
+        }
+
+        // 自动版本：距离上一个版本超过间隔时，先把即将被覆盖的旧状态存成版本
+        if current_rev.is_some() {
+            let last: Option<String> = conn
+                .query_row(
+                    "SELECT created_at FROM snapshots WHERE project_id = ?1 ORDER BY id DESC LIMIT 1",
+                    params![&doc.id],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            let due = last
+                .and_then(|t| chrono::DateTime::parse_from_rfc3339(&t).ok())
+                .is_none_or(|t| (chrono::Utc::now() - t.with_timezone(&chrono::Utc)).num_seconds() >= AUTO_SNAPSHOT_INTERVAL_SECS);
+            if due {
+                Self::snapshot_stored(&conn, &doc.id, "auto", None)?;
             }
         }
 
@@ -120,24 +169,24 @@ impl ProjectStore {
 
     pub fn list_projects(&self) -> StorageResult<Vec<ProjectSummary>> {
         let conn = self.conn.lock().expect("storage mutex poisoned");
+        // 用 SQLite 的 JSON 函数直接取数量：不在 Rust 里反序列化每个工程的完整文档（每次保存后都会调用）
         let mut stmt = conn.prepare(
-            "SELECT doc_json FROM projects ORDER BY updated_at DESC",
+            "SELECT id, name, revision, updated_at,
+                    COALESCE(json_array_length(doc_json, '$.timelines'), 0),
+                    COALESCE(json_array_length(doc_json, '$.assets'), 0)
+             FROM projects ORDER BY updated_at DESC",
         )?;
-        let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
-        let mut out = Vec::new();
-        for r in rows {
-            let raw = r?;
-            let doc: ProjectDoc = serde_json::from_str(&raw)?;
-            out.push(ProjectSummary {
-                id: doc.id,
-                name: doc.name,
-                revision: doc.revision,
-                updated_at: doc.updated_at,
-                timeline_count: doc.timelines.len(),
-                asset_count: doc.assets.len(),
-            });
-        }
-        Ok(out)
+        let rows = stmt.query_map([], |row| {
+            Ok(ProjectSummary {
+                id: row.get(0)?,
+                name: row.get(1)?,
+                revision: row.get(2)?,
+                updated_at: row.get(3)?,
+                timeline_count: row.get::<_, i64>(4)? as usize,
+                asset_count: row.get::<_, i64>(5)? as usize,
+            })
+        })?;
+        Ok(rows.collect::<Result<Vec<_>, _>>()?)
     }
 
     pub fn rename_project(&self, id: &str, new_name: impl Into<String>) -> StorageResult<ProjectDoc> {
@@ -164,8 +213,128 @@ impl ProjectStore {
 
     pub fn delete_project(&self, id: &str) -> StorageResult<bool> {
         let conn = self.conn.lock().expect("storage mutex poisoned");
+        conn.execute("DELETE FROM snapshots WHERE project_id = ?1", params![id])?;
         let affected = conn.execute("DELETE FROM projects WHERE id = ?1", params![id])?;
         Ok(affected > 0)
+    }
+
+    /// 把库里当前保存的工程状态存成一个版本（调用方已持锁）；返回版本 ID（工程不存在时 None）
+    fn snapshot_stored(conn: &Connection, project_id: &str, reason: &str, label: Option<&str>) -> StorageResult<Option<i64>> {
+        let raw: Option<(String, u64)> = conn
+            .query_row(
+                "SELECT doc_json, revision FROM projects WHERE id = ?1",
+                params![project_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        let Some((doc_json, revision)) = raw else { return Ok(None) };
+        let doc: ProjectDoc = serde_json::from_str(&doc_json)?;
+        let (duration_sec, item_count) = doc
+            .timelines
+            .iter()
+            .find(|t| t.id == doc.active_timeline_id)
+            .map(|t| {
+                let end = t.items.iter().map(|i| i.start_frame + i.duration_in_frames).max().unwrap_or(0);
+                (end as f64 / t.fps.max(1) as f64, t.items.len())
+            })
+            .unwrap_or((0.0, 0));
+        conn.execute(
+            "INSERT INTO snapshots (project_id, created_at, revision, reason, label, duration_sec, item_count, doc_json)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![project_id, chrono::Utc::now().to_rfc3339(), revision, reason, label, duration_sec, item_count as i64, doc_json],
+        )?;
+        let id = conn.last_insert_rowid();
+        // 只保留最近 MAX_AUTO_SNAPSHOTS 个非手动版本
+        conn.execute(
+            "DELETE FROM snapshots WHERE project_id = ?1 AND reason != 'manual' AND id NOT IN (
+                SELECT id FROM snapshots WHERE project_id = ?1 AND reason != 'manual' ORDER BY id DESC LIMIT ?2)",
+            params![project_id, MAX_AUTO_SNAPSHOTS as i64],
+        )?;
+        Ok(Some(id))
+    }
+
+    /// 存一个版本（当前保存的状态）。`min_gap_secs` > 0 时，距离上一个同原因版本太近则跳过（返回 None）
+    pub fn create_snapshot(
+        &self,
+        project_id: &str,
+        reason: &str,
+        label: Option<&str>,
+        min_gap_secs: i64,
+    ) -> StorageResult<Option<i64>> {
+        let conn = self.conn.lock().expect("storage mutex poisoned");
+        if min_gap_secs > 0 {
+            let last: Option<String> = conn
+                .query_row(
+                    "SELECT created_at FROM snapshots WHERE project_id = ?1 AND reason = ?2 ORDER BY id DESC LIMIT 1",
+                    params![project_id, reason],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            let recent = last
+                .and_then(|t| chrono::DateTime::parse_from_rfc3339(&t).ok())
+                .is_some_and(|t| (chrono::Utc::now() - t.with_timezone(&chrono::Utc)).num_seconds() < min_gap_secs);
+            if recent {
+                return Ok(None);
+            }
+        }
+        Self::snapshot_stored(&conn, project_id, reason, label)
+    }
+
+    pub fn list_snapshots(&self, project_id: &str) -> StorageResult<Vec<SnapshotInfo>> {
+        let conn = self.conn.lock().expect("storage mutex poisoned");
+        let mut stmt = conn.prepare(
+            "SELECT id, project_id, created_at, revision, reason, label, duration_sec, item_count
+             FROM snapshots WHERE project_id = ?1 ORDER BY id DESC",
+        )?;
+        let rows = stmt.query_map(params![project_id], |row| {
+            Ok(SnapshotInfo {
+                id: row.get(0)?,
+                project_id: row.get(1)?,
+                created_at: row.get(2)?,
+                revision: row.get(3)?,
+                reason: row.get(4)?,
+                label: row.get(5)?,
+                duration_sec: row.get(6)?,
+                item_count: row.get::<_, i64>(7)? as usize,
+            })
+        })?;
+        Ok(rows.collect::<Result<Vec<_>, _>>()?)
+    }
+
+    /// 读出某个版本的完整工程
+    pub fn load_snapshot(&self, snapshot_id: i64) -> StorageResult<Option<ProjectDoc>> {
+        let conn = self.conn.lock().expect("storage mutex poisoned");
+        let raw: Option<String> = conn
+            .query_row("SELECT doc_json FROM snapshots WHERE id = ?1", params![snapshot_id], |row| row.get(0))
+            .optional()?;
+        Ok(match raw {
+            Some(s) => Some(serde_json::from_str(&s)?),
+            None => None,
+        })
+    }
+
+    /// 恢复到某个版本：先把当前状态存成「恢复前」版本，再把版本内容写成当前工程（revision 继续递增）
+    pub fn restore_snapshot(&self, snapshot_id: i64) -> StorageResult<ProjectDoc> {
+        let snap = self.load_snapshot(snapshot_id)?.ok_or_else(|| StorageError::NotFound(format!("版本 {snapshot_id}")))?;
+        {
+            let conn = self.conn.lock().expect("storage mutex poisoned");
+            Self::snapshot_stored(&conn, &snap.id, "before-restore", None)?;
+        }
+        self.save_project(snap, None)
+    }
+
+    pub fn rename_snapshot(&self, snapshot_id: i64, label: &str) -> StorageResult<()> {
+        let conn = self.conn.lock().expect("storage mutex poisoned");
+        conn.execute(
+            "UPDATE snapshots SET label = ?2, reason = CASE WHEN reason = 'manual' THEN reason ELSE 'manual' END WHERE id = ?1",
+            params![snapshot_id, label],
+        )?;
+        Ok(())
+    }
+
+    pub fn delete_snapshot(&self, snapshot_id: i64) -> StorageResult<bool> {
+        let conn = self.conn.lock().expect("storage mutex poisoned");
+        Ok(conn.execute("DELETE FROM snapshots WHERE id = ?1", params![snapshot_id])? > 0)
     }
 
     pub fn get_kv(&self, key: &str) -> StorageResult<Option<String>> {
@@ -225,5 +394,53 @@ mod tests {
         );
         store.delete_kv("lastProjectId").expect("del kv");
         assert_eq!(store.get_kv("lastProjectId").expect("get kv after del"), None);
+    }
+
+    #[test]
+    fn snapshots_auto_manual_restore_and_retention() {
+        let store = ProjectStore::open_in_memory().unwrap();
+        let mut doc = store.create_project("版本").unwrap();
+        // 第一次覆盖保存：此前没有任何版本 → 自动存下覆盖前的状态
+        doc.name = "改名一次".into();
+        let doc = store.save_project(doc, None).unwrap();
+        let list = store.list_snapshots(&doc.id).unwrap();
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].reason, "auto");
+        // 5 分钟内再保存不再自动存
+        let mut d2 = doc.clone();
+        d2.name = "改名两次".into();
+        let d2 = store.save_project(d2, None).unwrap();
+        assert_eq!(store.list_snapshots(&doc.id).unwrap().len(), 1);
+
+        // 手动版本 + 同原因最小间隔
+        let manual = store.create_snapshot(&doc.id, "manual", Some("粗剪完成"), 0).unwrap().unwrap();
+        assert!(store.create_snapshot(&doc.id, "ai", None, 20).unwrap().is_some());
+        assert!(store.create_snapshot(&doc.id, "ai", None, 20).unwrap().is_none(), "20 秒内不重复存 AI 版本");
+
+        // 恢复到第一个自动版本（名字还是原名），恢复前的状态也存下
+        let first = store.list_snapshots(&doc.id).unwrap().last().unwrap().id;
+        let restored = store.restore_snapshot(first).unwrap();
+        assert_eq!(restored.name, "版本");
+        assert!(restored.revision > d2.revision, "revision 继续递增");
+        let list = store.list_snapshots(&doc.id).unwrap();
+        assert_eq!(list[0].reason, "before-restore");
+        assert_eq!(store.load_snapshot(list[0].id).unwrap().unwrap().name, "改名两次");
+        assert!(list.iter().any(|s| s.id == manual && s.label.as_deref() == Some("粗剪完成")));
+
+        // 保留上限：大量 AI 版本只留最近 MAX_AUTO_SNAPSHOTS 个，手动版本保留
+        for _ in 0..(MAX_AUTO_SNAPSHOTS + 10) {
+            store.create_snapshot(&doc.id, "ai", None, 0).unwrap();
+        }
+        let list = store.list_snapshots(&doc.id).unwrap();
+        assert_eq!(list.iter().filter(|s| s.reason != "manual").count(), MAX_AUTO_SNAPSHOTS);
+        assert!(list.iter().any(|s| s.id == manual));
+
+        // 列表摘要不依赖反序列化完整文档
+        let projects = store.list_projects().unwrap();
+        assert_eq!(projects[0].timeline_count, 1);
+
+        // 删除工程连带删除版本
+        assert!(store.delete_project(&doc.id).unwrap());
+        assert!(store.list_snapshots(&doc.id).unwrap().is_empty());
     }
 }

@@ -17,6 +17,7 @@ import {
 import { AgentPanel } from "./components/AgentPanel";
 import {
   IconExport,
+  IconHistory,
   IconKeyboard,
   IconMore,
   IconPlus,
@@ -41,6 +42,8 @@ import { createPlayheadStore, WithPlayhead } from "./editor/playheadStore";
 import { waveformBucketsFor, type WaveformData } from "./editor/timelineView";
 import type { TranscriptEditPayload, TranscriptView } from "./editor/transcriptView";
 import { playbackDiag } from "./editor/playbackDiag";
+import { relativeTime, snapshotTitle } from "./editor/versions";
+import { VersionsModal } from "./components/VersionsModal";
 import {
   durationMismatchSec,
   localAssetPath,
@@ -144,6 +147,7 @@ export function App() {
     kind: "in" | "out" | "fit";
   } | null>(null);
   const [showShortcutsModal, setShowShortcutsModal] = useState(false);
+  const [showVersions, setShowVersions] = useState(false);
   const [showProjectMenu, setShowProjectMenu] = useState(false);
   const [layoutSizes, setLayoutSizes] = useState(() => {
     try {
@@ -1797,6 +1801,14 @@ export function App() {
           )}
           <button
             className="btn-icon"
+            onClick={() => setShowVersions(true)}
+            title="历史版本：自动 / 手动保存的工程版本，可恢复"
+            aria-label="历史版本"
+          >
+            <IconHistory size={15} />
+          </button>
+          <button
+            className="btn-icon"
             onClick={() => setShowShortcutsModal(true)}
             title="快捷键一览（剪映专业版布局）"
             aria-label="快捷键"
@@ -2197,6 +2209,31 @@ export function App() {
           </span>
           <strong>{draggingAsset.asset.name}</strong>
         </div>
+      )}
+
+      {showVersions && (
+        <VersionsModal
+          projectId={doc.id}
+          list={(id) => desktopBridge.listSnapshots(id)}
+          create={async (label) => {
+            await flushSaveNow();
+            await desktopBridge.createSnapshot(doc.id, label);
+            setStatusMessage(label ? `已存版本「${label}」` : "已存一个版本");
+          }}
+          restore={async (s) => {
+            await flushSaveNow();
+            const restored = await desktopBridge.restoreSnapshot(s.id);
+            if (!restored) return;
+            lastSavedRevisionRef.current = restored.revision;
+            lastSavedDocRef.current = restored;
+            dispatch({ type: "doc.applyExternal", doc: restored });
+            setShowVersions(false);
+            setStatusMessage(`已恢复到「${snapshotTitle(s)}」（${relativeTime(s.createdAt)}），⌘Z 可撤回`);
+          }}
+          rename={(id, label) => desktopBridge.renameSnapshot(id, label)}
+          remove={(id) => desktopBridge.deleteSnapshot(id)}
+          onClose={() => setShowVersions(false)}
+        />
       )}
 
       {showShortcutsModal && (
