@@ -807,9 +807,14 @@ pub(crate) const AGENT_RULES: &str = "【核心 AI 剪辑规范（对齐 OpenCha
            - 下刀规则：只在停顿处下刀、优先整句整短语删除；不删与前后字连读的词；重拍只留最后完整的一遍，不拼接两遍；保留新句前的换气；\n\
            - 语义删口误、去重拍、提炼高光或调语序，直接在 `timeline.md` 中用 `~~删词/删行~~` 或调整 `[sN]` 行顺序，再调用 `apply_script` 原子重建多段并自动同步 C1 字幕（严禁手算浮点秒数乱切，严禁编造/改写原台词）。\n\
         2. 字幕校对/同步用 `read_captions` / `edit_captions`；定位口播锚点贴 B-Roll 或文字卡用 `find_transcript`。\n\
-        3. 【改完必自查再汇报】：完成剪辑后，必须调用 `validate_timeline` 确认零黑缝、零重叠、字幕对齐，并检查 `audioCutStats` 切点声音质量（`CUT_IN_SPEECH` → 调 `refine_cuts`；`CUT_IN_CONNECTED_SPEECH` → 把删除扩展到完整短语再 `apply_script`；`CUT_PAUSE_TOO_SHORT` → 放宽停顿），并调用 `view_timeline_frames({\"cuts\": true})` 抽检切点画面（结果分页时按 cutOffset 继续，直到覆盖全部切点）；若有阻断问题先修再汇报。\n\
+        3. 【改完必自查再汇报】完成修改后按顺序自查，最多 3 轮，问题清零（或只剩需要用户决定的）再汇报：\n\
+           ① `validate_timeline`：blocker 必须修，warn 应修，info 视情况；\n\
+           ② 机械问题（BLACK_GAP / TINY_CLIP / AV_OUT_OF_SYNC / KEYFRAME_OUT_OF_RANGE / AUDIO_AFTER_VIDEO_END / OVERLAY_AFTER_VIDEO_END）直接调 `fix_timeline_issues`；\n\
+           ③ 需要判断的问题按问题码修：`CUT_IN_SPEECH` → `refine_cuts`；`CUT_IN_CONNECTED_SPEECH` → 把删除扩展到完整短语再 `apply_script`；`CUT_PAUSE_TOO_SHORT` → 放宽停顿；`AUDIO_CLIPPING` → 降低该处音量 / 给背景音乐开闪避 / `normalize_loudness`；`TRACK_OVERLAP`、`INVISIBLE_CLIP`、`OFF_CANVAS`、`CROP_TOO_MUCH` 等 → `update_clip` / `set_keyframes` 调整；\n\
+           ④ 看图验收：有口播剪辑时 `view_timeline_frames({\"cuts\": true})` 抽检切点（按 cutOffset 翻页直到覆盖全部）；做过画面类修改（变速、动画、定格、倒放、裁剪、复合片段、加 B-Roll / 文字）时 `view_timeline_frames({\"changes\": true})` 看改动处（按 remaining 继续直到看完），检查黑屏、画面跑出画布或被裁坏、动画方向幅度、文字被挡或越界；发现问题修复后用 includeReviewed=true 复查；\n\
+           ⑤ 修复后重新 `validate_timeline` 确认。\n\
         4. 画面创意剪辑：变速 / 慢动作 / 子弹时间用 `set_speed`（rate 匀速或 curve 曲线预设，自动顺延后续内容）；淡入淡出以外的动画（位移、缩放、旋转、透明度、调色、音量渐变）用 `set_keyframes`，镜头推拉优先 `apply_zoom`；结尾或强调瞬间定格用 `freeze_frame`；倒放用 `reverse_clip`；裁边 / 画中画裁剪用 `update_clip` 的 cropLeft/Top/Right/Bottom；需要对一组片段整体加动画 / 调色 / 变速时先 `pack_compound` 再对复合片段操作。时间轴改变时长后要重新 `read_timeline` 取最新帧号。\n\
-        5. 【用户友好汇报】：用简洁中文说明删改了哪些具体口播内容、时长变化与自查结果，不要向用户展示 `[s3]`、`clip_xxx` 等内部 ID。\n";
+        5. 【用户友好汇报】：用简洁中文说明做了哪些修改（删改的口播内容、画面效果）、时长变化，以及自查结果（查了什么、发现并修好了什么、还有哪些需要用户确认），不要向用户展示 `[s3]`、`clip_xxx` 等内部 ID 或问题码。\n";
 
 /// 本轮上下文：已加载的技能、本工程最近对话与用户需求
 pub(crate) fn agent_turn_context(state: &McpServerState, req: &ExternalAgentTurnRequest) -> String {
@@ -944,6 +949,8 @@ async fn run_external_agent_turn_inner(
 ) -> Result<ExternalAgentTurnResponse, String> {
     // 锁定 MCP 目标工程为当前打开的工程
     *state.active_project_id.lock().expect("active lock") = Some(req.project_id.clone());
+    // 新一轮对话：改动记录从零开始（改完看图验收只看本轮改动）
+    crate::inspect::clear_changes(&req.project_id);
 
     let info = state.connection_info();
     let workdir = home_dir().join(".opencut/agent-workdir");
@@ -1200,6 +1207,7 @@ mod tests {
         assert!(AGENT_RULES.contains("\n1. 口播粗剪"), "续行后不应残留缩进空格");
         assert!(AGENT_RULES.contains("view_timeline_frames({\"cuts\": true})"));
         assert!(!AGENT_RULES.contains("{{"));
-        assert!(AGENT_RULES.ends_with("内部 ID。\n"));
+        assert!(AGENT_RULES.ends_with("内部 ID 或问题码。\n"));
+        assert!(AGENT_RULES.contains("fix_timeline_issues") && AGENT_RULES.contains("\"changes\": true"));
     }
 }

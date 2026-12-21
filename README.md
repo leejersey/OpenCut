@@ -30,7 +30,7 @@
 | **GPU 合成与导出** | Rust `wgpu` (Metal) + `cosmic-text` + FFmpeg | 多轨 2D 仿射变换、调色、`.cube` 3D LUT、双输入转场、字幕光栅化与硬编 MP4 导出 |
 | **音频混音** | `opencut-audio-engine` (48kHz / f32 / Stereo) | 多轨混音、淡入淡出包络、跳剪等功率交叉淡化、自动闪避、EBU R128 响度标准化、倍速重采样 |
 | **ASR 语音识别** | 本地 `whisper.cpp` (Metal + Silero VAD) / 云端 OpenAI 兼容 API | 支持本地离线与云端（硅基流动 SenseVoice / Groq / OpenAI）双引擎转写与逐字稿持久化 |
-| **AI Agent & MCP** | 内置 Agent（Anthropic / OpenAI 兼容 API Key）+ 内嵌 `axum` MCP Server + Codex / Antigravity (`agy`) | Streamable HTTP (`5199` + Bearer Token)、50 个剪辑/视觉/ASR 工具、草稿会话审批与 `⌘Z` 撤回 |
+| **AI Agent & MCP** | 内置 Agent（Anthropic / OpenAI 兼容 API Key）+ 内嵌 `axum` MCP Server + Codex / Antigravity (`agy`) | Streamable HTTP (`5199` + Bearer Token)、51 个剪辑/视觉/ASR 工具、草稿会话审批与 `⌘Z` 撤回 |
 | **工程存储** | `rusqlite` (SQLite bundled + WAL + CAS 乐观锁) | 多工程单一事实源、自动保存、ASR 逐字稿与配置持久化 |
 
 ---
@@ -107,21 +107,22 @@
   - Codex 调用采用 `--ignore-user-config --ignore-rules --ephemeral --dangerously-bypass-approvals-and-sandbox` 隔离模式，跳过用户全局其他无关 MCP 与代码仓扫描，仅精准直连 OpenCut 本地 MCP；
   - 发送指令前强制将未落盘编辑写入 SQLite；执行中展示实时耗时状态条与 **■ 停止** 按钮；
   - 外部 AI 通过 MCP 修改时间轴后实时广播 `project-updated` 刷新桌面端，并**自动压入 `⌘Z` 撤销栈**，不满意可一键撤回。
-- **内嵌 `axum` MCP Server（50 个工具）**：
+- **内嵌 `axum` MCP Server（51 个工具）**：
   - 端口亲和 `5199` + `0600` Bearer Token 鉴权，同步提供 `occ mcp` stdio ↔ HTTP 桥接。
 
 | 分类 | MCP 工具 |
 | :--- | :--- |
 | 工程与状态 | `opencut_status`、`list_projects`、`create_project`、`target_project`、`read_project`、`read_timeline` |
 | 媒体与剪辑 | `import_local_media`、`add_clip`、`split_clip`、`update_clip`、`remove_clip`、`ripple_delete_clip`、`add_marker` |
-| ASR 与逐字稿剪辑 | `transcribe_asset_local`、`read_transcript`、`apply_transcript_cuts`、`read_script`、`apply_script`、`clean_script`、`find_transcript`、`refine_cuts`、`validate_timeline` |
+| ASR 与逐字稿剪辑 | `transcribe_asset_local`、`read_transcript`、`apply_transcript_cuts`、`read_script`、`apply_script`、`clean_script`、`find_transcript`、`refine_cuts` |
 | 字幕 | `read_captions`、`edit_captions`、`set_caption_style`、`auto_place_captions` |
 | 包装与声音 | `set_transition`、`apply_zoom`、`reframe_timeline`、`normalize_loudness`、`add_background_music`、`set_track_ducking` |
 | 画面创意 | `set_speed`（匀速 / 8 种曲线变速 / 自定义曲线，自动顺延）、`set_keyframes`（位移 / 缩放 / 旋转 / 透明度 / 调色 / 音量动画）、`freeze_frame`、`reverse_clip`、`pack_compound` / `unpack_compound`；`update_clip` 支持四边裁剪 |
 | 分离音频与 J/L | `detach_audio`、`reattach_audio`、`jl_cut`（可按秒数定位切点） |
 | 说话人与高光 | `diarize_speakers`、`find_highlights`、`create_highlight_timeline` |
 | 草稿会话 | `begin_edit_session`、`review_edit_session`、`commit_edit_session`、`discard_edit_session` |
-| 视觉与技能 | `view_timeline_frames`（Rust `wgpu` 渲染 PNG 供多模态看图验收）、`load_skill` |
+| 改完自查 | `validate_timeline`（结构 / 声音 / 画面规则质检 + 混音爆音扫描）、`fix_timeline_issues`（机械问题一键修复）、`view_timeline_frames`（Rust `wgpu` 渲染：指定帧 / 全部切点 / 本轮改动处拼图，供多模态看图验收） |
+| 技能 | `load_skill` |
 
 ---
 
@@ -193,6 +194,6 @@ OPENCUT_PLAYBACK_DIAG=30 OPENCUT_DIAG_EXIT=1 ./target/release/opencut-desktop
 
 ## 路线图与开源协议
 
-- 当前主线：先把剪辑器基本功做扎实。已完成核心剪辑清单、已知遗留、常用功能（变速 / 裁剪 / 定格 / 倒放 / 电平表）、历史版本、导出预设、曲线变速与复合片段（打包 / 解包、双击进入编辑、外层动画 / 调色 / 倍速）；Agent 已掌握变速 / 关键帧 / 定格 / 倒放 / 裁剪 / 复合片段；下一步做改完自查（规则校验 + 看图验收）。进度见 [TODO.md](./TODO.md) 的「当前主线」。
+- 当前主线：先把剪辑器基本功做扎实。已完成核心剪辑清单、已知遗留、常用功能（变速 / 裁剪 / 定格 / 倒放 / 电平表）、历史版本、导出预设、曲线变速与复合片段（打包 / 解包、双击进入编辑、外层动画 / 调色 / 倍速）；Agent 已掌握变速 / 关键帧 / 定格 / 倒放 / 裁剪 / 复合片段，并能改完自查（规则质检 + 机械问题自动修复 + 改动处看图验收）再汇报。进度见 [TODO.md](./TODO.md) 的「当前主线」。
 - 二期演进规划（多 Agent 并发、双向 MCP Client、更多本地视觉/音频模型、剪辑工作流模板、插件中心、编录一体、Windows 完整补齐等）见 [TODO.md](./TODO.md)。
 - 本项目采用 [AGPL-3.0-or-later](https://www.gnu.org/licenses/agpl-3.0.html) 开源协议。

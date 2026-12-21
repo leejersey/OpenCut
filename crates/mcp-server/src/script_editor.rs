@@ -2236,6 +2236,8 @@ pub fn validate_active_timeline(doc: &ProjectDoc, tl: &Timeline, store: &Project
             .get(tid)
             .map(|t| matches!(t.kind, opencut_core::TrackKind::Video))
             .unwrap_or(false);
+        // 黑缝只看主轨（B-Roll / 画中画轨道之间留空是正常的）
+        let is_main_track = crate::clip_ops::main_track_id(tl).as_deref() == Some(tid.as_str());
 
         let mut prev_end: Option<i64> = None;
         let mut prev_clip: Option<&TimelineItem> = None;
@@ -2269,7 +2271,7 @@ pub fn validate_active_timeline(doc: &ProjectDoc, tl: &Timeline, store: &Project
                         "sec": ((clip.start_frame as f64 / fps) * 100.0).round() / 100.0,
                         "finding": format!("轨道 {tid} 存在片段重叠（重叠 {} 帧）", pe - clip.start_frame),
                     }));
-                } else if is_video_track && clip.start_frame - pe >= 2 {
+                } else if is_main_track && clip.start_frame - pe >= 2 {
                     issues.push(json!({
                         "severity": "blocker",
                         "code": "BLACK_GAP",
@@ -2356,6 +2358,9 @@ pub fn validate_active_timeline(doc: &ProjectDoc, tl: &Timeline, store: &Project
 
     // 5. 切点声音质量：吞字（切在发音中）/ 停顿过短（粘连）/ 停顿过于均匀（机械节奏）
     let audio_cut_stats = check_audio_cut_quality(doc, tl, &mut issues);
+
+    // 6. 结构 / 画面规则：音画同步、看不见的画面、关键帧越界、碎片、复合片段、结尾残留
+    crate::inspect::structural_checks(doc, tl, &mut issues);
 
     let blocker_count = issues
         .iter()

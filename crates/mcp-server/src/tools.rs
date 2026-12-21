@@ -549,13 +549,28 @@ pub fn tool_definitions() -> Value {
         },
         {
             "name": "validate_timeline",
-            "description": "【改完必调自查工具】确定性成片技术质检：检测主视频轨意外黑缝、同轨重叠、媒体文件缺失、字幕越界/超长行、残留超长气口，并返回所有跳剪切点帧号列表 jumpCutFrames 供 view_timeline_frames 视觉抽检。",
-            "inputSchema": { "type": "object", "properties": {} },
+            "description": "【改完必调自查工具】确定性成片技术质检：主轨黑缝 / 开头黑场、同轨重叠、素材缺失、字幕越界 / 超长、残留长气口、切点声音质量、分离原声与画面错位（AV_OUT_OF_SYNC）、混音爆音（AUDIO_CLIPPING）、画面看不见（INVISIBLE_CLIP / OFF_CANVAS / TOO_SMALL / CROP_TOO_MUCH）、关键帧落在片段外、极短碎片（TINY_CLIP）、复合片段缺失 / 为空、视频结束后仍有声音或叠加画面、低帧率素材慢放卡顿。每条问题带 severity（blocker 必须修 / warn 应修 / info 提示）、itemId 与时间。返回 jumpCutFrames 供 view_timeline_frames 视觉抽检。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "checkAudio": { "type": "boolean", "description": "是否扫描混音爆音（默认开启；超过 30 分钟的时间轴默认跳过）" }
+                }
+            },
             "annotations": { "readOnlyHint": true, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false }
         },
         {
+            "name": "fix_timeline_issues",
+            "description": "自动修复 validate_timeline 报出的机械问题（修法确定，不需要判断）：BLACK_GAP（主轨黑缝 / 开头黑场，后面内容前移补齐）、TINY_CLIP（删除极短碎片）、AV_OUT_OF_SYNC（按画面重新对齐分离的原声）、KEYFRAME_OUT_OF_RANGE（把动画收进片段范围）、AUDIO_AFTER_VIDEO_END / OVERLAY_AFTER_VIDEO_END（跨过视频结尾的裁到结尾、声音加淡出；完全在结尾之后的内容不动，需自行决定删除或移动）。codes 省略时修复全部可修项。返回修复说明与修复后的复查结果。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "codes": { "type": "array", "items": { "type": "string" }, "description": "只修这些问题码；省略 = 全部可修项" }
+                }
+            }
+        },
+        {
             "name": "view_timeline_frames",
-            "description": "使用 Rust wgpu GPU 合成器渲染成片画面并返回 PNG 图像，供多模态 Agent 改完自查画面、切点与字幕安全区。支持单帧 frame、批量 frames 数组（最多 6 帧）或 cuts=true 以拼图形式覆盖全部跳剪切点（每次最多 24 个，按返回的 cutOffset 继续翻页直到覆盖全部）。",
+            "description": "使用 Rust wgpu GPU 合成器渲染成片画面并返回 PNG 图像，供多模态 Agent 改完自查画面、切点与字幕安全区。支持单帧 frame、批量 frames 数组（最多 6 帧）、cuts=true 以拼图形式覆盖全部跳剪切点（每次最多 24 个，按返回的 cutOffset 继续翻页直到覆盖全部），或 changes=true 看图验收本轮改动过的片段（变速、动画、定格、裁剪、新加的画面等）。",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -566,6 +581,8 @@ pub fn tool_definitions() -> Value {
                         "description": "批量帧号列表（最多 6 帧）"
                     },
                     "cuts": { "type": "boolean", "description": "true = 抽检全部跳剪切点两侧画面（拼图，分页）" },
+                    "changes": { "type": "boolean", "description": "true = 看图验收本轮改动过的片段（每处抽开头 / 中间 / 结尾，删除处抽前后衔接；只返回还没看过的，分批）" },
+                    "includeReviewed": { "type": "boolean", "description": "changes=true 时连已看过的改动一起重看（修复后复查用）" },
                     "cutOffset": { "type": "integer", "description": "cuts=true 时的翻页偏移，取上次返回的 nextCutOffset" },
                     "width": { "type": "integer", "description": "渲染宽度（160~1280），默认 640" },
                     "height": { "type": "integer", "description": "渲染高度（90~720），默认 360" }
@@ -747,6 +764,7 @@ fn load_target_doc(state: &McpServerState) -> Result<ProjectDoc, String> {
 fn save_and_notify(state: &McpServerState, doc: ProjectDoc, expected_rev: u64) -> Result<ProjectDoc, String> {
     let project_id = doc.id.clone();
     let tool = CURRENT_TOOL.with(|t| t.borrow().clone());
+    record_touched(state, &doc, &tool);
     if crate::edit_session::update_doc(&project_id, doc.clone(), &tool) {
         // 草稿不落盘，只通知界面刷新草稿审阅卡片
         let _ = state.change_tx.send(format!("draft:{project_id}"));
@@ -760,6 +778,21 @@ fn save_and_notify(state: &McpServerState, doc: ProjectDoc, expected_rev: u64) -
         .map_err(|e| e.to_string())?;
     let _ = state.change_tx.send(saved.id.clone());
     Ok(saved)
+}
+
+/// 记下本次修改涉及的片段（与修改前的活跃时间轴比较），供 view_timeline_frames(changes) 看图验收
+fn record_touched(state: &McpServerState, doc: &ProjectDoc, tool: &str) {
+    let before = crate::edit_session::get(&doc.id)
+        .map(|s| s.doc)
+        .or_else(|| state.store.load_project(&doc.id).ok().flatten());
+    let Some(before) = before else { return };
+    let (Some(old), Some(new)) = (
+        before.timelines.iter().find(|t| t.id == doc.active_timeline_id),
+        doc.timelines.iter().find(|t| t.id == doc.active_timeline_id),
+    ) else {
+        return;
+    };
+    crate::inspect::record_changes(&doc.id, crate::inspect::diff_touched(old, new, tool));
 }
 
 fn text_result(val: Value) -> Value {
@@ -922,6 +955,62 @@ fn render_cut_contact_sheets(
         }
     }
     Ok(json!({ "content": content, "totalCuts": cuts.len(), "nextCutOffset": if next_offset < cuts.len() { json!(next_offset) } else { Value::Null } }))
+}
+
+/// 每张改动拼图 4 行（每行一个改动：3 帧）
+const CHANGES_PER_SHEET: usize = 4;
+
+/// 看图验收本轮改动：每个改动过的片段抽开头 / 中间 / 结尾，删除处抽前后衔接
+fn render_change_contact_sheets(
+    state: &McpServerState,
+    doc: &ProjectDoc,
+    tl: &opencut_core::Timeline,
+    args: &Value,
+) -> Result<Value, String> {
+    let include_reviewed = args["includeReviewed"].as_bool().unwrap_or(false);
+    let (batch, remaining) =
+        crate::inspect::take_changes_page(&doc.id, include_reviewed, CHANGES_PER_SHEET * MAX_SHEETS_PER_CALL);
+    let max_end = tl.items.iter().filter(|i| !i.disabled).map(|i| i.start_frame + i.duration_in_frames).max().unwrap_or(0);
+    let last_frame = (max_end - 1).max(0);
+    let rows: Vec<(Vec<i64>, String)> = batch.iter().filter_map(|t| crate::inspect::review_frames(tl, t)).collect();
+    let mut content: Vec<Value> = Vec::new();
+    if rows.is_empty() {
+        content.push(json!({ "type": "text", "text": "没有待验收的改动（本轮还没有修改片段，或已全部看过；includeReviewed=true 可重看）。" }));
+        return Ok(json!({ "content": content, "remaining": 0 }));
+    }
+    content.push(json!({
+        "type": "text",
+        "text": format!(
+            "本次验收 {} 处改动（每行一处，从左到右 3 帧）。重点看：画面是否黑屏 / 跑出画面 / 被裁坏，动画方向与幅度是否合理，字幕和文字是否被挡或越界，定格 / 倒放 / 变速是否符合预期。{}",
+            rows.len(),
+            if remaining > 0 { format!("还有 {remaining} 处未看，请再次调用 changes=true 继续。") } else { "已覆盖全部改动。".into() }
+        )
+    }));
+    let mut guard = state.compositor.lock().map_err(|_| "GPU 合成器锁异常".to_string())?;
+    if guard.is_none() {
+        *guard = Some(GpuCompositor::new().map_err(|e| e.to_string())?);
+    }
+    let compositor = guard.as_mut().expect("compositor initialized");
+    let (tw, th) = (320_u32, 180_u32);
+    for (sheet_idx, chunk) in rows.chunks(CHANGES_PER_SHEET).enumerate() {
+        let mut tiles = Vec::new();
+        let mut legend = Vec::new();
+        for (i, (frames, desc)) in chunk.iter().enumerate() {
+            let mut fs: Vec<i64> = frames.iter().map(|f| (*f).clamp(0, last_frame)).collect();
+            while fs.len() < 3 {
+                fs.push(*fs.last().unwrap_or(&0));
+            }
+            for f in fs.iter().take(3) {
+                tiles.push(compositor.render_timeline_frame(doc, *f, tw, th).map_err(|e| e.to_string())?.frame);
+            }
+            legend.push(format!("#{} {desc}", sheet_idx * CHANGES_PER_SHEET + i + 1));
+        }
+        let sheet = tile_frames(&tiles, 3);
+        let png = encode_rgba_to_png(&sheet).map_err(|e| e.to_string())?;
+        content.push(json!({ "type": "text", "text": legend.join("；") }));
+        content.push(json!({ "type": "image", "mimeType": "image/png", "data": BASE64.encode(png) }));
+    }
+    Ok(json!({ "content": content, "remaining": remaining }))
 }
 
 /// 指定素材；未指定时取口播主轨上第一个音视频片段的素材
@@ -3028,7 +3117,62 @@ fn dispatch_tool(state: &McpServerState, name: &str, args: &Value) -> Result<Val
                 .iter()
                 .find(|t| t.id == doc.active_timeline_id)
                 .ok_or_else(|| "未找到活跃时间轴".to_string())?;
-            Ok(text_result(validate_active_timeline(&doc, tl, &state.store)))
+            let mut result = validate_active_timeline(&doc, tl, &state.store);
+            // 混音爆音扫描（解码实际用到的音频；超过 30 分钟的时间轴默认跳过，可用 checkAudio=true 强制）
+            let fps = tl.fps.max(1) as f64;
+            let long = result["totalDurationSec"].as_f64().unwrap_or(0.0) > 1800.0;
+            if args["checkAudio"].as_bool().unwrap_or(!long) {
+                if let Ok(scan) = opencut_export::scan_mix_peaks(&doc) {
+                    result["audioPeakDb"] = json!((scan.peak_db as f64 * 10.0).round() / 10.0);
+                    let mut added = 0;
+                    for (from, to, db) in scan.clipping_spans.iter().take(8) {
+                        added += 1;
+                        if let Some(list) = result["issues"].as_array_mut() {
+                            list.push(json!({
+                                "severity": "warn",
+                                "code": "AUDIO_CLIPPING",
+                                "frame": from,
+                                "sec": (*from as f64 / fps * 100.0).round() / 100.0,
+                                "finding": format!(
+                                    "{:.1}s–{:.1}s 混音峰值 +{:.1} dB 超过 0 dBFS 会爆音（多轨叠加或音量过大）；降低该处音量、给背景音乐开闪避，或 normalize_loudness",
+                                    *from as f64 / fps, *to as f64 / fps, db
+                                ),
+                            }));
+                        }
+                    }
+                    if added > 0 {
+                        result["warnCount"] = json!(result["warnCount"].as_u64().unwrap_or(0) + added);
+                    }
+                }
+            }
+            Ok(text_result(result))
+        }
+
+        "fix_timeline_issues" => {
+            let picked: Vec<String> = args["codes"]
+                .as_array()
+                .map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_string)).collect())
+                .unwrap_or_default();
+            let codes: Vec<&str> = if picked.is_empty() {
+                crate::inspect::FIXABLE_CODES.to_vec()
+            } else {
+                crate::inspect::FIXABLE_CODES.iter().copied().filter(|c| picked.iter().any(|p| p == c)).collect()
+            };
+            let mut doc = load_target_doc(state)?;
+            let expected = doc.revision;
+            let fixes = crate::inspect::auto_fix(active_timeline_mut(&mut doc)?, &codes);
+            let saved = if fixes.is_empty() { doc } else { save_and_notify(state, doc, expected)? };
+            let tl = saved.timelines.iter().find(|t| t.id == saved.active_timeline_id).ok_or("未找到活跃时间轴")?;
+            let after = validate_active_timeline(&saved, tl, &state.store);
+            Ok(text_result(json!({
+                "fixed": fixes,
+                "remaining": {
+                    "blockerCount": after["blockerCount"],
+                    "warnCount": after["warnCount"],
+                    "issues": after["issues"],
+                },
+                "projectRevision": saved.revision,
+            })))
         }
 
         "view_timeline_frames" => {
@@ -3050,6 +3194,8 @@ fn dispatch_tool(state: &McpServerState, name: &str, args: &Value) -> Result<Val
                 }
             } else if args["cuts"].as_bool().unwrap_or(false) {
                 return render_cut_contact_sheets(state, &doc, tl, args);
+            } else if args["changes"].as_bool().unwrap_or(false) {
+                return render_change_contact_sheets(state, &doc, tl, args);
             }
             if target_frames.is_empty() {
                 target_frames.push(args["frame"].as_i64().unwrap_or(0).max(0));

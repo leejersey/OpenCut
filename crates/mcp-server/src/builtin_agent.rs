@@ -272,6 +272,8 @@ pub fn run_builtin_agent_turn(
 ) -> Result<ExternalAgentTurnResponse, String> {
     CANCEL.store(false, Ordering::SeqCst);
     *state.active_project_id.lock().expect("active lock") = Some(req.project_id.clone());
+    // 新一轮对话：改动记录从零开始（改完看图验收只看本轮改动）
+    crate::inspect::clear_changes(&req.project_id);
     let mut settings = load_settings(state);
     if !req.model.trim().is_empty() && req.model != "builtin" {
         settings.model = req.model.clone();

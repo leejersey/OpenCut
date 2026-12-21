@@ -117,11 +117,11 @@ const BUILTIN_SKILLS: &[BuiltinSkill] = &[
         content: r#"# 成片审片与自查（cut-review）
 
 1. 调用 `validate_timeline` 获取确定性质检报告：
-   - 画面 / 结构：意外黑缝、同轨重叠、缺失素材、超长字幕、残留长停顿、跳剪切点帧列表；
-   - **声音**（`audioCutStats` + issues）：切在发音中（`CUT_IN_SPEECH` 可吸附修复 / `CUT_IN_CONNECTED_SPEECH` 需改剪辑决策）、停顿过短粘连（`CUT_PAUSE_TOO_SHORT`）、停顿过于均匀（`PAUSES_TOO_UNIFORM`）、停顿分布 p10/p50/p90 与变异系数。
+   - 画面 / 结构：主轨黑缝与开头黑场、同轨重叠、缺失素材、超长字幕、残留长停顿、跳剪切点帧列表；画面看不见（透明 / 跑出画布 / 过小 / 裁得太多）、关键帧落在片段外、极短碎片、复合片段缺失或为空、视频结束后仍有声音或叠加画面、低帧率素材慢放卡顿；
+   - **声音**（`audioCutStats` + issues）：切在发音中（`CUT_IN_SPEECH` 可吸附修复 / `CUT_IN_CONNECTED_SPEECH` 需改剪辑决策）、停顿过短粘连（`CUT_PAUSE_TOO_SHORT`）、停顿过于均匀（`PAUSES_TOO_UNIFORM`）、分离原声与画面错位（`AV_OUT_OF_SYNC`）、混音爆音（`AUDIO_CLIPPING`，附 `audioPeakDb`）。
 2. 调用 `read_captions` 检查 C1 字幕是否有错字、超长行（>22 字）或与口播不同步。
-3. 调用 `view_timeline_frames({ cuts: true })`，按 `cutOffset` 翻页查看全部跳剪切点前后画面，确认无黑屏、无遮脸。
-4. 若发现问题且用户要求修复：吞字优先 `refine_cuts`；连读处与停顿问题用 `apply_script` / `clean_script` 做最小改动；字幕用 `edit_captions`。改完再次 `validate_timeline` 复核。
+3. 看图：`view_timeline_frames({ cuts: true })` 按 `cutOffset` 翻页查看全部跳剪切点前后画面，确认无黑屏、无遮脸；本轮做过画面修改时再用 `view_timeline_frames({ changes: true })` 查看每处改动的开头 / 中间 / 结尾。
+4. 若发现问题且用户要求修复：机械问题直接 `fix_timeline_issues`；吞字优先 `refine_cuts`；连读处与停顿问题用 `apply_script` / `clean_script` 做最小改动；爆音降音量或 `normalize_loudness`；字幕用 `edit_captions`。改完再次 `validate_timeline` 复核。
 5. 汇报结论分「已通过 / 待修复 / 可选优化」，每条附具体时间码证据，绝不笼统敷衍。
 "#,
     },

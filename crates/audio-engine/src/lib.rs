@@ -195,6 +195,24 @@ pub fn mix_timeline_window(
     frame_count: i64,
     spec: &AudioEngineSpec,
 ) -> Vec<f32> {
+    let mut out = mix_timeline_window_raw(timeline, asset_audio, start_frame, frame_count, spec);
+    // 软削波保护
+    for s in &mut out {
+        if *s > 1.0 || *s < -1.0 {
+            *s = s.tanh();
+        }
+    }
+    out
+}
+
+/// 同 `mix_timeline_window`，但不做软削波：用于测量混音是否超过 0 dBFS（爆音检测）
+pub fn mix_timeline_window_raw(
+    timeline: &Timeline,
+    asset_audio: &HashMap<String, DecodedAudioSource>,
+    start_frame: i64,
+    frame_count: i64,
+    spec: &AudioEngineSpec,
+) -> Vec<f32> {
     let ducked: Vec<(&str, f32)> = timeline
         .tracks
         .iter()
@@ -203,7 +221,7 @@ pub fn mix_timeline_window(
         .collect();
     let is_ducked = |item: &opencut_core::TimelineItem| ducked.iter().any(|(id, _)| *id == item.track_id);
 
-    let mut out = if ducked.is_empty() {
+    let out = if ducked.is_empty() {
         mix_items(timeline, asset_audio, start_frame, frame_count, spec, |_| true)
     } else {
         // 侧链：非闪避轨道（人声）在含前后余量的范围内混音，用于检测人声并给闪避轨计算增益
@@ -228,13 +246,6 @@ pub fn mix_timeline_window(
         }
         out
     };
-
-    // 软削波保护
-    for s in &mut out {
-        if *s > 1.0 || *s < -1.0 {
-            *s = s.tanh();
-        }
-    }
     out
 }
 

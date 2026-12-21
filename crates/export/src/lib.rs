@@ -115,18 +115,8 @@ fn compute_timeline_end_frame(doc: &ProjectDoc) -> ExportResult<(u32, u32, u32, 
     Ok((tl.width, tl.height, tl.fps.max(1), total_frames))
 }
 
-fn prepare_mixed_audio_wav(
-    doc: &ProjectDoc,
-    total_frames: i64,
-    wav_path: &Path,
-) -> ExportResult<()> {
-    let tl = doc
-        .timelines
-        .iter()
-        .find(|t| t.id == doc.active_timeline_id)
-        .or_else(|| doc.timelines.first())
-        .ok_or(ExportError::MissingTimeline)?;
-
+/// 解码时间轴实际用到的音频源区间（前后留余量），供混音使用
+pub fn decode_timeline_audio(doc: &ProjectDoc, tl: &opencut_core::Timeline) -> HashMap<String, DecodedAudioSource> {
     let asset_map: HashMap<&str, &opencut_core::MediaAsset> =
         doc.assets.iter().map(|a| (a.id.as_str(), a)).collect();
 
@@ -180,6 +170,82 @@ fn prepare_mixed_audio_wav(
             );
         }
     }
+    decoded_audio
+}
+
+/// 混音响度扫描结果
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MixPeakScan {
+    /// 整体峰值（dBFS，未削波前；> 0 表示爆音）
+    pub peak_db: f32,
+    /// 超过 0 dBFS 的区间（时间轴帧，按秒合并）
+    pub clipping_spans: Vec<(i64, i64, f32)>,
+}
+
+/// 扫描活跃时间轴混音（含复合片段）的峰值，找出会爆音的区间
+pub fn scan_mix_peaks(doc: &ProjectDoc) -> ExportResult<MixPeakScan> {
+    let flat = opencut_core::compound::flatten_active(doc);
+    let doc = flat.as_ref().unwrap_or(doc);
+    let (_, _, fps, total_frames) = compute_timeline_end_frame(doc)?;
+    let tl = doc
+        .timelines
+        .iter()
+        .find(|t| t.id == doc.active_timeline_id)
+        .or_else(|| doc.timelines.first())
+        .ok_or(ExportError::MissingTimeline)?;
+    let decoded = decode_timeline_audio(doc, tl);
+    let spec = AudioEngineSpec::default();
+    let fps = fps.max(1) as i64;
+    let samples_per_frame = spec.sample_rate as f64 / fps as f64;
+    let mut peak = 0_f32;
+    let mut spans: Vec<(i64, i64, f32)> = Vec::new();
+    let mut window_start = 0_i64;
+    while window_start < total_frames {
+        let count = (fps * 10).min(total_frames - window_start);
+        let mixed = opencut_audio_engine::mix_timeline_window_raw(tl, &decoded, window_start, count, &spec);
+        // 每秒一个桶
+        let mut sec = 0_i64;
+        while sec * fps < count {
+            let f0 = window_start + sec * fps;
+            let f1 = (f0 + fps).min(window_start + count);
+            let s0 = (((f0 - window_start) as f64 * samples_per_frame) as usize * 2).min(mixed.len());
+            let s1 = (((f1 - window_start) as f64 * samples_per_frame) as usize * 2).min(mixed.len());
+            let p = mixed[s0..s1].iter().fold(0_f32, |m, v| m.max(v.abs()));
+            peak = peak.max(p);
+            if p > 1.0 {
+                match spans.last_mut() {
+                    Some(last) if last.1 == f0 => {
+                        last.1 = f1;
+                        last.2 = last.2.max(p);
+                    }
+                    _ => spans.push((f0, f1, p)),
+                }
+            }
+            sec += 1;
+        }
+        window_start += count;
+    }
+    let db = |v: f32| if v <= 1e-6 { -120.0 } else { 20.0 * v.log10() };
+    Ok(MixPeakScan {
+        peak_db: (db(peak) * 10.0).round() / 10.0,
+        clipping_spans: spans.into_iter().map(|(a, b, p)| (a, b, (db(p) * 10.0).round() / 10.0)).collect(),
+    })
+}
+
+fn prepare_mixed_audio_wav(
+    doc: &ProjectDoc,
+    total_frames: i64,
+    wav_path: &Path,
+) -> ExportResult<()> {
+    let tl = doc
+        .timelines
+        .iter()
+        .find(|t| t.id == doc.active_timeline_id)
+        .or_else(|| doc.timelines.first())
+        .ok_or(ExportError::MissingTimeline)?;
+
+    let decoded_audio = decode_timeline_audio(doc, tl);
 
     // 分窗（10 秒）混音并流式写 WAV，混音缓冲内存与时间轴总时长无关
     let spec = AudioEngineSpec::default();

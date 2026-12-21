@@ -10,6 +10,7 @@ pub mod clip_ops;
 pub mod cut_snap;
 pub mod edit_session;
 pub mod highlights;
+pub mod inspect;
 pub mod reframe;
 pub mod ripple;
 pub mod script_editor;
