@@ -16,6 +16,28 @@ export interface CaptionCue {
   text: string;
 }
 
+export interface AsrModelInfo {
+  id: string;
+  file: string;
+  label: string;
+  description: string;
+  sizeMb: number;
+  kind: "asr" | "vad";
+  recommended: boolean;
+  downloaded: boolean;
+  path: string;
+  /** 未下载完的断点续传字节数 */
+  partialBytes: number;
+}
+
+export interface ModelDownloadProgress {
+  id: string;
+  phase: "probing" | "downloading" | "verifying" | "done" | "error" | "cancelled";
+  received: number;
+  total: number | null;
+  message: string | null;
+}
+
 export interface LocalAsrStatus {
   ready: boolean;
   whisperBin: string | null;
@@ -492,6 +514,21 @@ export const desktopBridge = {
   async getAssetPlayableVideo(path: string): Promise<string | null> {
     if (!isTauriRuntime()) return null;
     return invoke<string>("get_asset_playable_video", { path });
+  },
+
+  async listAsrModels(): Promise<AsrModelInfo[]> {
+    if (!isTauriRuntime()) return [];
+    return invoke<AsrModelInfo[]>("list_asr_models");
+  },
+
+  /** 一键下载语音模型（source: hf = Hugging Face，mirror = 国内镜像）；进度见 model-download-progress 事件 */
+  async downloadAsrModel(id: string, source: "hf" | "mirror"): Promise<string> {
+    return invoke<string>("download_asr_model", { id, source });
+  },
+
+  async cancelAsrModelDownload(id: string): Promise<void> {
+    if (!isTauriRuntime()) return;
+    await invoke("cancel_asr_model_download", { id });
   },
 
   async getLocalAsrStatus(): Promise<LocalAsrStatus | null> {

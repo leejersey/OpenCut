@@ -4,6 +4,7 @@
 //! 二期 Epic B 沿同一 Trait 扩展抠像（RMBG/SAM2）、降噪（DeepFilterNet/Demucs）与离线翻译。
 
 pub mod diarize;
+pub mod model_download;
 pub mod cloud_asr;
 pub mod whisper;
 pub mod word_segments;

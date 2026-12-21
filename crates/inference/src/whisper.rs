@@ -90,7 +90,11 @@ impl WhisperAsrRuntime {
                 out.push(p);
             }
         }
-        out.sort();
+        // 最好的模型排在前面（未指定模型时默认使用第一个）
+        out.sort_by_key(|p| {
+            let name = p.file_name().and_then(|s| s.to_str()).unwrap_or("").to_string();
+            (crate::model_download::model_rank(&name), name)
+        });
         out
     }
 
@@ -128,10 +132,7 @@ impl WhisperAsrRuntime {
         } else if whisper_bin.is_none() {
             Some("未检测到 whisper-cli，可运行 `node scripts/sync-whisper-cli.mjs` 一键构建 macOS Metal 版".into())
         } else {
-            Some(format!(
-                "请将 GGML 模型（如 ggml-base.bin / ggml-large-v3-turbo-q5_0.bin）放入 {}",
-                models_dir.display()
-            ))
+            Some("还没有语音识别模型：在下方一键下载（推荐 Large v3 Turbo 量化版 + Silero VAD）".into())
         };
 
         LocalAsrStatus {

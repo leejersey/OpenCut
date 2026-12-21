@@ -631,6 +631,59 @@ fn get_local_asr_status() -> LocalAsrStatus {
     WhisperAsrRuntime::status()
 }
 
+/// 一键下载的推荐语音模型（含是否已下载）
+#[tauri::command]
+fn list_asr_models() -> Vec<serde_json::Value> {
+    let dir = PathBuf::from(WhisperAsrRuntime::status().models_dir);
+    opencut_inference::model_download::CATALOG
+        .iter()
+        .map(|m| {
+            let path = dir.join(m.file);
+            let partial = std::fs::metadata(dir.join(format!("{}.part", m.file))).map(|x| x.len()).unwrap_or(0);
+            let mut v = serde_json::to_value(m).unwrap_or_default();
+            v["downloaded"] = serde_json::json!(path.is_file());
+            v["path"] = serde_json::json!(path.to_string_lossy());
+            v["partialBytes"] = serde_json::json!(partial);
+            v
+        })
+        .collect()
+}
+
+static MODEL_DOWNLOADS: std::sync::LazyLock<Mutex<std::collections::HashMap<String, Arc<AtomicBool>>>> =
+    std::sync::LazyLock::new(|| Mutex::new(std::collections::HashMap::new()));
+
+/// 下载模型（source: hf | mirror），进度通过 `model-download-progress` 事件推送；返回模型路径
+#[tauri::command]
+async fn download_asr_model(app: tauri::AppHandle, id: String, source: String) -> Result<String, String> {
+    let spec = opencut_inference::model_download::find_spec(&id).ok_or_else(|| format!("未知模型 {id}"))?;
+    let cancel = Arc::new(AtomicBool::new(false));
+    {
+        let mut map = MODEL_DOWNLOADS.lock().expect("downloads lock");
+        if map.contains_key(&id) {
+            return Err("该模型正在下载".into());
+        }
+        map.insert(id.clone(), Arc::clone(&cancel));
+    }
+    let dir = PathBuf::from(WhisperAsrRuntime::status().models_dir);
+    let id2 = id.clone();
+    let res = tauri::async_runtime::spawn_blocking(move || {
+        opencut_inference::model_download::download_model(spec, &source, &dir, &cancel, |p| {
+            let _ = app.emit("model-download-progress", p);
+        })
+    })
+    .await
+    .map_err(|e| format!("下载任务异常: {e}"));
+    MODEL_DOWNLOADS.lock().expect("downloads lock").remove(&id2);
+    Ok(res??.to_string_lossy().into_owned())
+}
+
+#[tauri::command]
+fn cancel_asr_model_download(id: String) {
+    if let Some(flag) = MODEL_DOWNLOADS.lock().expect("downloads lock").get(&id) {
+        flag.store(true, Ordering::SeqCst);
+    }
+}
+
 #[tauri::command]
 fn get_asr_settings(state: State<'_, AppState>) -> Result<AsrSettings, String> {
     let settings = state
@@ -988,6 +1041,9 @@ pub fn run() {
             get_asset_playable_audio,
             get_asset_playable_video,
             get_local_asr_status,
+            list_asr_models,
+            download_asr_model,
+            cancel_asr_model_download,
             get_asr_settings,
             save_asr_settings,
             transcribe_media_local,

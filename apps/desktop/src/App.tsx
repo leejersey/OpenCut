@@ -44,6 +44,7 @@ import type { TranscriptEditPayload, TranscriptView } from "./editor/transcriptV
 import { playbackDiag } from "./editor/playbackDiag";
 import { relativeTime, snapshotTitle } from "./editor/versions";
 import { srcLength, srcOffset } from "./editor/speedCurve";
+import { AsrModelDownloads } from "./components/AsrModelDownloads";
 import { compoundPath, flattenTimeline, frameInAncestor, frameInsideCompound } from "./editor/compound";
 import {
   BITRATE_OPTIONS,
@@ -2645,6 +2646,22 @@ export function App() {
                             </select>
                           </div>
                         )}
+                        <AsrModelDownloads
+                          onDownloaded={async (m) => {
+                            const status = await desktopBridge.getLocalAsrStatus();
+                            setAsrStatus(status);
+                            if (m.kind !== "asr") return;
+                            // 新下载的识别模型直接选中并保存，马上可以转写
+                            setAsrDraft((p) => ({ ...p, localModelPath: m.path }));
+                            try {
+                              const saved = await desktopBridge.saveAsrSettings({ ...asrSettings, localModelPath: m.path });
+                              setAsrSettings(saved);
+                              setStatusMessage(`已下载并启用语音模型 ${m.label}`);
+                            } catch {
+                              // 保存失败时用户仍可手动点保存
+                            }
+                          }}
+                        />
                       </div>
                     ) : (
                       <div className="asr-section-box">

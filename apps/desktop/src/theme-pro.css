@@ -1388,3 +1388,108 @@ input[type="range"]:hover::-webkit-slider-thumb {
   text-overflow: ellipsis;
   white-space: nowrap;
 }
+
+/* 语音模型一键下载 */
+.model-dl {
+  margin-top: 12px;
+  border-top: 1px solid var(--border);
+  padding-top: 10px;
+}
+.model-dl-head {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+  margin-bottom: 8px;
+}
+.model-dl-source {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  opacity: 0.85;
+  margin-left: auto;
+}
+.model-dl-source .project-select {
+  width: auto;
+}
+.model-dl-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.model-dl-item {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 8px 10px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: rgba(255, 255, 255, 0.02);
+}
+.model-dl-item.done {
+  border-color: rgba(74, 222, 128, 0.3);
+}
+.model-dl-info {
+  flex: 1;
+  min-width: 0;
+}
+.model-dl-title {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12.5px;
+  font-weight: 600;
+}
+.model-dl-badge {
+  font-size: 10px;
+  font-weight: 500;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: rgba(56, 189, 248, 0.18);
+  color: #7dd3fc;
+}
+.model-dl-size {
+  font-weight: 400;
+  opacity: 0.55;
+  font-size: 11.5px;
+}
+.model-dl-desc {
+  font-size: 11.5px;
+  opacity: 0.65;
+  margin-top: 2px;
+}
+.model-dl-error {
+  font-size: 11.5px;
+  color: #f87171;
+  margin-top: 3px;
+}
+.model-dl-progress {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  margin-top: 5px;
+  font-size: 11px;
+  opacity: 0.85;
+}
+.model-dl-bar {
+  height: 5px;
+  border-radius: 3px;
+  background: rgba(255, 255, 255, 0.08);
+  overflow: hidden;
+}
+.model-dl-fill {
+  height: 100%;
+  background: linear-gradient(90deg, #38bdf8, #818cf8);
+  transition: width 0.35s ease;
+}
+.model-dl-action {
+  flex: 0 0 auto;
+}
+.model-dl-ok {
+  font-size: 12px;
+  color: #4ade80;
+}

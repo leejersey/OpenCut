@@ -29,7 +29,7 @@
 | **实时预览** | Apple VideoToolbox + HTTP 206 流 + Web Audio API | 1080p/4K 60fps 硬件直出多层合成、非原生容器代理热切与多轨采样级混音 |
 | **GPU 合成与导出** | Rust `wgpu` (Metal) + `cosmic-text` + FFmpeg | 多轨 2D 仿射变换、调色、`.cube` 3D LUT、双输入转场、字幕光栅化与硬编 MP4 导出 |
 | **音频混音** | `opencut-audio-engine` (48kHz / f32 / Stereo) | 多轨混音、淡入淡出包络、跳剪等功率交叉淡化、自动闪避、EBU R128 响度标准化、倍速重采样 |
-| **ASR 语音识别** | 本地 `whisper.cpp` (Metal + Silero VAD) / 云端 OpenAI 兼容 API | 支持本地离线与云端（硅基流动 SenseVoice / Groq / OpenAI）双引擎转写与逐字稿持久化 |
+| **ASR 语音识别** | 本地 `whisper.cpp` (Metal + Silero VAD) / 云端 OpenAI 兼容 API | 支持本地离线与云端（硅基流动 SenseVoice / Groq / OpenAI）双引擎转写与逐字稿持久化；设置里一键下载语音模型（官方 / 国内镜像、断点续传、SHA256 校验） |
 | **AI Agent & MCP** | 内置 Agent（Anthropic / OpenAI 兼容 API Key）+ 内嵌 `axum` MCP Server + Codex / Antigravity (`agy`) | Streamable HTTP (`5199` + Bearer Token)、51 个剪辑/视觉/ASR 工具、草稿会话审批与 `⌘Z` 撤回 |
 | **工程存储** | `rusqlite` (SQLite bundled + WAL + CAS 乐观锁) | 多工程单一事实源、自动保存、ASR 逐字稿与配置持久化 |
 
@@ -179,7 +179,7 @@ cargo run -p opencut-cli -- mcp-config
 cargo run -p opencut-cli -- mcp
 
 # 5. （可选）一键编译 macOS Metal 版 whisper-cli 供本地离线转写使用
-#    编译后将 GGML 模型（如 ggml-large-v3-turbo-q5_0.bin）放入 ~/.opencut/models/
+#    模型在应用「设置 → ASR 语音转写」里一键下载（也可手动把 GGML 模型放入 ~/.opencut/models/）
 node scripts/sync-whisper-cli.mjs
 
 # 6. 打包 macOS 桌面应用 (OpenCut.app)
