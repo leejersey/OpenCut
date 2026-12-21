@@ -13,21 +13,22 @@ import { captionPreset, captionStyleOf } from "./captions.ts";
 import { magnetize, mainTrackId } from "./magnetic.ts";
 import { relinkedAsset } from "./relink.ts";
 import { packCompound, unpackCompound } from "./compound.ts";
-import { engineRemove, engineRippleDelete, engineSplit } from "./engine.ts";
-import { applySpeedCurve, clearSpeedCurve, rateAt, SPEED_CURVES, srcLength, srcOffset } from "./speedCurve.ts";
 import {
-  detachAudio,
-  expandLinkedMoves,
-  expandLinkedRemoval,
-  jlCut,
-  partnersOf,
-  reattachAudio,
-  regroupRightHalves,
-  relinkPasted,
-  rollCut,
-  unlinkItems,
-} from "./linked.ts";
-import { applyZoomPreset, evalTransform, planJumpCutZoom, shiftTransform, splitTransform, ZOOM_PRESETS } from "./keyframes.ts";
+  engineDetachAudio,
+  engineJlCut,
+  engineMove,
+  engineReattachAudio,
+  engineRemove,
+  engineRippleDelete,
+  engineRoll,
+  engineSplit,
+  engineTrimLeft,
+  engineTrimRight,
+  engineTrimToPlayhead,
+} from "./engine.ts";
+import { applySpeedCurve, clearSpeedCurve, SPEED_CURVES, srcLength, srcOffset } from "./speedCurve.ts";
+import { partnersOf, regroupRightHalves, relinkPasted, unlinkItems } from "./linked.ts";
+import { applyZoomPreset, evalTransform, planJumpCutZoom, splitTransform, ZOOM_PRESETS } from "./keyframes.ts";
 import { findNextAdjacent } from "./transitions.ts";
 
 export type AtomicAction =
@@ -199,30 +200,8 @@ function nextTrackId(tl: Timeline, kind: TrackKind): string {
   return `${prefix}${n}`;
 }
 
-/** 关联片段：把移动 / 删除扩展到同组片段 */
-function expandLinkedAction(doc: ProjectDoc, action: AtomicAction): AtomicAction {
-  const tl = getActiveTimeline(doc);
-  if (!tl.items.some((i) => i.linkGroup)) return action;
-  switch (action.type) {
-    case "item.move": {
-      if (action.solo) return action;
-      const moves = expandLinkedMoves(tl, [
-        { itemId: action.itemId, startFrame: action.startFrame, trackId: action.trackId },
-      ]);
-      return moves.length > 1 ? { type: "item.moveBatch", moves } : action;
-    }
-    case "item.moveBatch":
-      return { ...action, moves: expandLinkedMoves(tl, action.moves) };
-    case "item.remove":
-    case "item.rippleDelete":
-      return { ...action, itemIds: expandLinkedRemoval(tl, action.itemIds) };
-    default:
-      return action;
-  }
-}
-
 export function projectReduce(doc: ProjectDoc, action: AtomicAction): ProjectDoc {
-  const next = reduceAction(doc, expandLinkedAction(doc, action));
+  const next = reduceAction(doc, action);
   if (next === doc || !MUTATING_ACTION_TYPES.has(action.type)) return next;
   // 主轨磁吸：编辑后主轨首尾相接，其他轨道跟随主轨内容
   const prevTl = getActiveTimeline(doc);
@@ -386,56 +365,13 @@ function reduceAction(doc: ProjectDoc, action: AtomicAction): ProjectDoc {
       });
 
     case "item.move":
-      return updateActiveTimeline(doc, (tl) => {
-        const idx = tl.items.findIndex((i) => i.id === action.itemId);
-        if (idx < 0) return tl;
-        const item = tl.items[idx];
-        const sourceTrack = tl.tracks[item.trackId];
-        const targetTrackId = action.trackId ?? item.trackId;
-        const targetTrack = tl.tracks[targetTrackId];
-        if (
-          sourceTrack?.locked ||
-          !targetTrack ||
-          targetTrack.locked ||
-          !isClipCompatibleWithTrack(item.kind, targetTrack.kind)
-        ) {
-          return tl;
-        }
-
-        const nextStart = Math.max(0, Math.round(action.startFrame));
-        if (nextStart === item.startFrame && targetTrackId === item.trackId) return tl;
-
-        const items = tl.items.slice();
-        items[idx] = { ...item, startFrame: nextStart, trackId: targetTrackId };
-        return { ...tl, items };
-      });
+      // 移动规则（关联片段跟随、锁定 / 轨道类型检查）由剪辑引擎执行
+      return updateActiveTimeline(doc, (tl) =>
+        engineMove(tl, [{ itemId: action.itemId, startFrame: action.startFrame, trackId: action.trackId }], action.solo ?? false)
+      );
 
     case "item.moveBatch":
-      return updateActiveTimeline(doc, (tl) => {
-        if (action.moves.length === 0) return tl;
-        const moveMap = new Map(action.moves.map((m) => [m.itemId, m]));
-        let changed = false;
-        const items = tl.items.map((item) => {
-          const mv = moveMap.get(item.id);
-          if (!mv) return item;
-          const sourceTrack = tl.tracks[item.trackId];
-          const targetTrackId = mv.trackId ?? item.trackId;
-          const targetTrack = tl.tracks[targetTrackId];
-          if (
-            sourceTrack?.locked ||
-            !targetTrack ||
-            targetTrack.locked ||
-            !isClipCompatibleWithTrack(item.kind, targetTrack.kind)
-          ) {
-            return item;
-          }
-          const nextStart = Math.max(0, Math.round(mv.startFrame));
-          if (nextStart === item.startFrame && targetTrackId === item.trackId) return item;
-          changed = true;
-          return { ...item, startFrame: nextStart, trackId: targetTrackId };
-        });
-        return changed ? { ...tl, items } : tl;
-      });
+      return updateActiveTimeline(doc, (tl) => (action.moves.length === 0 ? tl : engineMove(tl, action.moves)));
 
     case "item.moveToNewTrack":
       return updateActiveTimeline(doc, (tl) => {
@@ -470,82 +406,11 @@ function reduceAction(doc: ProjectDoc, action: AtomicAction): ProjectDoc {
       });
 
     case "item.trimLeft":
-      return updateActiveTimeline(doc, (tl) => {
-        const item = tl.items.find((i) => i.id === action.itemId);
-        if (!item || tl.tracks[item.trackId]?.locked) return tl;
-        // 左边缘对齐的关联片段一起修剪（solo 时只修剪当前片段）
-        const group = [
-          item,
-          ...(action.solo ? [] : partnersOf(tl, item)).filter(
-            (p) => p.startFrame === item.startFrame && !tl.tracks[p.trackId]?.locked
-          ),
-        ];
-        const want = Math.round(action.newStartFrame);
-        // 取各片段可达位置中最保守的一个，保证同组片段修剪后仍然对齐
-        let clampedStart = want;
-        for (const g of group) {
-          const endFrame = g.startFrame + g.durationInFrames;
-          const minStartBySrc =
-            g.kind === "video" || g.kind === "audio"
-              ? g.startFrame - Math.floor(g.srcInFrame / Math.max(0.05, rateAt(g, 0)))
-              : 0;
-          const c = Math.max(0, minStartBySrc, Math.min(endFrame - 1, want));
-          clampedStart = want < item.startFrame ? Math.max(clampedStart, c) : Math.min(clampedStart, c);
-        }
-        const delta = clampedStart - item.startFrame;
-        if (delta === 0) return tl;
-        const ids = new Set(group.map((g) => g.id));
-        const items = tl.items.map((g) => {
-          if (!ids.has(g.id)) return g;
-          const nextDuration = g.durationInFrames - delta;
-          const nextSrcIn =
-            g.kind === "video" || g.kind === "audio"
-              ? Math.max(0, Math.round(g.srcInFrame + srcOffset(g, delta)))
-              : g.srcInFrame;
-          return {
-            ...g,
-            // 关键帧跟随内容平移
-            transform: shiftTransform(g.transform, delta),
-            startFrame: clampedStart,
-            durationInFrames: nextDuration,
-            srcInFrame: nextSrcIn,
-            fadeInFrames: Math.min(g.fadeInFrames, nextDuration),
-            fadeOutFrames: Math.min(g.fadeOutFrames, nextDuration),
-          };
-        });
-        return { ...tl, items };
-      });
+      // 修剪规则（边缘对齐的关联片段一起修剪、素材开头限制、关键帧跟随）由剪辑引擎执行
+      return updateActiveTimeline(doc, (tl) => engineTrimLeft(tl, action.itemId, action.newStartFrame, action.solo ?? false));
 
     case "item.trimRight":
-      return updateActiveTimeline(doc, (tl) => {
-        const item = tl.items.find((i) => i.id === action.itemId);
-        if (!item || tl.tracks[item.trackId]?.locked) return tl;
-        const oldEnd = item.startFrame + item.durationInFrames;
-        const nextEnd = Math.max(item.startFrame + 1, Math.round(action.newEndFrame));
-        if (nextEnd === oldEnd) return tl;
-        // 右边缘对齐的关联片段一起修剪（solo 时只修剪当前片段）
-        const group = [
-          item,
-          ...(action.solo ? [] : partnersOf(tl, item)).filter(
-            (p) =>
-              p.startFrame + p.durationInFrames === oldEnd &&
-              nextEnd > p.startFrame &&
-              !tl.tracks[p.trackId]?.locked
-          ),
-        ];
-        const ids = new Set(group.map((g) => g.id));
-        const items = tl.items.map((g) => {
-          if (!ids.has(g.id)) return g;
-          const nextDuration = nextEnd - g.startFrame;
-          return {
-            ...g,
-            durationInFrames: nextDuration,
-            fadeInFrames: Math.min(g.fadeInFrames, nextDuration),
-            fadeOutFrames: Math.min(g.fadeOutFrames, nextDuration),
-          };
-        });
-        return { ...tl, items };
-      });
+      return updateActiveTimeline(doc, (tl) => engineTrimRight(tl, action.itemId, action.newEndFrame, action.solo ?? false));
 
     case "item.split":
       return updateActiveTimeline(doc, (tl) => {
@@ -664,90 +529,14 @@ function reduceAction(doc: ProjectDoc, action: AtomicAction): ProjectDoc {
 
     case "item.trimToPlayheadLeft":
       return updateActiveTimeline(doc, (tl) => {
-        const cutFrame = Math.round(action.frame);
-        const ripple = action.ripple ?? true;
-        const selectedSet = new Set(tl.selectedIds);
-        const orderIdx = new Map(tl.trackOrder.map((id, idx) => [id, idx]));
-
-        const candidates = tl.items
-          .filter(
-            (i) =>
-              !tl.tracks[i.trackId]?.locked &&
-              cutFrame > i.startFrame &&
-              cutFrame < i.startFrame + i.durationInFrames &&
-              (selectedSet.size === 0 || selectedSet.has(i.id))
-          )
-          .sort((a, b) => (orderIdx.get(a.trackId) ?? 999) - (orderIdx.get(b.trackId) ?? 999));
-
-        const target = candidates[0];
-        if (!target) return tl;
-
-        const delta = cutFrame - target.startFrame;
-        const nextDuration = target.durationInFrames - delta;
-        const nextSrcIn =
-          target.kind === "video" || target.kind === "audio"
-            ? target.srcInFrame + Math.round(srcOffset(target, delta))
-            : target.srcInFrame;
-
-        const items = tl.items.map((item) => {
-          if (item.id === target.id) {
-            return {
-              ...item,
-              transform: shiftTransform(item.transform, delta),
-              startFrame: ripple ? target.startFrame : cutFrame,
-              durationInFrames: nextDuration,
-              srcInFrame: nextSrcIn,
-              fadeInFrames: Math.min(item.fadeInFrames, nextDuration),
-              fadeOutFrames: Math.min(item.fadeOutFrames, nextDuration),
-            };
-          }
-          if (ripple && item.trackId === target.trackId && item.startFrame >= target.startFrame + target.durationInFrames) {
-            return { ...item, startFrame: Math.max(0, item.startFrame - delta) };
-          }
-          return item;
-        });
-        return { ...tl, items, selectedId: target.id, selectedIds: [target.id] };
+        const r = engineTrimToPlayhead(tl, action.frame, true, action.ripple ?? true, tl.selectedIds);
+        return r.targetId ? { ...r.tl, selectedId: r.targetId, selectedIds: [r.targetId] } : tl;
       });
 
     case "item.trimToPlayheadRight":
       return updateActiveTimeline(doc, (tl) => {
-        const cutFrame = Math.round(action.frame);
-        const ripple = action.ripple ?? true;
-        const selectedSet = new Set(tl.selectedIds);
-        const orderIdx = new Map(tl.trackOrder.map((id, idx) => [id, idx]));
-
-        const candidates = tl.items
-          .filter(
-            (i) =>
-              !tl.tracks[i.trackId]?.locked &&
-              cutFrame > i.startFrame &&
-              cutFrame < i.startFrame + i.durationInFrames &&
-              (selectedSet.size === 0 || selectedSet.has(i.id))
-          )
-          .sort((a, b) => (orderIdx.get(a.trackId) ?? 999) - (orderIdx.get(b.trackId) ?? 999));
-
-        const target = candidates[0];
-        if (!target) return tl;
-
-        const nextDuration = cutFrame - target.startFrame;
-        const cutDelta = target.durationInFrames - nextDuration;
-        const oldEnd = target.startFrame + target.durationInFrames;
-
-        const items = tl.items.map((item) => {
-          if (item.id === target.id) {
-            return {
-              ...item,
-              durationInFrames: nextDuration,
-              fadeInFrames: Math.min(item.fadeInFrames, nextDuration),
-              fadeOutFrames: Math.min(item.fadeOutFrames, nextDuration),
-            };
-          }
-          if (ripple && item.trackId === target.trackId && item.startFrame >= oldEnd) {
-            return { ...item, startFrame: Math.max(0, item.startFrame - cutDelta) };
-          }
-          return item;
-        });
-        return { ...tl, items, selectedId: target.id, selectedIds: [target.id] };
+        const r = engineTrimToPlayhead(tl, action.frame, false, action.ripple ?? true, tl.selectedIds);
+        return r.targetId ? { ...r.tl, selectedId: r.targetId, selectedIds: [r.targetId] } : tl;
       });
 
     case "item.toggleDisabled":
@@ -835,16 +624,17 @@ function reduceAction(doc: ProjectDoc, action: AtomicAction): ProjectDoc {
       });
 
     case "item.detachAudio":
-      return updateActiveTimeline(doc, (tl) => detachAudio(tl, action.itemIds));
+      return updateActiveTimeline(doc, (tl) => engineDetachAudio(tl, action.itemIds));
 
     case "item.reattachAudio":
-      return updateActiveTimeline(doc, (tl) => reattachAudio(tl, action.itemIds));
+      return updateActiveTimeline(doc, (tl) => engineReattachAudio(tl, action.itemIds));
 
     case "item.unlink":
       return updateActiveTimeline(doc, (tl) => unlinkItems(tl, action.itemIds));
 
     case "item.jlCut":
-      return updateActiveTimeline(doc, (tl) => jlCut(tl, doc.assets, action.itemId, action.mode, action.frames));
+      // J/L 剪辑与滚动编辑由剪辑引擎执行（与 AI 的 jl_cut 工具同一份实现）
+      return updateActiveTimeline(doc, (tl) => engineJlCut(tl, doc.assets, action.itemId, action.mode, action.frames));
 
     case "item.freezeFrame": {
       const tl0 = getActiveTimeline(doc);
@@ -975,7 +765,7 @@ function reduceAction(doc: ProjectDoc, action: AtomicAction): ProjectDoc {
 
     case "item.roll":
       return updateActiveTimeline(doc, (tl) =>
-        rollCut(tl, doc.assets, action.leftItemId, action.rightItemId, action.deltaFrames)
+        engineRoll(tl, doc.assets, action.leftItemId, action.rightItemId, action.deltaFrames)
       );
 
     case "item.remove":

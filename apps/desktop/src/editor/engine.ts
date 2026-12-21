@@ -1,4 +1,4 @@
-import type { MarkerItem, Timeline, TimelineItem, TransitionItem } from "./types.ts";
+import type { MarkerItem, MediaAsset, Timeline, TimelineItem, TrackFlags, TransitionItem } from "./types.ts";
 
 /**
  * 剪辑引擎（Rust opencut-core 编译的 WebAssembly）：分割 / 删除 / 波纹删除 / 关联片段 / 主轨磁吸
@@ -56,6 +56,10 @@ export interface EnginePatch {
   upserts: Array<{ item: TimelineItem; after: string | null }>;
   markers?: MarkerItem[] | null;
   transitions?: TransitionItem[] | null;
+  tracks?: Record<string, TrackFlags> | null;
+  trackOrder?: string[] | null;
+  /** 操作自身的返回值（如修剪到播放头命中的片段 ID） */
+  result?: unknown;
   error?: string;
 }
 
@@ -106,7 +110,19 @@ export function applyPatch(tl: Timeline, patch: EnginePatch): Timeline {
     items,
     markers: patch.markers ?? tl.markers,
     transitions: patch.transitions ?? tl.transitions,
+    tracks: patch.tracks ? mergeTracks(tl.tracks, patch.tracks) : tl.tracks,
+    trackOrder: patch.trackOrder ?? tl.trackOrder,
   };
+}
+
+/** 轨道表：保留前端独有字段，未变的轨道沿用原对象 */
+function mergeTracks(prev: Record<string, TrackFlags>, next: Record<string, TrackFlags>): Record<string, TrackFlags> {
+  const out: Record<string, TrackFlags> = {};
+  for (const [id, flags] of Object.entries(next)) {
+    const old = prev[id];
+    out[id] = old && JSON.stringify({ ...old, ...flags }) === JSON.stringify(old) ? old : { ...old, ...flags };
+  }
+  return out;
 }
 
 /** 引擎只需要时间轴里剪辑规则用到的部分（选择状态等界面字段不传） */
@@ -128,4 +144,62 @@ export function engineRippleDelete(tl: Timeline, itemIds: string[]): Timeline {
 
 export function engineMagnetize(prev: Timeline, next: Timeline, force = false): Timeline {
   return applyPatch(next, engineCall("magnetize", { prev: engineTimeline(prev), next: engineTimeline(next), force }));
+}
+
+/** 执行一个剪辑操作并合并结果；返回新时间轴与操作返回值 */
+function run(op: string, tl: Timeline, args: Record<string, unknown>): { tl: Timeline; result: unknown } {
+  const patch = engineCall(op, { timeline: engineTimeline(tl), ...args });
+  return { tl: applyPatch(tl, patch), result: patch.result };
+}
+
+export function engineMove(tl: Timeline, moves: Array<{ itemId: string; startFrame: number; trackId?: string }>, solo = false): Timeline {
+  return run("move", tl, { moves, solo }).tl;
+}
+
+export function engineTrimLeft(tl: Timeline, itemId: string, newStartFrame: number, solo = false): Timeline {
+  return run("trimLeft", tl, { itemId, frame: newStartFrame, solo }).tl;
+}
+
+export function engineTrimRight(tl: Timeline, itemId: string, newEndFrame: number, solo = false): Timeline {
+  return run("trimRight", tl, { itemId, frame: newEndFrame, solo }).tl;
+}
+
+/** 修剪到播放头；返回被修剪的片段 ID（没有命中时 null） */
+export function engineTrimToPlayhead(
+  tl: Timeline,
+  frame: number,
+  leftSide: boolean,
+  ripple: boolean,
+  selectedIds: string[]
+): { tl: Timeline; targetId: string | null } {
+  const r = run("trimToPlayhead", tl, { frame, leftSide, ripple, selectedIds });
+  return { tl: r.tl, targetId: (r.result as string | null) ?? null };
+}
+
+/** 左段素材总长（帧）：滚动编辑向后延长的上限；非音视频或时长未知时不限制 */
+function leftSrcFrames(tl: Timeline, assets: MediaAsset[], leftId: string): number | null {
+  const left = tl.items.find((i) => i.id === leftId);
+  if (!left || (left.kind !== "video" && left.kind !== "audio")) return null;
+  const asset = assets.find((a) => a.id === left.sourceAssetId);
+  return asset?.durationSec ? asset.durationSec * tl.fps : null;
+}
+
+export function engineRoll(tl: Timeline, assets: MediaAsset[], leftId: string, rightId: string, delta: number): Timeline {
+  return run("roll", tl, { leftId, rightId, delta: Math.round(delta), leftSrcFrames: leftSrcFrames(tl, assets, leftId) }).tl;
+}
+
+export function engineJlCut(tl: Timeline, assets: MediaAsset[], itemId: string, mode: "J" | "L", frames: number): Timeline {
+  const right = tl.items.find((i) => i.id === itemId);
+  const left = right
+    ? tl.items.find((i) => i.id !== right.id && i.trackId === right.trackId && i.kind === right.kind && i.startFrame + i.durationInFrames === right.startFrame)
+    : undefined;
+  return run("jlCut", tl, { itemId, mode, frames: Math.round(frames), leftSrcFrames: left ? leftSrcFrames(tl, assets, left.id) : null }).tl;
+}
+
+export function engineDetachAudio(tl: Timeline, itemIds: string[]): Timeline {
+  return run("detachAudio", tl, { itemIds }).tl;
+}
+
+export function engineReattachAudio(tl: Timeline, itemIds: string[]): Timeline {
+  return run("reattachAudio", tl, { itemIds }).tl;
 }

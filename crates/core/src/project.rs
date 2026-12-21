@@ -1,5 +1,6 @@
 //! ProjectDoc V3 强类型领域模型（对齐 OpenChatCut `src/editor/*Types.ts`）
 
+use crate::keyframes::SpeedMap;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
 
@@ -648,8 +649,32 @@ impl Timeline {
         videos.len()
     }
 
-    /// 滚动编辑（与前端 `rollCut` 一致）：移动相邻两段之间的切点，总时长不变。
-    /// `left_src_frames` 为左段素材总长（帧，未知传 None）。返回实际移动的帧数。
+    /// 滚动编辑可移动的帧数（与前端 `clampRoll` 一致）：左段向后延长受素材剩余长度限制，右段向前延长受入点前素材限制，
+    /// 两段至少各留 1 帧；有速度曲线时按切点处的瞬时倍速换算。`left_src_frames` 为左段素材总长（帧，未知传 None）
+    pub fn clamp_roll(left: &TimelineItem, right: &TimelineItem, delta: i64, left_src_frames: Option<f64>) -> i64 {
+        if delta == 0 {
+            return 0;
+        }
+        let media = |i: &TimelineItem| matches!(i.kind, ClipKind::Video | ClipKind::Audio);
+        let left_rate = SpeedMap::new(left).rate_at((left.duration_in_frames - 1) as f64).max(0.05);
+        let right_rate = SpeedMap::new(right).rate_at(0.0).max(0.05);
+        if delta > 0 {
+            let room = match left_src_frames.filter(|_| media(left)) {
+                Some(total) => {
+                    let used = left.src_in_frame as f64 + SpeedMap::new(left).src_offset(left.duration_in_frames as f64);
+                    ((total - used) / left_rate).floor() as i64
+                }
+                None => i64::MAX,
+            };
+            delta.min(room).min(right.duration_in_frames - 1).max(0)
+        } else {
+            let room = if media(right) { (right.src_in_frame as f64 / right_rate).floor() as i64 } else { i64::MAX };
+            -((-delta).min(room).min(left.duration_in_frames - 1).max(0))
+        }
+    }
+
+    /// 滚动编辑（与前端 `rollCut` 一致）：移动相邻两段之间的切点，总时长不变；只动这两段（在视频上做就是 J/L 剪辑）。
+    /// 返回实际移动的帧数。
     pub fn roll_cut(&mut self, left_id: &str, right_id: &str, delta: i64, left_src_frames: Option<f64>) -> i64 {
         let (Some(left), Some(right)) = (
             self.items.iter().find(|i| i.id == left_id).cloned(),
@@ -660,23 +685,15 @@ impl Timeline {
         if left.track_id != right.track_id
             || left.start_frame + left.duration_in_frames != right.start_frame
             || self.track_locked(&left.track_id)
+            || self.track_locked(&right.track_id)
         {
             return 0;
         }
-        let lr = left.playback_rate.max(0.05);
-        let rr = right.playback_rate.max(0.05);
-        let shift = if delta > 0 {
-            let room = left_src_frames
-                .map(|total| ((total - (left.src_in_frame as f64 + left.duration_in_frames as f64 * lr)) / lr).floor() as i64)
-                .unwrap_or(i64::MAX);
-            delta.min(room).min(right.duration_in_frames - 1).max(0)
-        } else {
-            let room = (right.src_in_frame as f64 / rr).floor() as i64;
-            -((-delta).min(room).min(left.duration_in_frames - 1).max(0))
-        };
+        let shift = Self::clamp_roll(&left, &right, delta, left_src_frames);
         if shift == 0 {
             return 0;
         }
+        let right_src_in = (right.src_in_frame as f64 + SpeedMap::new(&right).src_offset(shift as f64) + 0.5).floor().max(0.0) as i64;
         for i in self.items.iter_mut() {
             if i.id == left.id {
                 i.duration_in_frames += shift;
@@ -684,7 +701,9 @@ impl Timeline {
             } else if i.id == right.id {
                 i.start_frame += shift;
                 i.duration_in_frames -= shift;
-                i.src_in_frame = (i.src_in_frame as f64 + shift as f64 * rr).round().max(0.0) as i64;
+                if matches!(i.kind, ClipKind::Video | ClipKind::Audio) {
+                    i.src_in_frame = right_src_in;
+                }
                 i.fade_in_frames = i.fade_in_frames.min(i.duration_in_frames);
                 for k in i.transform.keyframes.iter_mut() {
                     k.frame -= shift;
@@ -709,6 +728,9 @@ impl Timeline {
             .find(|i| i.track_id == right.track_id && i.kind == ClipKind::Video && i.start_frame + i.duration_in_frames == right.start_frame)
             .cloned()
             .ok_or_else(|| "该片段左边没有紧挨着的视频片段（需要两段首尾相接）".to_string())?;
+        if self.track_locked(&right.track_id) {
+            return Err("片段所在轨道已锁定".into());
+        }
         // 先试算，滚不动就不分离
         let mut probe = self.clone();
         let want = frames.max(1) * if j_cut { 1 } else { -1 };

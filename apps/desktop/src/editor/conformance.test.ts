@@ -173,6 +173,24 @@ const CASES: Case[] = [
     tool: { name: "unpack_compound", args: { itemId: "C" } },
   },
   {
+    name: "分离音频",
+    doc: talkDoc(),
+    action: { type: "item.detachAudio", itemIds: ["b"] },
+    tool: { name: "detach_audio", args: { itemIds: ["b"] } },
+  },
+  {
+    name: "J 剪辑（下一段声音先进 15 帧）",
+    doc: talkDoc(),
+    action: { type: "item.jlCut", itemId: "b", mode: "J", frames: 15 },
+    tool: { name: "jl_cut", args: { itemId: "b", mode: "J", seconds: 0.5 } },
+  },
+  {
+    name: "L 剪辑（上一段声音延续 15 帧）",
+    doc: talkDoc(),
+    action: { type: "item.jlCut", itemId: "c", mode: "L", frames: 15 },
+    tool: { name: "jl_cut", args: { itemId: "c", mode: "L", seconds: 0.5 } },
+  },
+  {
     name: "打包两个主轨片段为复合片段",
     doc: talkDoc(),
     action: { type: "item.packCompound", itemIds: ["a", "b"], compoundId: "C", subTimelineId: "sub" },

@@ -18,12 +18,35 @@ pub struct Patch {
     pub upserts: Vec<Upsert>,
     pub markers: Option<Vec<MarkerItem>>,
     pub transitions: Option<Vec<TransitionItem>>,
+    /// 轨道有增减（如分离音频新建了音频轨）时给出完整轨道表与顺序
+    pub tracks: Option<std::collections::BTreeMap<String, opencut_core::TrackFlags>>,
+    pub track_order: Option<Vec<String>>,
+    /// 操作自身的返回值（如修剪到播放头命中的片段 ID）
+    pub result: Value,
 }
 
 #[derive(Debug, Serialize)]
 pub struct Upsert {
-    pub item: TimelineItem,
+    /// 片段的完整字段（存储时省略的空值在这里显式写出，前端合并时才能区分「被清空」和「没给」）
+    pub item: Value,
     pub after: Option<String>,
+}
+
+/// 存储格式里「为空则省略」的字段在补丁里显式写出
+fn explicit_item(item: &TimelineItem) -> Value {
+    let mut v = serde_json::to_value(item).unwrap_or(Value::Null);
+    if let Some(o) = v.as_object_mut() {
+        for (k, d) in [("linkGroup", Value::Null), ("audioDetached", json!(false)), ("reversedFrom", Value::Null)] {
+            o.entry(k).or_insert(d);
+        }
+        if let Some(t) = o.get_mut("transform").and_then(Value::as_object_mut) {
+            t.entry("keyframes").or_insert(json!([]));
+            for k in ["cropLeft", "cropTop", "cropRight", "cropBottom"] {
+                t.entry(k).or_insert(json!(0));
+            }
+        }
+    }
+    v
 }
 
 /// 计算 before → after 的补丁（按 ID 建索引，线性时间）
@@ -35,7 +58,7 @@ pub fn diff(before: &Timeline, after: &Timeline) -> Patch {
     let mut prev: Option<String> = None;
     for i in &after.items {
         if old.get(i.id.as_str()).is_none_or(|o| *o != i) {
-            p.upserts.push(Upsert { item: i.clone(), after: prev.clone() });
+            p.upserts.push(Upsert { item: explicit_item(i), after: prev.clone() });
         }
         prev = Some(i.id.clone());
     }
@@ -45,7 +68,15 @@ pub fn diff(before: &Timeline, after: &Timeline) -> Patch {
     if before.transitions != after.transitions {
         p.transitions = Some(after.transitions.clone());
     }
-    p.changed = !p.removed.is_empty() || !p.upserts.is_empty() || p.markers.is_some() || p.transitions.is_some();
+    if before.tracks != after.tracks || before.track_order != after.track_order {
+        p.tracks = Some(after.tracks.clone());
+        p.track_order = Some(after.track_order.clone());
+    }
+    p.changed = !p.removed.is_empty()
+        || !p.upserts.is_empty()
+        || p.markers.is_some()
+        || p.transitions.is_some()
+        || p.tracks.is_some();
     p
 }
 
@@ -58,9 +89,30 @@ struct EditInput {
     #[serde(default)]
     item_ids: Vec<String>,
     #[serde(default)]
-    frame: i64,
+    frame: f64,
     #[serde(default)]
     right_id: String,
+    #[serde(default)]
+    moves: Vec<opencut_core::edit::MoveSpec>,
+    #[serde(default)]
+    solo: bool,
+    #[serde(default)]
+    left_side: bool,
+    #[serde(default)]
+    ripple: bool,
+    #[serde(default)]
+    selected_ids: Vec<String>,
+    #[serde(default)]
+    left_id: String,
+    #[serde(default)]
+    delta: i64,
+    #[serde(default)]
+    mode: String,
+    #[serde(default)]
+    frames: i64,
+    /// 左段素材总长（帧），滚动编辑 / J-L 剪辑向后延长时的上限
+    #[serde(default)]
+    left_src_frames: Option<f64>,
 }
 
 #[derive(Deserialize)]
@@ -74,21 +126,28 @@ struct MagnetizeInput {
 /// 执行一个剪辑操作，返回补丁 JSON（出错时 `{"error": "..."}`）
 pub fn call(op: &str, input: &str) -> Value {
     let result: Result<Patch, String> = (|| match op {
-        "split" | "remove" | "rippleDelete" => {
+        "split" | "remove" | "rippleDelete" | "move" | "trimLeft" | "trimRight" | "trimToPlayhead" | "roll" | "jlCut"
+        | "detachAudio" | "reattachAudio" => {
+            use opencut_core::edit;
             let inp: EditInput = serde_json::from_str(input).map_err(|e| format!("输入解析失败: {e}"))?;
             let mut tl = inp.timeline.clone();
-            match op {
-                "split" => {
-                    opencut_core::edit::split_linked(&mut tl, &inp.item_id, inp.frame, &inp.right_id)?;
-                }
-                "remove" => {
-                    opencut_core::edit::remove_items(&mut tl, &inp.item_ids);
-                }
-                _ => {
-                    opencut_core::edit::ripple_delete_items(&mut tl, &inp.item_ids);
-                }
-            }
-            Ok(diff(&inp.timeline, &tl))
+            let result = match op {
+                "split" => json!(edit::split_linked(&mut tl, &inp.item_id, inp.frame.round() as i64, &inp.right_id)?),
+                "remove" => json!(edit::remove_items(&mut tl, &inp.item_ids)),
+                "rippleDelete" => json!(edit::ripple_delete_items(&mut tl, &inp.item_ids)),
+                "move" => json!(edit::move_items(&mut tl, &inp.moves, inp.solo)),
+                "trimLeft" => json!(edit::trim_left(&mut tl, &inp.item_id, inp.frame, inp.solo)),
+                "trimRight" => json!(edit::trim_right(&mut tl, &inp.item_id, inp.frame, inp.solo)),
+                "trimToPlayhead" => json!(edit::trim_to_playhead(&mut tl, inp.frame, inp.left_side, inp.ripple, &inp.selected_ids)),
+                "roll" => json!(tl.roll_cut(&inp.left_id, &inp.right_id, inp.delta, inp.left_src_frames)),
+                // 前端语义：滚不动时什么都不做（不报错）
+                "jlCut" => json!(tl.jl_cut(&inp.item_id, inp.mode == "J", inp.frames, inp.left_src_frames).unwrap_or(0)),
+                "detachAudio" => json!(tl.detach_audio(&inp.item_ids)),
+                _ => json!(tl.reattach_audio(&inp.item_ids)),
+            };
+            let mut p = diff(&inp.timeline, &tl);
+            p.result = result;
+            Ok(p)
         }
         "magnetize" => {
             let inp: MagnetizeInput = serde_json::from_str(input).map_err(|e| format!("输入解析失败: {e}"))?;
@@ -158,6 +217,8 @@ mod tests {
         assert_eq!(ups[1]["item"]["id"], "b");
         assert_eq!(ups[1]["after"], "a");
         assert_eq!(ups[1]["item"]["srcInFrame"], 50);
+        assert_eq!(ups[1]["item"]["audioDetached"], false, "空值显式写出");
+        assert!(ups[1]["item"]["linkGroup"].is_null());
         assert!(call("split", &json!({ "timeline": tl, "itemId": "a", "frame": 0, "rightId": "b" }).to_string())["error"].is_string());
     }
 }
