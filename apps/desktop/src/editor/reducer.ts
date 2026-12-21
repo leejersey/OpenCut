@@ -12,6 +12,7 @@ import {
 import { captionPreset, captionStyleOf } from "./captions.ts";
 import { magnetize, mainTrackId } from "./magnetic.ts";
 import { relinkedAsset } from "./relink.ts";
+import { packCompound, unpackCompound } from "./compound.ts";
 import { applySpeedCurve, clearSpeedCurve, rateAt, SPEED_CURVES, srcLength, srcOffset } from "./speedCurve.ts";
 import {
   detachAudio,
@@ -73,6 +74,10 @@ export type AtomicAction =
   | { type: "item.unreverse"; itemId: string }
   /** 变速曲线：套用预设（源内容不变、按平均速度重算时长；对齐的关联片段一起套用），curve = null 清除 */
   | { type: "item.setSpeedCurve"; itemId: string; curve: string | null }
+  /** 打包为复合片段（选中片段移进子时间轴，原位置换成一个复合片段） */
+  | { type: "item.packCompound"; itemIds: string[]; compoundId?: string; subTimelineId?: string }
+  /** 解包复合片段 */
+  | { type: "item.unpackCompound"; itemId: string; idSuffix?: string }
   /** 滚动编辑：移动相邻两段之间的切点（⌥ 拖动切点） */
   | { type: "item.roll"; leftItemId: string; rightItemId: string; deltaFrames: number }
   | { type: "item.split"; itemId: string; splitFrame: number; rightItemId?: string }
@@ -136,6 +141,8 @@ export const MUTATING_ACTION_TYPES = new Set<AtomicAction["type"]>([
   "item.roll",
   "item.freezeFrame",
   "item.setSpeedCurve",
+  "item.packCompound",
+  "item.unpackCompound",
   "item.reverse",
   "item.unreverse",
   "item.split",
@@ -1008,6 +1015,15 @@ function reduceAction(doc: ProjectDoc, action: AtomicAction): ProjectDoc {
           }),
         };
       });
+
+    case "item.packCompound":
+      return packCompound(doc, getActiveTimeline(doc), action.itemIds, {
+        compoundId: action.compoundId ?? `clip_${crypto.randomUUID().replace(/-/g, "")}`,
+        subTimelineId: action.subTimelineId ?? `tl_cmp_${crypto.randomUUID().replace(/-/g, "")}`,
+      });
+
+    case "item.unpackCompound":
+      return unpackCompound(doc, getActiveTimeline(doc), action.itemId, action.idSuffix ?? crypto.randomUUID().slice(0, 6));
 
     case "item.setSpeedCurve":
       return updateActiveTimeline(doc, (tl) => {

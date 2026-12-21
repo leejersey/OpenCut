@@ -1041,6 +1041,9 @@ impl GpuCompositor {
         preview_h: u32,
     ) -> GpuResult<RenderedTimelineFrame> {
         let start = Instant::now();
+        // 复合片段展开成虚拟片段后再合成
+        let flat = opencut_core::compound::flatten_active(doc);
+        let doc = flat.as_ref().unwrap_or(doc);
         let tl = doc
             .timelines
             .iter()

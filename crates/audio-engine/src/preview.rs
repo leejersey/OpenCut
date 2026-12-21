@@ -34,6 +34,9 @@ impl PreviewAudioMixer {
 
     /// 混音活跃时间轴 `[start_frame, start_frame + frame_count)`，返回交错立体声 f32
     pub fn mix_window(&self, doc: &ProjectDoc, start_frame: i64, frame_count: i64) -> Vec<f32> {
+        // 复合片段展开成虚拟片段后再混音
+        let flat = opencut_core::compound::flatten_active(doc);
+        let doc = flat.as_ref().unwrap_or(doc);
         let spec = AudioEngineSpec::default();
         let Some(tl) = doc
             .timelines
@@ -195,6 +198,8 @@ impl PreviewAudioMixer {
 
     /// 提前为工程内全部音视频素材生成规整 PCM（导入素材 / 打开工程后调用）
     pub fn prewarm(&self, doc: &ProjectDoc) {
+        let flat = opencut_core::compound::flatten_active(doc);
+        let doc = flat.as_ref().unwrap_or(doc);
         for asset in &doc.assets {
             if matches!(asset.kind, opencut_core::MediaKind::Video | opencut_core::MediaKind::Audio) {
                 let path = asset.original_file_path.as_deref().unwrap_or(asset.src.as_str());

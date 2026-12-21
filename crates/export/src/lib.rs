@@ -357,6 +357,9 @@ where
     F: FnMut(ExportProgress),
 {
     let started = Instant::now();
+    // 复合片段展开一次，后面整段导出都用展开后的工程
+    let flat = opencut_core::compound::flatten_active(doc);
+    let doc = flat.as_ref().unwrap_or(doc);
     let (tl_w, tl_h, tl_fps, tl_total_frames) = compute_timeline_end_frame(doc)?;
     let width = ensure_even(req.width.unwrap_or(tl_w));
     let height = ensure_even(req.height.unwrap_or(tl_h));

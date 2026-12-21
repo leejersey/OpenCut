@@ -44,6 +44,7 @@ import type { TranscriptEditPayload, TranscriptView } from "./editor/transcriptV
 import { playbackDiag } from "./editor/playbackDiag";
 import { relativeTime, snapshotTitle } from "./editor/versions";
 import { srcLength, srcOffset } from "./editor/speedCurve";
+import { flattenTimeline } from "./editor/compound";
 import {
   BITRATE_OPTIONS,
   BUILTIN_PRESETS,
@@ -288,7 +289,8 @@ export function App() {
   const doc = history.present;
   const previewDoc = previewingDraft && pendingProposal ? pendingProposal.resultDoc : doc;
   const timeline = useMemo(() => getActiveTimeline(doc), [doc]);
-  const previewTimeline = useMemo(() => getActiveTimeline(previewDoc), [previewDoc]);
+  // 预览用展开后的时间轴：复合片段展开成虚拟片段，预跑播放 / 混音机制直接复用
+  const previewTimeline = useMemo(() => flattenTimeline(previewDoc, getActiveTimeline(previewDoc)), [previewDoc]);
   const selectedItem = useMemo(
     () => timeline.items.find((i) => i.id === timeline.selectedId) ?? null,
     [timeline]
@@ -2165,7 +2167,7 @@ export function App() {
           onRefineCuts={handleRefineCuts}
           onZoomJumpCuts={handleZoomJumpCuts}
           onNormalizeLoudness={handleNormalizeLoudness}
-          timelineList={doc.timelines.map((t) => ({ id: t.id, name: t.name }))}
+          timelineList={doc.timelines.filter((t) => !t.isCompound).map((t) => ({ id: t.id, name: t.name }))}
           onSwitchTimeline={(timelineId) => dispatch({ type: "tl.switch", timelineId })}
           onReframe={handleReframe}
           onSplitAtPlayhead={(allTracks = false) =>
@@ -2209,6 +2211,11 @@ export function App() {
           onDuplicateItem={(itemId) => dispatch({ type: "item.duplicate", itemId })}
           onFreezeFrame={(itemId) => void handleFreezeFrame(itemId)}
           onReverse={(itemId) => void handleReverse(itemId)}
+          onPackCompound={(itemIds) => {
+            dispatch({ type: "item.packCompound", itemIds });
+            setStatusMessage("已打包为复合片段（右键可解包，⌘Z 撤回）");
+          }}
+          onUnpackCompound={(itemId) => dispatch({ type: "item.unpackCompound", itemId })}
           onAddTextAtFrame={(frame) => {
             const clip = buildTextClip(doc, "OpenCut 文字层", frame, timeline.fps * 3);
             dispatch({ type: "item.add", item: clip });

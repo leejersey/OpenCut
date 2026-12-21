@@ -130,6 +130,9 @@ interface TimelinePanelProps {
   onFreezeFrame: (itemId: string) => void;
   /** 倒放 / 取消倒放 */
   onReverse: (itemId: string) => void;
+  /** 打包为复合片段 / 解包 */
+  onPackCompound: (itemIds: string[]) => void;
+  onUnpackCompound: (itemId: string) => void;
   onAddTextAtFrame: (frame: number) => void;
   onAddTrack: (kind: TrackKind) => void;
   onRemoveTrack: (trackId: string) => void;
@@ -361,6 +364,8 @@ export const TimelinePanel = memo(function TimelinePanel({
   onDuplicateItem,
   onFreezeFrame,
   onReverse,
+  onPackCompound,
+  onUnpackCompound,
   onAddTextAtFrame,
   onAddTrack,
   onRemoveTrack,
@@ -1982,6 +1987,29 @@ export const TimelinePanel = memo(function TimelinePanel({
                   title="在播放头处插入 3 秒静帧，后面的内容顺延"
                 >
                   定格帧（3 秒）
+                </button>
+              )}
+              {contextMenu.item.kind === "sequence" ? (
+                <button
+                  onClick={() => {
+                    onUnpackCompound(contextMenu.item.id);
+                    setContextMenu(null);
+                  }}
+                  title="把复合片段里的片段放回时间轴"
+                >
+                  解包复合片段
+                </button>
+              ) : (
+                <button
+                  onClick={() => {
+                    onPackCompound(
+                      timeline.selectedIds.includes(contextMenu.item.id) ? timeline.selectedIds : [contextMenu.item.id]
+                    );
+                    setContextMenu(null);
+                  }}
+                  title="把选中的片段打包成一个复合片段（整体移动、加效果）"
+                >
+                  打包为复合片段{timeline.selectedIds.length > 1 && timeline.selectedIds.includes(contextMenu.item.id) ? `（${timeline.selectedIds.length} 个）` : ""}
                 </button>
               )}
               {(contextMenu.item.kind === "video" || contextMenu.item.kind === "audio") && (

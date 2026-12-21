@@ -3017,3 +3017,12 @@ body,
 .speed-graph {
   display: block;
 }
+
+/* 复合片段 */
+.clip-block.sequence {
+  background: linear-gradient(135deg, rgba(168, 85, 247, 0.55), rgba(99, 102, 241, 0.45));
+  border-color: rgba(196, 181, 253, 0.7);
+}
+.clip-block.sequence .clip-label::before {
+  content: "▣ ";
+}

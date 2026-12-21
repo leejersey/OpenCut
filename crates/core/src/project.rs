@@ -120,6 +120,9 @@ pub struct Timeline {
     /// 主轨磁吸：主轨（最底层视频轨）片段首尾相接，其他轨道跟随主轨内容移动（编辑器前端执行）
     #[serde(default = "default_true")]
     pub magnetic: bool,
+    /// 复合片段的子时间轴（不在时间轴切换器里显示）
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub is_compound: bool,
     #[serde(default)]
     pub selected_id: Option<String>,
     #[serde(default)]
@@ -154,6 +157,7 @@ impl Timeline {
             transitions: Vec::new(),
             caption_style: crate::captions::CaptionStyle::default(),
             magnetic: true,
+            is_compound: false,
             markers: Vec::new(),
             captions_hidden: false,
             selected_id: None,

@@ -146,6 +146,8 @@ export interface MarkerItem {
 
 export interface Timeline {
   id: string;
+  /** 复合片段的子时间轴（不在时间轴切换器里显示） */
+  isCompound?: boolean;
   name: string;
   order: number;
   fps: number;
