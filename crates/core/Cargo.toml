@@ -4,10 +4,15 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+default = ["runtime"]
+# 生成 ID / 取当前时间（ProjectDoc::new）；编译到 WebAssembly 的剪辑引擎关闭该特性
+runtime = ["dep:chrono", "dep:uuid"]
+
 [dependencies]
 async-trait.workspace = true
-chrono.workspace = true
+chrono = { workspace = true, optional = true }
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
-uuid.workspace = true
+uuid = { workspace = true, optional = true }

@@ -2,6 +2,7 @@ import { Component, StrictMode, type ErrorInfo, type ReactNode } from "react";
 import { createRoot } from "react-dom/client";
 import { invoke } from "@tauri-apps/api/core";
 import { App } from "./App";
+import { loadEngine } from "./editor/engine";
 import "./styles.css";
 import "./theme-pro.css";
 
@@ -84,10 +85,15 @@ class AppErrorBoundary extends Component<{ children: ReactNode }, ErrorBoundaryS
   }
 }
 
-createRoot(document.getElementById("root")!).render(
-  <StrictMode>
-    <AppErrorBoundary>
-      <App />
-    </AppErrorBoundary>
-  </StrictMode>
-);
+// 剪辑引擎（WebAssembly）加载完再渲染：剪辑操作同步调用它
+loadEngine()
+  .catch((err) => reportError(`剪辑引擎加载失败: ${String(err?.stack ?? err)}`))
+  .finally(() => {
+    createRoot(document.getElementById("root")!).render(
+      <StrictMode>
+        <AppErrorBoundary>
+          <App />
+        </AppErrorBoundary>
+      </StrictMode>
+    );
+  });

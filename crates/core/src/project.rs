@@ -22,6 +22,7 @@ pub struct ProjectDoc {
 }
 
 impl ProjectDoc {
+    #[cfg(feature = "runtime")]
     pub fn new(name: impl Into<String>) -> Self {
         let now = chrono::Utc::now().to_rfc3339();
         let timeline_id = format!("tl_{}", uuid::Uuid::new_v4().simple());

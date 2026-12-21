@@ -13,6 +13,7 @@ import { captionPreset, captionStyleOf } from "./captions.ts";
 import { magnetize, mainTrackId } from "./magnetic.ts";
 import { relinkedAsset } from "./relink.ts";
 import { packCompound, unpackCompound } from "./compound.ts";
+import { engineRemove, engineRippleDelete, engineSplit } from "./engine.ts";
 import { applySpeedCurve, clearSpeedCurve, rateAt, SPEED_CURVES, srcLength, srcOffset } from "./speedCurve.ts";
 import {
   detachAudio,
@@ -27,7 +28,7 @@ import {
   unlinkItems,
 } from "./linked.ts";
 import { applyZoomPreset, evalTransform, planJumpCutZoom, shiftTransform, splitTransform, ZOOM_PRESETS } from "./keyframes.ts";
-import { findNextAdjacent, pruneTransitions } from "./transitions.ts";
+import { findNextAdjacent } from "./transitions.ts";
 
 export type AtomicAction =
   | { type: "project.rename"; name: string }
@@ -548,86 +549,15 @@ function reduceAction(doc: ProjectDoc, action: AtomicAction): ProjectDoc {
 
     case "item.split":
       return updateActiveTimeline(doc, (tl) => {
-        const idx = tl.items.findIndex((i) => i.id === action.itemId);
-        if (idx < 0) return tl;
-        const item = tl.items[idx];
-        if (tl.tracks[item.trackId]?.locked) return tl;
-
+        const item = tl.items.find((i) => i.id === action.itemId);
+        if (!item || tl.tracks[item.trackId]?.locked) return tl;
         const cutFrame = Math.round(action.splitFrame);
         const offset = cutFrame - item.startFrame;
         if (offset <= 0 || offset >= item.durationInFrames) return tl;
-
-        const leftDuration = offset;
-        const rightDuration = item.durationInFrames - offset;
+        // 分割规则（关键帧拆分、源入点、关联片段一起分割、转场改接右半段）由剪辑引擎执行，与 AI 工具同一份实现
         const rightId = action.rightItemId ?? `clip_${crypto.randomUUID().replace(/-/g, "")}`;
-        const rightSrcIn =
-          item.kind === "video" || item.kind === "audio"
-            ? item.srcInFrame + Math.round(srcOffset(item, offset))
-            : item.srcInFrame;
-
-        const [leftTransform, rightTransform] = splitTransform(item.transform, offset);
-        const leftItem: TimelineItem = {
-          ...item,
-          transform: leftTransform,
-          durationInFrames: leftDuration,
-          fadeInFrames: Math.min(item.fadeInFrames, leftDuration),
-          fadeOutFrames: 0,
-        };
-        const rightItem: TimelineItem = {
-          ...item,
-          transform: rightTransform,
-          id: rightId,
-          startFrame: cutFrame,
-          durationInFrames: rightDuration,
-          srcInFrame: rightSrcIn,
-          fadeInFrames: 0,
-          fadeOutFrames: Math.min(item.fadeOutFrames, rightDuration),
-        };
-
-        let items = tl.items.slice();
-        items.splice(idx, 1, leftItem, rightItem);
-        // 关联片段在同一帧一起分割，右半段组成新的关联组
-        const rightIdOf = new Map<string, string>([[item.id, rightId]]);
-        const leftGroupOf = new Map<string, string | null | undefined>([[item.id, item.linkGroup]]);
-        for (const p of partnersOf(tl, item)) {
-          if (tl.tracks[p.trackId]?.locked) continue;
-          const pOffset = cutFrame - p.startFrame;
-          if (pOffset <= 0 || pOffset >= p.durationInFrames) continue;
-          const pRightId = `${rightId}_${p.kind === "audio" ? "a" : "l"}${rightIdOf.size}`;
-          const [pl, pr] = splitTransform(p.transform, pOffset);
-          const pIdx = items.findIndex((i) => i.id === p.id);
-          items.splice(
-            pIdx,
-            1,
-            { ...p, transform: pl, durationInFrames: pOffset, fadeInFrames: Math.min(p.fadeInFrames, pOffset), fadeOutFrames: 0 },
-            {
-              ...p,
-              transform: pr,
-              id: pRightId,
-              startFrame: cutFrame,
-              durationInFrames: p.durationInFrames - pOffset,
-              srcInFrame:
-                p.kind === "video" || p.kind === "audio"
-                  ? p.srcInFrame + Math.round(srcOffset(p, pOffset))
-                  : p.srcInFrame,
-              fadeInFrames: 0,
-              fadeOutFrames: Math.min(p.fadeOutFrames, p.durationInFrames - pOffset),
-            }
-          );
-          rightIdOf.set(p.id, pRightId);
-          leftGroupOf.set(p.id, p.linkGroup);
-        }
-        items = regroupRightHalves(items, rightIdOf, leftGroupOf);
-        return {
-          ...tl,
-          items,
-          // 原片段作为前一段的转场，现在由右半段与下一片段相接
-          transitions: (tl.transitions ?? []).map((t) =>
-            t.outgoingItemId === item.id ? { ...t, outgoingItemId: rightId } : t
-          ),
-          selectedId: rightId,
-          selectedIds: [rightId],
-        };
+        const next = engineSplit(tl, item.id, cutFrame, rightId);
+        return next === tl ? tl : { ...next, selectedId: rightId, selectedIds: [rightId] };
       });
 
     case "item.splitAtPlayhead":
@@ -1051,57 +981,21 @@ function reduceAction(doc: ProjectDoc, action: AtomicAction): ProjectDoc {
     case "item.remove":
       return updateActiveTimeline(doc, (tl) => {
         const removeSet = new Set(action.itemIds);
-        const nextItems = tl.items.filter((i) => {
-          if (!removeSet.has(i.id)) return true;
-          return Boolean(tl.tracks[i.trackId]?.locked);
-        });
-        if (nextItems.length === tl.items.length) return tl;
-        const remainingSelected = tl.selectedIds.filter((id) => !removeSet.has(id));
-        return pruneTransitions({
-          ...tl,
-          items: nextItems,
-          selectedIds: remainingSelected,
-          selectedId: remainingSelected[0] ?? null,
-        });
+        // 删除规则（关联片段一起删、锁定轨道跳过、转场清理）由剪辑引擎执行
+        const next = engineRemove(tl, action.itemIds);
+        if (next === tl) return tl;
+        const remainingSelected = tl.selectedIds.filter((id) => !removeSet.has(id) && next.items.some((i) => i.id === id));
+        return { ...next, selectedIds: remainingSelected, selectedId: remainingSelected[0] ?? null };
       });
 
     case "item.rippleDelete":
       return updateActiveTimeline(doc, (tl) => {
         const removeSet = new Set(action.itemIds);
-        const removedByTrack = new Map<string, TimelineItem[]>();
-        const kept: TimelineItem[] = [];
-
-        for (const item of tl.items) {
-          if (removeSet.has(item.id) && !tl.tracks[item.trackId]?.locked) {
-            const list = removedByTrack.get(item.trackId) ?? [];
-            list.push(item);
-            removedByTrack.set(item.trackId, list);
-          } else {
-            kept.push(item);
-          }
-        }
-        if (removedByTrack.size === 0) return tl;
-
-        const shifted = kept.map((item) => {
-          const removedList = removedByTrack.get(item.trackId);
-          if (!removedList || removedList.length === 0) return item;
-          let shift = 0;
-          for (const rem of removedList) {
-            if (rem.startFrame + rem.durationInFrames <= item.startFrame) {
-              shift += rem.durationInFrames;
-            }
-          }
-          if (shift === 0) return item;
-          return { ...item, startFrame: Math.max(0, item.startFrame - shift) };
-        });
-
-        const remainingSelected = tl.selectedIds.filter((id) => !removeSet.has(id));
-        return pruneTransitions({
-          ...tl,
-          items: shifted,
-          selectedIds: remainingSelected,
-          selectedId: remainingSelected[0] ?? null,
-        });
+        // 波纹删除规则（关联片段一起删、各轨按被删时长前移、锁定轨道跳过）由剪辑引擎执行
+        const next = engineRippleDelete(tl, action.itemIds);
+        if (next === tl) return tl;
+        const remainingSelected = tl.selectedIds.filter((id) => !removeSet.has(id) && next.items.some((i) => i.id === id));
+        return { ...next, selectedIds: remainingSelected, selectedId: remainingSelected[0] ?? null };
       });
 
     case "item.paste":

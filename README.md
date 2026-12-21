@@ -173,6 +173,12 @@ npm run tauri:dev
 # 3. 运行全量前后端自动化测试与构建检查
 npm test && npm run build && cargo test --workspace --offline
 
+# 3b. 修改了剪辑规则（crates/core 的 edit / magnetic）后重新构建剪辑引擎 WebAssembly
+#     手动剪辑（前端）与 AI 工具共用这份实现；首次需 `rustup target add wasm32-unknown-unknown`
+npm run build:engine
+#     手动 / AI 一致性用例：前端生成 tests/conformance/golden.json，cargo test 用 MCP 工具逐项比对；
+#     有意修改前端规则后用 `UPDATE_GOLDEN=1 npm test` 更新
+
 # 4. 查看本机硬件画像 / 打印外部 MCP 配置 / 启动 stdio MCP 桥接
 cargo run -p opencut-cli -- doctor
 cargo run -p opencut-cli -- mcp-config

@@ -146,6 +146,11 @@ fn touched_ids(prev: &Timeline, next: &Timeline) -> HashSet<String> {
 
 /// 对一次编辑的前后时间轴应用主轨磁吸（就地修改 `next`）；返回是否有改动
 pub fn magnetize(prev: &Timeline, next: &mut Timeline) -> bool {
+    magnetize_with(prev, next, false)
+}
+
+/// `force`：开启磁吸时即使主轨没变也立即收拢已有空隙
+pub fn magnetize_with(prev: &Timeline, next: &mut Timeline, force: bool) -> bool {
     if !next.magnetic {
         return false;
     }
@@ -157,7 +162,7 @@ pub fn magnetize(prev: &Timeline, next: &mut Timeline) -> bool {
     let old_main: Vec<&TimelineItem> = prev.items.iter().filter(|i| is_main(i)).collect();
     let new_main: Vec<TimelineItem> = next.items.iter().filter(|i| is_main(i)).cloned().collect();
     let same_main = old_main.len() == new_main.len() && old_main.iter().zip(&new_main).all(|(o, n)| *o == n);
-    if same_main {
+    if same_main && !force {
         return false;
     }
 

@@ -12,6 +12,7 @@ members = [
     "crates/inference",
     "crates/mcp-server",
     "crates/export",
+    "crates/edit-wasm",
 ]
 
 [workspace.package]
@@ -74,3 +75,8 @@ opt-level = 2
 
 [profile.dev.package.opencut-gpu-engine]
 opt-level = 2
+
+# 剪辑引擎 WebAssembly 按体积优化
+[profile.release.package.opencut-edit-wasm]
+opt-level = "s"
+codegen-units = 1

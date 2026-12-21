@@ -1,0 +1,14 @@
+[package]
+name = "opencut-edit-wasm"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "OpenCut 剪辑引擎（opencut-core 的剪辑操作）编译为 WebAssembly，供编辑器前端调用"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+opencut-core = { path = "../core", default-features = false }
+serde.workspace = true
+serde_json.workspace = true

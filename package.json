@@ -13,6 +13,7 @@
     "typecheck": "npm --workspace @opencut/desktop run typecheck",
     "tauri": "npm --workspace @opencut/desktop run tauri",
     "tauri:dev": "npm --workspace @opencut/desktop run tauri dev",
-    "tauri:build": "npm --workspace @opencut/desktop run tauri build"
+    "tauri:build": "npm --workspace @opencut/desktop run tauri build",
+    "build:engine": "cargo build -p opencut-edit-wasm --release --target wasm32-unknown-unknown && cp target/wasm32-unknown-unknown/release/opencut_edit_wasm.wasm apps/desktop/src/editor/engine/opencut_edit.wasm"
   }
 }

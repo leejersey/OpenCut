@@ -5,6 +5,7 @@
 pub mod captions;
 pub mod ext;
 pub mod compound;
+pub mod edit;
 pub mod keyframes;
 pub mod magnetic;
 pub mod project;
