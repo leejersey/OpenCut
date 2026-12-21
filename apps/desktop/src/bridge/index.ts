@@ -850,13 +850,18 @@ export const desktopBridge = {
   },
 
   async pickExportMp4Path(defaultName = "export.mp4"): Promise<string | null> {
+    return this.pickExportPath(defaultName, "mp4");
+  },
+
+  async pickExportPath(defaultName: string, ext: "mp4" | "m4a" | "wav"): Promise<string | null> {
     if (!isTauriRuntime()) {
       throw new Error("请在 Tauri 桌面应用中执行硬件编码导出");
     }
+    const names = { mp4: "MP4 视频", m4a: "M4A 音频", wav: "WAV 音频" };
     const dest = await save({
-      title: "选择导出 MP4 保存路径",
+      title: `选择导出 ${ext.toUpperCase()} 保存路径`,
       defaultPath: defaultName,
-      filters: [{ name: "MP4 视频", extensions: ["mp4"] }],
+      filters: [{ name: names[ext], extensions: [ext] }],
     });
     return dest ?? null;
   },
@@ -864,7 +869,14 @@ export const desktopBridge = {
   async exportProjectMp4(
     doc: ProjectDoc,
     outputPath: string,
-    options: { width?: number; height?: number; useHardwareEncoder: boolean }
+    options: {
+      width?: number;
+      height?: number;
+      useHardwareEncoder: boolean;
+      fps?: number | null;
+      videoBitrateKbps?: number | null;
+      audioOnly?: boolean;
+    }
   ): Promise<ExportSummary> {
     if (!isTauriRuntime()) {
       throw new Error("请在 Tauri 桌面应用中执行硬件编码导出");
@@ -874,6 +886,9 @@ export const desktopBridge = {
       outputPath,
       width: options.width ?? null,
       height: options.height ?? null,
+      fps: options.fps ?? null,
+      videoBitrateKbps: options.videoBitrateKbps ?? null,
+      audioOnly: options.audioOnly ?? false,
       useHardwareEncoder: options.useHardwareEncoder,
     });
   },

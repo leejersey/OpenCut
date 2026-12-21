@@ -810,6 +810,9 @@ async fn export_project_mp4(
     width: Option<u32>,
     height: Option<u32>,
     use_hardware_encoder: bool,
+    fps: Option<u32>,
+    video_bitrate_kbps: Option<u32>,
+    audio_only: Option<bool>,
 ) -> Result<ExportSummary, String> {
     let cancel_flag = Arc::clone(&state.export_cancel);
     cancel_flag.store(false, Ordering::Relaxed);
@@ -818,6 +821,9 @@ async fn export_project_mp4(
         width,
         height,
         use_hardware_encoder,
+        fps,
+        video_bitrate_kbps,
+        audio_only: audio_only.unwrap_or(false),
     };
 
     tokio::task::spawn_blocking(move || {

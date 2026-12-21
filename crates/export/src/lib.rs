@@ -46,6 +46,25 @@ pub struct ExportRequest {
     pub width: Option<u32>,
     pub height: Option<u32>,
     pub use_hardware_encoder: bool,
+    /// 输出帧率（缺省跟随时间轴）：按时间换算取时间轴帧
+    #[serde(default)]
+    pub fps: Option<u32>,
+    /// 视频码率（kbps，缺省按分辨率与帧率估算）
+    #[serde(default)]
+    pub video_bitrate_kbps: Option<u32>,
+    /// 只导出声音（按输出文件扩展名：.wav 无损，其余 AAC）
+    #[serde(default)]
+    pub audio_only: bool,
+}
+
+/// 自动码率：约 0.12 bit/像素/帧，最低 4Mbps（1080p30 ≈ 7.5Mbps，4K30 ≈ 30Mbps）
+pub fn auto_bitrate_kbps(width: u32, height: u32, fps: u32) -> u32 {
+    ((width as f64 * height as f64 * fps as f64 * 0.12 / 1000.0) as u32).max(4000)
+}
+
+/// 输出第 k 帧对应的时间轴帧（输出帧率与时间轴帧率不同时按时间换算）
+pub fn timeline_frame_for_output(k: i64, tl_fps: u32, out_fps: u32) -> i64 {
+    (k as f64 * tl_fps.max(1) as f64 / out_fps.max(1) as f64 + 1e-6).floor() as i64
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -188,6 +207,8 @@ fn run_encode_pass<F>(
     height: u32,
     fps: u32,
     total_frames: i64,
+    tl_fps: u32,
+    bitrate_kbps: u32,
     video_encoder: &str,
     cancel_flag: &AtomicBool,
     started: Instant,
@@ -221,10 +242,11 @@ where
         "yuv420p".into(),
     ];
 
+    let kbps = format!("{bitrate_kbps}k");
     if video_encoder == "libx264" {
-        args.extend(["-preset".into(), "medium".into(), "-crf".into(), "19".into()]);
+        args.extend(["-preset".into(), "medium".into(), "-b:v".into(), kbps.clone(), "-maxrate".into(), format!("{}k", bitrate_kbps * 3 / 2), "-bufsize".into(), format!("{}k", bitrate_kbps * 2)]);
     } else if video_encoder.contains("videotoolbox") {
-        args.extend(["-b:v".into(), "8M".into()]);
+        args.extend(["-b:v".into(), kbps]);
     }
 
     args.extend([
@@ -279,7 +301,7 @@ where
             return Err(ExportError::Cancelled);
         }
 
-        let rendered = match compositor.render_timeline_frame(doc, frame, width, height) {
+        let rendered = match compositor.render_timeline_frame(doc, timeline_frame_for_output(frame, tl_fps, fps), width, height) {
             Ok(r) => r,
             Err(e) => {
                 drop(frame_tx);
@@ -334,9 +356,13 @@ where
     F: FnMut(ExportProgress),
 {
     let started = Instant::now();
-    let (tl_w, tl_h, fps, total_frames) = compute_timeline_end_frame(doc)?;
+    let (tl_w, tl_h, tl_fps, tl_total_frames) = compute_timeline_end_frame(doc)?;
     let width = ensure_even(req.width.unwrap_or(tl_w));
     let height = ensure_even(req.height.unwrap_or(tl_h));
+    let fps = req.fps.filter(|f| (1..=120).contains(f)).unwrap_or(tl_fps);
+    // 输出帧数按时长换算
+    let total_frames = ((tl_total_frames as f64) * fps as f64 / tl_fps as f64).round().max(1.0) as i64;
+    let bitrate_kbps = req.video_bitrate_kbps.unwrap_or_else(|| auto_bitrate_kbps(width, height, fps));
 
     if let Some(parent) = req.output_path.parent() {
         if !parent.as_os_str().is_empty() {
@@ -348,7 +374,39 @@ where
         "opencut_export_mix_{}.wav",
         uuid::Uuid::new_v4().simple()
     ));
-    prepare_mixed_audio_wav(doc, total_frames, &tmp_wav)?;
+    prepare_mixed_audio_wav(doc, tl_total_frames, &tmp_wav)?;
+
+    if req.audio_only {
+        // 只导出声音：WAV 直接拷贝，其余编码为 AAC
+        let wav_out = req.output_path.extension().is_some_and(|e| e.eq_ignore_ascii_case("wav"));
+        let result = if wav_out {
+            std::fs::copy(&tmp_wav, &req.output_path).map(|_| ()).map_err(ExportError::from)
+        } else {
+            let out = Command::new(resolve_ffmpeg_bin())
+                .args(["-y", "-v", "error", "-i"])
+                .arg(&tmp_wav)
+                .args(["-c:a", "aac", "-b:a", "256k", "-movflags", "+faststart"])
+                .arg(&req.output_path)
+                .output()?;
+            if out.status.success() {
+                Ok(())
+            } else {
+                Err(ExportError::Encoder(String::from_utf8_lossy(&out.stderr).trim().to_string()))
+            }
+        };
+        let _ = std::fs::remove_file(&tmp_wav);
+        result?;
+        return Ok(ExportSummary {
+            output_path: req.output_path.to_string_lossy().to_string(),
+            width: 0,
+            height: 0,
+            fps: tl_fps,
+            total_frames: tl_total_frames,
+            used_encoder: if wav_out { "pcm".into() } else { "aac".into() },
+            elapsed_ms: started.elapsed().as_millis() as u64,
+            file_size_bytes: std::fs::metadata(&req.output_path)?.len(),
+        });
+    }
 
     let mut compositor = GpuCompositor::new().map_err(|e| ExportError::Gpu(e.to_string()))?;
     let codec = current_hw_codec();
@@ -368,6 +426,8 @@ where
         height,
         fps,
         total_frames,
+        tl_fps,
+        bitrate_kbps,
         &used_encoder,
         cancel_flag,
         started,
@@ -390,6 +450,8 @@ where
             height,
             fps,
             total_frames,
+            tl_fps,
+            bitrate_kbps,
             &used_encoder,
             cancel_flag,
             started,
@@ -524,11 +586,60 @@ mod tests {
                 width: Some(640),
                 height: Some(360),
                 use_hardware_encoder: true,
+                fps: None,
+                video_bitrate_kbps: None,
+                audio_only: false,
             },
             &cancel,
             |_p| progress_hits += 1,
         )
         .expect("export mp4");
+
+        // 4b. 改帧率（30 → 15）：帧数减半、时长不变；仅导出声音
+        let out15 = out_mp4.with_extension("15fps.mp4");
+        let s15 = export_project_to_mp4(
+            &doc,
+            &ExportRequest {
+                output_path: out15.clone(),
+                width: Some(320),
+                height: Some(180),
+                use_hardware_encoder: true,
+                fps: Some(15),
+                video_bitrate_kbps: Some(2000),
+                audio_only: false,
+            },
+            &cancel,
+            |_| {},
+        )
+        .expect("export 15fps");
+        assert_eq!(s15.fps, 15);
+        assert_eq!(s15.total_frames, (summary.total_frames + 1) / 2);
+        let p15 = probe_media_file(&out15).unwrap();
+        assert!((p15.fps.unwrap_or(0.0) - 15.0).abs() < 0.5, "{:?}", p15.fps);
+        assert!((p15.duration_sec.unwrap_or(0.0) - probe_media_file(&out_mp4).unwrap().duration_sec.unwrap_or(0.0)).abs() < 0.15);
+        let _ = std::fs::remove_file(&out15);
+        for ext in ["wav", "m4a"] {
+            let out_a = out_mp4.with_extension(ext);
+            let sa = export_project_to_mp4(
+                &doc,
+                &ExportRequest {
+                    output_path: out_a.clone(),
+                    width: None,
+                    height: None,
+                    use_hardware_encoder: true,
+                    fps: None,
+                    video_bitrate_kbps: None,
+                    audio_only: true,
+                },
+                &cancel,
+                |_| {},
+            )
+            .expect("export audio only");
+            let pa = probe_media_file(&out_a).unwrap();
+            assert!(pa.has_audio && !pa.has_video, "{ext} 只有声音");
+            assert!(sa.file_size_bytes > 1000);
+            let _ = std::fs::remove_file(&out_a);
+        }
 
         // 4. 用 ffprobe 严格校验导出的 MP4 分辨率、音视频双轨与时长
         let probed = probe_media_file(&out_mp4).expect("ffprobe exported mp4");
@@ -593,7 +704,7 @@ mod tests {
             let cancel = AtomicBool::new(false);
             let r = export_project_to_mp4(
                 &doc,
-                &ExportRequest { output_path: out_clone, width: Some(320), height: Some(180), use_hardware_encoder: true },
+                &ExportRequest { output_path: out_clone, width: Some(320), height: Some(180), use_hardware_encoder: true, fps: None, video_bitrate_kbps: None, audio_only: false },
                 &cancel,
                 |_| {},
             );

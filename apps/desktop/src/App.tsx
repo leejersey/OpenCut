@@ -43,6 +43,19 @@ import { waveformBucketsFor, type WaveformData } from "./editor/timelineView";
 import type { TranscriptEditPayload, TranscriptView } from "./editor/transcriptView";
 import { playbackDiag } from "./editor/playbackDiag";
 import { relativeTime, snapshotTitle } from "./editor/versions";
+import {
+  BITRATE_OPTIONS,
+  BUILTIN_PRESETS,
+  FPS_OPTIONS,
+  RESOLUTION_OPTIONS,
+  describeSettings,
+  exportDims,
+  loadUserPresets,
+  outputExtension,
+  saveUserPresets,
+  type ExportPreset,
+  type ExportSettings,
+} from "./editor/exportPresets";
 import { VersionsModal } from "./components/VersionsModal";
 import {
   durationMismatchSec,
@@ -228,8 +241,19 @@ export function App() {
   const [savingAsr, setSavingAsr] = useState(false);
   const [mcpInfo, setMcpInfo] = useState<McpConnectionInfo | null>(null);
   const [showExportModal, setShowExportModal] = useState(false);
-  const [exportRes, setExportRes] = useState<"source" | "1080p" | "720p">("1080p");
-  const [exportUseHw, setExportUseHw] = useState(true);
+  // 导出设置：上次用的设置记在本机；预设 = 内置 + 我的预设
+  const [exportSettings, setExportSettings] = useState<ExportSettings>(() => {
+    try {
+      const raw = localStorage.getItem("opencut.exportSettings");
+      return raw ? { ...BUILTIN_PRESETS[0].settings, ...(JSON.parse(raw) as Partial<ExportSettings>) } : BUILTIN_PRESETS[0].settings;
+    } catch {
+      return BUILTIN_PRESETS[0].settings;
+    }
+  });
+  const [userExportPresets, setUserExportPresets] = useState<ExportPreset[]>(() => loadUserPresets());
+  useEffect(() => {
+    localStorage.setItem("opencut.exportSettings", JSON.stringify(exportSettings));
+  }, [exportSettings]);
   const [exporting, setExporting] = useState(false);
   const [exportProgress, setExportProgress] = useState<ExportProgress | null>(null);
   // 剪辑代理：源文件路径 → 状态；开关存本机偏好
@@ -1658,21 +1682,23 @@ export function App() {
         );
         return;
       }
-      const dest = await desktopBridge.pickExportMp4Path(`${doc.name || "opencut"}.mp4`);
+      const ext = outputExtension(exportSettings);
+      const dest = await desktopBridge.pickExportPath(`${doc.name || "opencut"}.${ext}`, ext);
       if (!dest) return;
-      const dims =
-        exportRes === "720p"
-          ? { width: 1280, height: 720 }
-          : exportRes === "1080p"
-          ? { width: 1920, height: 1080 }
-          : { width: timeline.width, height: timeline.height };
+      const dims = exportDims(exportSettings, timeline.width, timeline.height) ?? {
+        width: timeline.width,
+        height: timeline.height,
+      };
 
       setExporting(true);
       setExportProgress(null);
       setExportSummary(null);
       const summary = await desktopBridge.exportProjectMp4(doc, dest, {
         ...dims,
-        useHardwareEncoder: exportUseHw,
+        useHardwareEncoder: exportSettings.useHw,
+        fps: exportSettings.fps,
+        videoBitrateKbps: exportSettings.bitrateMbps ? exportSettings.bitrateMbps * 1000 : null,
+        audioOnly: exportSettings.audioOnly,
       });
       setExportSummary(summary);
       setStatusMessage(
@@ -2270,7 +2296,7 @@ export function App() {
         <div className="modal-backdrop" onClick={() => !exporting && setShowExportModal(false)}>
           <div className="modal-card" onClick={(e) => e.stopPropagation()}>
             <div className="panel-header">
-              <span>Rust GPU 硬件编码导出（MP4）</span>
+              <span>导出</span>
               <button
                 className="btn-xs"
                 disabled={exporting}
@@ -2280,30 +2306,144 @@ export function App() {
               </button>
             </div>
             <div className="panel-body mcp-modal-body">
-              <div className="field-group">
-                <label>输出分辨率</label>
-                <select
-                  className="project-select"
-                  value={exportRes}
-                  disabled={exporting}
-                  onChange={(e) => setExportRes(e.target.value as "source" | "1080p" | "720p")}
-                >
-                  <option value="1080p">1080p (1920×1080)</option>
-                  <option value="720p">720p (1280×720)</option>
-                  <option value="source">
-                    工程原始尺寸 ({timeline.width}×{timeline.height})
-                  </option>
-                </select>
-              </div>
-              <label className="field-row">
-                <span>优先启用硬件编码（macOS VideoToolbox，失败自动退 libx264）</span>
-                <input
-                  type="checkbox"
-                  checked={exportUseHw}
-                  disabled={exporting}
-                  onChange={(e) => setExportUseHw(e.target.checked)}
-                />
-              </label>
+              {(() => {
+                const all = [...BUILTIN_PRESETS, ...userExportPresets];
+                const same = (a: ExportSettings, b: ExportSettings) => JSON.stringify(a) === JSON.stringify(b);
+                const current = all.find((p) => same(p.settings, exportSettings));
+                const set = (patch: Partial<ExportSettings>) => setExportSettings((s) => ({ ...s, ...patch }));
+                return (
+                  <>
+                    <div className="field-group">
+                      <label>导出预设</label>
+                      <div className="export-preset-row">
+                        <select
+                          className="project-select"
+                          value={current?.id ?? "custom"}
+                          disabled={exporting}
+                          onChange={(e) => {
+                            const p = all.find((x) => x.id === e.target.value);
+                            if (p) setExportSettings(p.settings);
+                          }}
+                        >
+                          {all.map((p) => (
+                            <option key={p.id} value={p.id}>
+                              {p.builtin ? p.name : `我的预设 · ${p.name}`}
+                            </option>
+                          ))}
+                          {!current && <option value="custom">自定义</option>}
+                        </select>
+                        {current && !current.builtin ? (
+                          <button
+                            className="btn-xs danger"
+                            disabled={exporting}
+                            onClick={() => {
+                              const next = userExportPresets.filter((p) => p.id !== current.id);
+                              setUserExportPresets(next);
+                              saveUserPresets(next);
+                            }}
+                          >
+                            删除预设
+                          </button>
+                        ) : !current ? (
+                          <button
+                            className="btn-xs"
+                            disabled={exporting}
+                            onClick={() => {
+                              const name = window.prompt("给这组导出设置起个名字（如「抖音 60 帧」）");
+                              if (!name?.trim()) return;
+                              const next = [...userExportPresets, { id: `user_${Date.now()}`, name: name.trim(), settings: exportSettings }];
+                              setUserExportPresets(next);
+                              saveUserPresets(next);
+                            }}
+                          >
+                            存为我的预设
+                          </button>
+                        ) : null}
+                      </div>
+                      <p className="muted small-hint">
+                        {describeSettings(exportSettings, timeline.width, timeline.height, timeline.fps)}
+                      </p>
+                    </div>
+                    <div className="field-group">
+                      <label>导出内容</label>
+                      <select
+                        className="project-select"
+                        value={exportSettings.audioOnly ? exportSettings.audioFormat : "video"}
+                        disabled={exporting}
+                        onChange={(e) =>
+                          e.target.value === "video"
+                            ? set({ audioOnly: false })
+                            : set({ audioOnly: true, audioFormat: e.target.value as "m4a" | "wav" })
+                        }
+                      >
+                        <option value="video">视频 MP4（画面 + 声音）</option>
+                        <option value="m4a">仅音频 M4A</option>
+                        <option value="wav">仅音频 WAV（无损）</option>
+                      </select>
+                    </div>
+                    {!exportSettings.audioOnly && (
+                      <>
+                        <div className="field-group">
+                          <label>分辨率（保持工程画面比例）</label>
+                          <select
+                            className="project-select"
+                            value={exportSettings.longSide ?? "source"}
+                            disabled={exporting}
+                            onChange={(e) => set({ longSide: e.target.value === "source" ? null : Number(e.target.value) })}
+                          >
+                            {RESOLUTION_OPTIONS.map((o) => (
+                              <option key={o.label} value={o.value ?? "source"}>
+                                {o.value === null ? `${o.label}（${timeline.width}×${timeline.height}）` : o.label}
+                              </option>
+                            ))}
+                          </select>
+                        </div>
+                        <div className="field-group export-two-col">
+                          <label>
+                            帧率
+                            <select
+                              className="project-select"
+                              value={exportSettings.fps ?? "auto"}
+                              disabled={exporting}
+                              onChange={(e) => set({ fps: e.target.value === "auto" ? null : Number(e.target.value) })}
+                            >
+                              {FPS_OPTIONS.map((f) => (
+                                <option key={f ?? "auto"} value={f ?? "auto"}>
+                                  {f === null ? `跟随工程（${timeline.fps}fps）` : `${f}fps`}
+                                </option>
+                              ))}
+                            </select>
+                          </label>
+                          <label>
+                            码率
+                            <select
+                              className="project-select"
+                              value={exportSettings.bitrateMbps ?? "auto"}
+                              disabled={exporting}
+                              onChange={(e) => set({ bitrateMbps: e.target.value === "auto" ? null : Number(e.target.value) })}
+                            >
+                              {BITRATE_OPTIONS.map((b) => (
+                                <option key={b ?? "auto"} value={b ?? "auto"}>
+                                  {b === null ? "自动（按分辨率）" : `${b} Mbps`}
+                                </option>
+                              ))}
+                            </select>
+                          </label>
+                        </div>
+                        <label className="field-row">
+                          <span>优先启用硬件编码（macOS VideoToolbox，失败自动退 libx264）</span>
+                          <input
+                            type="checkbox"
+                            checked={exportSettings.useHw}
+                            disabled={exporting}
+                            onChange={(e) => set({ useHw: e.target.checked })}
+                          />
+                        </label>
+                      </>
+                    )}
+                  </>
+                );
+              })()}
 
               {exportProgress && (
                 <div className="export-progress-box">

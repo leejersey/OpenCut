@@ -2962,3 +2962,21 @@ body,
   gap: 4px;
   flex: none;
 }
+.export-preset-row {
+  display: flex;
+  gap: 6px;
+  align-items: center;
+}
+.export-preset-row .project-select {
+  flex: 1;
+}
+.export-two-col {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 8px;
+}
+.export-two-col label {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
