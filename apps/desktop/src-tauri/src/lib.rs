@@ -578,7 +578,42 @@ fn report_frontend_error(message: String) {
 
 #[tauri::command]
 fn exit_app(app: tauri::AppHandle) {
+    EXIT_ALLOWED.store(true, Ordering::SeqCst);
     app.exit(0);
+}
+
+/// 前端已落盘（或超时）后才真正退出
+static EXIT_ALLOWED: AtomicBool = AtomicBool::new(false);
+static EXIT_REQUESTED: AtomicBool = AtomicBool::new(false);
+/// 前端已收到退出通知（之后由前端负责落盘并调用 exit_app / cancel_exit）
+static EXIT_ACKED: AtomicBool = AtomicBool::new(false);
+
+/// 关闭窗口 / ⌘Q：先通知前端把未保存的修改写入，再由前端调用 exit_app；前端 5 秒内没有响应（界面卡死）则直接退出
+fn request_exit_after_flush(app: &tauri::AppHandle) {
+    if EXIT_REQUESTED.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    EXIT_ACKED.store(false, Ordering::SeqCst);
+    let _ = app.emit("app-exit-requested", ());
+    let handle = app.clone();
+    std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_secs(5));
+        if EXIT_REQUESTED.load(Ordering::SeqCst) && !EXIT_ACKED.load(Ordering::SeqCst) {
+            EXIT_ALLOWED.store(true, Ordering::SeqCst);
+            handle.exit(0);
+        }
+    });
+}
+
+#[tauri::command]
+fn ack_exit() {
+    EXIT_ACKED.store(true, Ordering::SeqCst);
+}
+
+/// 用户选择不退出（例如保存失败后想留下来处理）
+#[tauri::command]
+fn cancel_exit() {
+    EXIT_REQUESTED.store(false, Ordering::SeqCst);
 }
 
 /// 素材离线检测：返回每个路径的文件是否存在
@@ -927,6 +962,7 @@ pub fn run() {
         skills_dir: paths.skills_dir.clone(),
         bound_port: Arc::new(Mutex::new(DEFAULT_MCP_PORT)),
         active_project_id: Arc::new(Mutex::new(None)),
+        pinned_project_id: Arc::new(std::sync::Mutex::new(None)),
         change_tx: change_tx.clone(),
     };
     let mcp_for_bg = mcp_state.clone();
@@ -1041,6 +1077,8 @@ pub fn run() {
             get_asset_playable_audio,
             get_asset_playable_video,
             get_local_asr_status,
+            ack_exit,
+            cancel_exit,
             list_asr_models,
             download_asr_model,
             cancel_asr_model_download,
@@ -1066,6 +1104,23 @@ pub fn run() {
             export_project_mp4,
             cancel_export,
         ])
-        .run(tauri::generate_context!())
-        .expect("启动 OpenCut Tauri 应用失败");
+        .on_window_event(|window, event| {
+            if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                if !EXIT_ALLOWED.load(Ordering::SeqCst) {
+                    api.prevent_close();
+                    request_exit_after_flush(tauri::Manager::app_handle(window));
+                }
+            }
+        })
+        .build(tauri::generate_context!())
+        .expect("启动 OpenCut Tauri 应用失败")
+        .run(|app, event| {
+            // ⌘Q / 菜单退出：同样先落盘
+            if let tauri::RunEvent::ExitRequested { api, code, .. } = &event {
+                if code.is_none() && !EXIT_ALLOWED.load(Ordering::SeqCst) {
+                    api.prevent_exit();
+                    request_exit_after_flush(app);
+                }
+            }
+        });
 }

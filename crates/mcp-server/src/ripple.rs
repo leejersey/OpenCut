@@ -81,7 +81,7 @@ pub struct RippleReport {
     pub moved_markers: usize,
 }
 
-/// 把映射套用到时间轴上 `should_move` 返回 true 的片段与全部标记。
+/// 把映射套用到时间轴上 `should_move` 返回 true 的片段（锁定轨道除外）与全部标记。
 ///
 /// - 起点按映射移动，时长保持（B-Roll / 贴纸作为覆盖层不被压缩）；
 /// - 原本与口播内容同时结束的片段（如铺满全片的背景音乐），结尾跟随新的口播结尾；
@@ -92,8 +92,11 @@ where
 {
     let (_, span_end) = map.old_span();
     let mut report = RippleReport::default();
+    // 锁定轨道不跟随（与前端主轨磁吸规则一致）
+    let locked: std::collections::HashSet<String> =
+        tl.tracks.iter().filter(|(_, f)| f.locked).map(|(id, _)| id.clone()).collect();
     for item in tl.items.iter_mut() {
-        if !should_move(item) {
+        if locked.contains(&item.track_id) || !should_move(item) {
             continue;
         }
         let old_start = item.start_frame;

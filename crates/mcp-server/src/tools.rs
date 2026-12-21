@@ -731,6 +731,10 @@ fn format_transcript_segments_for_agent(resp: &LocalTranscribeResponse) -> Vec<V
 }
 
 fn resolve_target_project_id(state: &McpServerState) -> Result<String, String> {
+    // Agent 执行期间只操作本轮开始时的工程（界面切换工程不影响）
+    if let Some(id) = crate::guard::pinned_project(state) {
+        return Ok(id);
+    }
     if let Some(id) = state
         .active_project_id
         .lock()
@@ -764,7 +768,16 @@ fn load_target_doc(state: &McpServerState) -> Result<ProjectDoc, String> {
 fn save_and_notify(state: &McpServerState, doc: ProjectDoc, expected_rev: u64) -> Result<ProjectDoc, String> {
     let project_id = doc.id.clone();
     let tool = CURRENT_TOOL.with(|t| t.borrow().clone());
-    record_touched(state, &doc, &tool);
+    // 统一护栏：锁定轨道上的内容不允许被任何工具改动
+    let before = crate::edit_session::get(&project_id)
+        .map(|s| s.doc)
+        .or_else(|| state.store.load_project(&project_id).ok().flatten());
+    if let Some(before) = &before {
+        if let Some(msg) = crate::guard::locked_track_violation(before, &doc) {
+            return Err(msg);
+        }
+    }
+    record_touched(before.as_ref(), &doc, &tool);
     if crate::edit_session::update_doc(&project_id, doc.clone(), &tool) {
         // 草稿不落盘，只通知界面刷新草稿审阅卡片
         let _ = state.change_tx.send(format!("draft:{project_id}"));
@@ -781,10 +794,7 @@ fn save_and_notify(state: &McpServerState, doc: ProjectDoc, expected_rev: u64) -
 }
 
 /// 记下本次修改涉及的片段（与修改前的活跃时间轴比较），供 view_timeline_frames(changes) 看图验收
-fn record_touched(state: &McpServerState, doc: &ProjectDoc, tool: &str) {
-    let before = crate::edit_session::get(&doc.id)
-        .map(|s| s.doc)
-        .or_else(|| state.store.load_project(&doc.id).ok().flatten());
+fn record_touched(before: Option<&ProjectDoc>, doc: &ProjectDoc, tool: &str) {
     let Some(before) = before else { return };
     let (Some(old), Some(new)) = (
         before.timelines.iter().find(|t| t.id == doc.active_timeline_id),
@@ -1116,6 +1126,7 @@ fn dispatch_tool(state: &McpServerState, name: &str, args: &Value) -> Result<Val
                 .create_project(project_name)
                 .map_err(|e| e.to_string())?;
             *state.active_project_id.lock().expect("active lock") = Some(doc.id.clone());
+            crate::guard::repin_if_pinned(state, &doc.id);
             let _ = state.store.set_kv("lastProjectId", &doc.id);
             let _ = state.change_tx.send(doc.id.clone());
             Ok(text_result(json!({ "created": doc })))
@@ -1134,6 +1145,7 @@ fn dispatch_tool(state: &McpServerState, name: &str, args: &Value) -> Result<Val
                 return Err(format!("工程不存在: {id}"));
             }
             *state.active_project_id.lock().expect("active lock") = Some(id.to_string());
+            crate::guard::repin_if_pinned(state, id);
             Ok(text_result(json!({ "activeProjectId": id })))
         }
 

@@ -582,6 +582,17 @@ export const desktopBridge = {
     return invoke<string>("write_playback_diag", { report });
   },
 
+  /** 收到退出通知后立即确认（后端不再超时强制退出） */
+  async ackExit(): Promise<void> {
+    if (!isTauriRuntime()) return;
+    await invoke("ack_exit");
+  },
+
+  async cancelExit(): Promise<void> {
+    if (!isTauriRuntime()) return;
+    await invoke("cancel_exit");
+  },
+
   async exitApp(): Promise<void> {
     if (!isTauriRuntime()) return;
     await invoke("exit_app");

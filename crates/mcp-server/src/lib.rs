@@ -10,6 +10,7 @@ pub mod builtin_agent;
 pub mod clip_ops;
 pub mod cut_snap;
 pub mod edit_session;
+pub mod guard;
 pub mod highlights;
 pub mod inspect;
 pub mod reframe;
@@ -52,6 +53,8 @@ pub struct McpServerState {
     pub skills_dir: PathBuf,
     pub bound_port: Arc<Mutex<u16>>,
     pub active_project_id: Arc<Mutex<Option<String>>>,
+    /// Agent 执行期间固定的目标工程：本轮全部工具调用只操作该工程，界面切换工程不影响（见 `guard::pin_project`）
+    pub pinned_project_id: Arc<Mutex<Option<String>>>,
     pub change_tx: broadcast::Sender<String>,
 }
 
@@ -408,6 +411,7 @@ mod tests {
             skills_dir: std::env::temp_dir().join("opencut_test_skills_none"),
             bound_port: Arc::new(Mutex::new(5199)),
             active_project_id: Arc::new(Mutex::new(None)),
+            pinned_project_id: Arc::new(std::sync::Mutex::new(None)),
             change_tx: tx,
         };
         let app = build_router(state);

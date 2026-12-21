@@ -969,6 +969,8 @@ pub async fn run_external_agent_turn_with_progress(
 ) -> Result<ExternalAgentTurnResponse, String> {
     let project_id = req.project_id.clone();
     let prompt = req.prompt.clone();
+    // 本轮全部工具调用固定操作这个工程（用户在界面切换工程也不会改到别的工程），本函数返回时解除
+    let _pin = crate::guard::pin_project(state, &project_id);
     // 需要用户确认的审批模式：本轮修改全部进入草稿，跑完后由用户在界面应用 / 放弃
     let manual = crate::edit_session::approval_mode(&state.store) == "manual";
     if manual {

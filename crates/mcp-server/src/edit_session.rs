@@ -265,6 +265,7 @@ mod tests {
             skills_dir: std::env::temp_dir(),
             bound_port: Arc::new(std::sync::Mutex::new(0)),
             active_project_id: Arc::new(std::sync::Mutex::new(Some(saved.id.clone()))),
+            pinned_project_id: Arc::new(std::sync::Mutex::new(None)),
             change_tx: tx,
         };
         (state, saved.id)

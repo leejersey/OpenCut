@@ -445,6 +445,35 @@ export function App() {
     return () => window.clearTimeout(timer);
   }, [doc, persistDoc, ready]);
 
+  // 关闭窗口 / ⌘Q：后端先通知这里把未保存的修改写入，再真正退出
+  const flushSaveRef = useRef(flushSaveNow);
+  flushSaveRef.current = flushSaveNow;
+  useEffect(() => {
+    if (!isTauriRuntime()) return;
+    let unlisten: (() => void) | null = null;
+    listen("app-exit-requested", async () => {
+      await desktopBridge.ackExit().catch(() => {});
+      try {
+        // 保存最多等 10 秒，避免磁盘异常时无法退出
+        await Promise.race([
+          flushSaveRef.current(),
+          new Promise((_, reject) => window.setTimeout(() => reject(new Error("保存超时")), 10_000)),
+        ]);
+      } catch (err) {
+        if (!window.confirm(`工程保存失败（${String(err)}），仍要退出吗？未保存的修改会丢失。`)) {
+          await desktopBridge.cancelExit().catch(() => {});
+          return;
+        }
+      }
+      await desktopBridge.exitApp();
+    })
+      .then((fn) => {
+        unlisten = fn;
+      })
+      .catch(() => {});
+    return () => unlisten?.();
+  }, []);
+
   // 监听 Tauri 2 原生系统文件拖放（零拷贝注册）
   useEffect(() => {
     if (!isTauriRuntime()) return;
@@ -1450,7 +1479,27 @@ export function App() {
     }
   }, [doc.id, flushSaveNow]);
 
+  /** 切换 / 新建工程前：AI 执行中不允许；先把当前工程未落盘的修改写入（防抖等待中的修改不会丢） */
+  const prepareLeaveProject = async (): Promise<boolean> => {
+    if (agentRunningRef.current) {
+      setStatusMessage("AI 正在修改当前工程，请等它完成或点「停止」后再切换工程");
+      return false;
+    }
+    try {
+      await flushSaveNow();
+      return true;
+    } catch (err) {
+      return window.confirm(`当前工程保存失败（${String(err)}），仍要离开吗？未保存的修改会丢失。`);
+    }
+  };
+
   const handleSwitchProject = async (id: string) => {
+    if (id === doc.id || !(await prepareLeaveProject())) return;
+    await openProjectInEditor(id);
+  };
+
+  /** 载入工程到编辑器（调用方负责先处理当前工程的保存） */
+  const openProjectInEditor = async (id: string) => {
     const loaded = await desktopBridge.loadProject(id);
     if (!loaded) return;
     setIsPlaying(false);
@@ -1462,6 +1511,7 @@ export function App() {
   };
 
   const handleCreateProject = async () => {
+    if (!(await prepareLeaveProject())) return;
     const name = window.prompt("新建工程名称", `新剪辑工程 ${projects.length + 1}`);
     if (!name) return;
     const created = await desktopBridge.createProject(name);
@@ -1479,12 +1529,16 @@ export function App() {
       setStatusMessage("至少保留 1 个工程");
       return;
     }
+    if (agentRunningRef.current) {
+      setStatusMessage("AI 正在修改当前工程，请等它完成或点「停止」后再删除");
+      return;
+    }
     if (!window.confirm(`确定删除工程「${doc.name}」吗？`)) return;
     await desktopBridge.deleteProject(doc.id);
     const remaining = await desktopBridge.listProjects();
     setProjects(remaining);
     if (remaining[0]) {
-      await handleSwitchProject(remaining[0].id);
+      await openProjectInEditor(remaining[0].id);
     }
   };
 
@@ -1733,8 +1787,9 @@ export function App() {
           <select
             className="project-select"
             value={doc.id}
-            onChange={(e) => handleSwitchProject(e.target.value)}
-            title="切换工程"
+            onChange={(e) => void handleSwitchProject(e.target.value)}
+            disabled={agentRunning}
+            title={agentRunning ? "AI 正在修改当前工程，完成后才能切换" : "切换工程"}
           >
             {projects.map((p) => (
               <option key={p.id} value={p.id}>
