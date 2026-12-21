@@ -908,6 +908,11 @@ pub fn run() {
         })
         .setup(move |app| {
             let _ = proxy_app.set(app.handle().clone());
+            // Agent 执行过程（工具调用 / 阶段说明）实时推给 AI 面板
+            let activity_app = app.handle().clone();
+            opencut_mcp_server::activity::set_sink(Arc::new(move |event: &serde_json::Value| {
+                let _ = activity_app.emit("agent-activity", event.clone());
+            }));
             let app_handle = app.handle().clone();
             let mut rx = change_tx.subscribe();
             tauri::async_runtime::spawn(async move {

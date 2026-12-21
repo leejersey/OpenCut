@@ -3,6 +3,7 @@
 // 工具清单是一个很大的 json! 字面量，超出默认宏递归深度
 #![recursion_limit = "512"]
 
+pub mod activity;
 pub mod agent_bridge;
 pub mod auth;
 pub mod builtin_agent;

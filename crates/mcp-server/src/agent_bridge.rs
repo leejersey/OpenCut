@@ -776,6 +776,70 @@ async fn run_cancellable_command(
     result.map_err(|e| format!("等待 Agent CLI 输出失败: {e}"))
 }
 
+/// 同 `run_cancellable_command`，但逐行读取 stdout 并回调 `on_line`（用于 Codex `--json` 事件流实时展示进度）
+async fn run_streaming_command<F>(
+    mut cmd: Command,
+    running_pid: &std::sync::Arc<std::sync::Mutex<Option<u32>>>,
+    mut on_line: F,
+) -> Result<std::process::Output, String>
+where
+    F: FnMut(&str),
+{
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
+    cmd.stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .stdin(std::process::Stdio::null());
+    let mut child = cmd.spawn().map_err(|e| format!("启动 Agent CLI 失败: {e}"))?;
+    if let Some(pid) = child.id() {
+        *running_pid.lock().expect("pid lock") = Some(pid);
+    }
+    let stdout = child.stdout.take().ok_or("无法读取 Agent CLI 输出")?;
+    let mut stderr = child.stderr.take().ok_or("无法读取 Agent CLI 错误输出")?;
+    let err_task = tokio::spawn(async move {
+        let mut buf = Vec::new();
+        let _ = stderr.read_to_end(&mut buf).await;
+        buf
+    });
+    let mut lines = BufReader::new(stdout).lines();
+    let mut out = Vec::new();
+    while let Ok(Some(line)) = lines.next_line().await {
+        on_line(&line);
+        out.extend_from_slice(line.as_bytes());
+        out.push(b'\n');
+    }
+    let status = child.wait().await;
+    *running_pid.lock().expect("pid lock") = None;
+    let status = status.map_err(|e| format!("等待 Agent CLI 输出失败: {e}"))?;
+    let stderr = err_task.await.unwrap_or_default();
+    Ok(std::process::Output { status, stdout: out, stderr })
+}
+
+/// Codex `exec --json` 的一行事件：阶段说明转给 AI 面板，返回最终回复（如有）
+fn handle_codex_event(line: &str) -> Option<String> {
+    let v: Value = serde_json::from_str(line).ok()?;
+    if v["type"] != "item.completed" {
+        return None;
+    }
+    let item = &v["item"];
+    match item["type"].as_str()? {
+        "agent_message" => {
+            let text = item["text"].as_str()?.to_string();
+            if item["phase"].as_str() == Some("final_answer") {
+                return Some(text);
+            }
+            crate::activity::emit_message(&text);
+            None
+        }
+        "reasoning" => {
+            if let Some(t) = item["text"].as_str().or(item["summary"].as_str()) {
+                crate::activity::emit(json!({ "kind": "thinking", "text": t.trim() }));
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
 /// 终止当前正在运行的外部 Agent CLI 进程
 pub fn cancel_running_agent(running_pid: &std::sync::Arc<std::sync::Mutex<Option<u32>>>) -> bool {
     // 内置 Agent 在两步之间检查该标记；正在进行的模型请求由下面结束 curl 进程中断
@@ -1044,6 +1108,7 @@ async fn run_external_agent_turn_inner(
                 .env("PATH", build_augmented_path(&bin))
                 .args([
                     "exec",
+                    "--json",
                     "--ignore-user-config",
                     "--ignore-rules",
                     "--ephemeral",
@@ -1070,11 +1135,19 @@ async fn run_external_agent_turn_inner(
                     &last_msg_path.to_string_lossy(),
                     &full_prompt,
                 ]);
-            let output = run_cancellable_command(cmd, &running_pid).await?;
+            // --json 事件流：Codex 每段阶段说明实时显示在 AI 面板，工具调用由 MCP 端上报
+            let mut streamed_final: Option<String> = None;
+            let output = run_streaming_command(cmd, &running_pid, |line| {
+                if let Some(t) = handle_codex_event(line) {
+                    streamed_final = Some(t);
+                }
+            })
+            .await?;
             let last_msg = std::fs::read_to_string(&last_msg_path)
                 .ok()
                 .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty());
+                .filter(|s| !s.is_empty())
+                .or(streamed_final.filter(|s| !s.trim().is_empty()));
             let _ = std::fs::remove_file(&last_msg_path);
 
             if !output.status.success() {
@@ -1085,8 +1158,8 @@ async fn run_external_agent_turn_inner(
                     if stderr.trim().is_empty() { stdout.trim() } else { stderr.trim() }
                 ));
             }
-            let reply = last_msg
-                .unwrap_or_else(|| String::from_utf8_lossy(&output.stdout).trim().to_string());
+            // 没有最终回复时不要把 JSON 事件流原样展示给用户
+            let reply = last_msg.unwrap_or_default();
             Ok(ExternalAgentTurnResponse {
                 agent_id: req.agent_id,
                 model: req.model,
@@ -1199,6 +1272,20 @@ mod tests {
         assert!(block.contains("需求7") && !block.contains("别的工程"));
         clear_agent_history(&store, "p1");
         assert!(load_agent_history(&store, "p1").is_empty());
+    }
+
+    #[test]
+    fn codex_json_events_map_to_messages_and_final_reply() {
+        assert_eq!(handle_codex_event(r#"{"type":"turn.started"}"#), None);
+        assert_eq!(
+            handle_codex_event(r#"{"type":"item.completed","item":{"id":"i1","type":"agent_message","text":"我先读取逐字稿","phase":"commentary"}}"#),
+            None
+        );
+        assert_eq!(
+            handle_codex_event(r#"{"type":"item.completed","item":{"id":"i2","type":"agent_message","text":"完成","phase":"final_answer"}}"#).as_deref(),
+            Some("完成")
+        );
+        assert_eq!(handle_codex_event("not json"), None);
     }
 
     #[test]

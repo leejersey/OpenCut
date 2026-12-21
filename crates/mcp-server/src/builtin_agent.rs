@@ -369,10 +369,12 @@ fn run_anthropic(
             .collect::<Vec<_>>()
             .join("\n");
         if !text.trim().is_empty() {
-            final_text = text;
+            final_text = text.clone();
         }
         match stop {
             "tool_use" => {
+                // 调工具前的说明（如「先读取逐字稿」）实时显示在 AI 面板
+                crate::activity::emit_message(&text);
                 let mut results = Vec::new();
                 for block in content.as_array().into_iter().flatten().filter(|b| b["type"] == "tool_use") {
                     check_cancel()?;
@@ -450,6 +452,9 @@ fn run_openai(
             final_text = t.to_string();
         }
         let calls = msg["tool_calls"].as_array().cloned().unwrap_or_default();
+        if !calls.is_empty() {
+            crate::activity::emit_message(msg["content"].as_str().unwrap_or(""));
+        }
         messages.push(msg);
         if calls.is_empty() {
             return Ok(final_text);

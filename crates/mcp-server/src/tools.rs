@@ -1079,10 +1079,16 @@ thread_local! {
 
 pub fn handle_tool_call(state: &McpServerState, name: &str, args: &Value) -> Value {
     CURRENT_TOOL.with(|t| *t.borrow_mut() = name.to_string());
-    match dispatch_tool(state, name, args) {
+    // 执行过程实时上报给 AI 面板（所有 Agent 的工具调用都经过这里）
+    let call_id = crate::activity::next_call_id();
+    crate::activity::tool_start(call_id, name, args);
+    let started = std::time::Instant::now();
+    let res = match dispatch_tool(state, name, args) {
         Ok(res) => res,
         Err(err) => error_result(err),
-    }
+    };
+    crate::activity::tool_end(call_id, name, &res, started.elapsed().as_millis());
+    res
 }
 
 fn dispatch_tool(state: &McpServerState, name: &str, args: &Value) -> Result<Value, String> {

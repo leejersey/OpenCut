@@ -10,12 +10,16 @@ import {
   type SkillSummary,
 } from "../bridge";
 import type { ProjectDoc } from "../editor/types";
+import { applyActivityEvent, currentActivity, formatMs, type ActivityEvent, type ActivityStep } from "../agent/activity";
 
 interface ChatMessage {
   id: string;
   role: "user" | "assistant";
   text: string;
   meta?: string;
+  /** 本轮执行过程（完成后折叠显示） */
+  steps?: ActivityStep[];
+  elapsedSec?: number;
 }
 
 interface AgentPanelProps {
@@ -141,6 +145,33 @@ export function AgentPanel({
       .catch(() => {});
     return () => unlisten?.();
   }, [running]);
+  /** 本轮执行过程：工具调用（开始 / 结束）与 Agent 的阶段说明，来自后端 agent-activity 事件 */
+  const [steps, setSteps] = useState<ActivityStep[]>([]);
+  const stepsRef = useRef<ActivityStep[]>([]);
+  const [nowMs, setNowMs] = useState(() => Date.now());
+  useEffect(() => {
+    if (!running || !isTauriRuntime()) return;
+    let unlisten: (() => void) | null = null;
+    listen<ActivityEvent>("agent-activity", (e) => {
+      stepsRef.current = applyActivityEvent(stepsRef.current, e.payload, Date.now());
+      setSteps(stepsRef.current);
+    })
+      .then((fn) => {
+        unlisten = fn;
+      })
+      .catch(() => {});
+    const timer = window.setInterval(() => setNowMs(Date.now()), 1000);
+    return () => {
+      unlisten?.();
+      window.clearInterval(timer);
+    };
+  }, [running]);
+  const stepsEndRef = useRef<HTMLDivElement | null>(null);
+  useEffect(() => {
+    stepsEndRef.current?.scrollIntoView({ block: "nearest" });
+  }, [steps.length]);
+  const activityNow = useMemo(() => currentActivity(steps, nowMs), [steps, nowMs]);
+
   useEffect(() => {
     onRunningChange?.(running);
   }, [onRunningChange, running]);
@@ -349,6 +380,9 @@ export function AgentPanel({
     setInput("");
     setPopoverOpen(false);
     setMessages((prev) => [...prev, { id: `u_${Date.now()}`, role: "user", text: prompt }]);
+    stepsRef.current = [];
+    setSteps([]);
+    const turnStarted = Date.now();
     setRunning(true);
 
     try {
@@ -368,8 +402,10 @@ export function AgentPanel({
           {
             id: `a_${Date.now()}`,
             role: "assistant",
-            text: res.reply,
+            text: res.reply || "已完成。",
             meta: `${activeProvider.name} · ${activeModelOption?.label ?? selectedModel} · ${selectedEffort}`,
+            steps: stepsRef.current,
+            elapsedSec: Math.round((Date.now() - turnStarted) / 1000),
           },
         ]);
       } else {
@@ -384,7 +420,13 @@ export function AgentPanel({
     } catch (err) {
       setMessages((prev) => [
         ...prev,
-        { id: `e_${Date.now()}`, role: "assistant", text: `执行失败：${String(err)}` },
+        {
+          id: `e_${Date.now()}`,
+          role: "assistant",
+          text: `执行失败：${String(err)}`,
+          steps: stepsRef.current,
+          elapsedSec: Math.round((Date.now() - turnStarted) / 1000),
+        },
       ]);
     } finally {
       setRunning(false);
@@ -423,9 +465,26 @@ export function AgentPanel({
         {messages.map((m) => (
           <div key={m.id} className={`chat-bubble ${m.role}`}>
             {m.meta && <div className="chat-meta">{m.meta}</div>}
+            {m.steps && m.steps.length > 0 && (
+              <details className="agent-steps-done">
+                <summary>
+                  执行过程（{m.steps.filter((x) => x.kind === "tool").length} 步
+                  {m.elapsedSec !== undefined ? `，用时 ${m.elapsedSec}s` : ""}
+                  {m.steps.some((x) => x.status === "error") ? `，${m.steps.filter((x) => x.status === "error").length} 步出错` : ""}）
+                </summary>
+                <ActivityList steps={m.steps} />
+              </details>
+            )}
             {m.text}
           </div>
         ))}
+
+        {running && steps.length > 0 && (
+          <div className="agent-steps-live">
+            <ActivityList steps={steps} nowMs={nowMs} />
+            <div ref={stepsEndRef} />
+          </div>
+        )}
 
         {pendingProposal && (
           <div className="draft-card">
@@ -495,8 +554,8 @@ export function AgentPanel({
           <span className="running-pulse-dot" />
           <span className="running-label">
             {activeProvider?.name ?? "Agent"} · {activeModelOption?.label ?? selectedModel}{" "}
-            {selectedAgentId === "builtin" ? `正在剪辑…${progressStep ? `（${progressStep}）` : ""}` : "正在通过 MCP 剪辑…"} 已耗时{" "}
-            {elapsedSec}s
+            {activityNow.text ?? (selectedAgentId === "builtin" && progressStep ? progressStep : "思考中…")}
+            {activityNow.idleSec >= 5 ? `（${activityNow.idleSec}s）` : ""} · 第 {activityNow.toolCount} 步 · 已耗时 {elapsedSec}s
           </span>
           <button
             type="button"
@@ -747,5 +806,32 @@ export function AgentPanel({
         </form>
       </div>
     </div>
+  );
+}
+
+function ActivityList({ steps, nowMs }: { steps: ActivityStep[]; nowMs?: number }) {
+  return (
+    <ol className="agent-steps">
+      {steps.map((st) =>
+        st.kind === "tool" ? (
+          <li key={st.id} className={`agent-step tool ${st.status}`}>
+            <span className="agent-step-icon">{st.status === "running" ? <span className="agent-step-spinner" /> : st.status === "ok" ? "✓" : "✗"}</span>
+            <span className="agent-step-label">
+              {st.label}
+              {st.detail ? <span className="agent-step-detail"> · {st.detail}</span> : null}
+              {st.summary ? <span className={`agent-step-summary ${st.status}`}> — {st.summary}</span> : null}
+            </span>
+            <span className="agent-step-time">
+              {st.status === "running" && nowMs ? formatMs(nowMs - st.startedAt) : st.ms !== undefined ? formatMs(st.ms) : ""}
+            </span>
+          </li>
+        ) : (
+          <li key={st.id} className={`agent-step ${st.kind}`}>
+            <span className="agent-step-icon">{st.kind === "thinking" ? "💭" : "💬"}</span>
+            <span className="agent-step-label">{st.label}</span>
+          </li>
+        )
+      )}
+    </ol>
   );
 }
