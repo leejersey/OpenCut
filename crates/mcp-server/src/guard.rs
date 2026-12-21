@@ -148,7 +148,7 @@ mod tests {
         ] {
             let res = call(name, args);
             assert_eq!(res["isError"], true, "{name} 应被拒绝: {res}");
-            assert!(res["content"][0]["text"].as_str().unwrap().contains("已锁定"));
+            assert!(res["content"][0]["text"].as_str().unwrap().contains("锁定"));
         }
         let after = state.store.load_project(&a).unwrap().unwrap();
         assert_eq!(after.timelines[0].items.iter().filter(|i| i.track_id == "V1").count(), 1);

@@ -765,13 +765,22 @@ fn load_target_doc(state: &McpServerState) -> Result<ProjectDoc, String> {
         .ok_or_else(|| format!("目标工程不存在: {id}"))
 }
 
-fn save_and_notify(state: &McpServerState, doc: ProjectDoc, expected_rev: u64) -> Result<ProjectDoc, String> {
+fn save_and_notify(state: &McpServerState, mut doc: ProjectDoc, expected_rev: u64) -> Result<ProjectDoc, String> {
     let project_id = doc.id.clone();
     let tool = CURRENT_TOOL.with(|t| t.borrow().clone());
-    // 统一护栏：锁定轨道上的内容不允许被任何工具改动
     let before = crate::edit_session::get(&project_id)
         .map(|s| s.doc)
         .or_else(|| state.store.load_project(&project_id).ok().flatten());
+    // 与手动剪辑同一规则：编辑后对活跃时间轴应用主轨磁吸（主轨首尾相接，其他轨道跟随主轨内容）
+    if let Some(before) = &before {
+        if let (Some(prev), Some(next)) = (
+            before.timelines.iter().find(|t| t.id == doc.active_timeline_id),
+            doc.timelines.iter_mut().find(|t| t.id == before.active_timeline_id),
+        ) {
+            opencut_core::magnetic::magnetize(prev, next);
+        }
+    }
+    // 统一护栏：锁定轨道上的内容不允许被任何工具改动
     if let Some(before) = &before {
         if let Some(msg) = crate::guard::locked_track_violation(before, &doc) {
             return Err(msg);
@@ -1274,58 +1283,12 @@ fn dispatch_tool(state: &McpServerState, name: &str, args: &Value) -> Result<Val
             let split_frame = args["splitFrame"]
                 .as_i64()
                 .ok_or_else(|| "缺少 splitFrame 参数".to_string())?;
-
             let mut doc = load_target_doc(state)?;
             let expected = doc.revision;
-            let active_id = doc.active_timeline_id.clone();
-            let tl = doc
-                .timelines
-                .iter_mut()
-                .find(|t| t.id == active_id)
-                .ok_or_else(|| "未找到活跃时间轴".to_string())?;
-
-            let idx = tl
-                .items
-                .iter()
-                .position(|i| i.id == item_id)
-                .ok_or_else(|| format!("未找到片段: {item_id}"))?;
-            let item = tl.items[idx].clone();
-            let offset = split_frame - item.start_frame;
-            if offset <= 0 || offset >= item.duration_in_frames {
-                return Err(format!(
-                    "切分帧 {split_frame} 不在片段区间 ({}, {}) 内",
-                    item.start_frame,
-                    item.start_frame + item.duration_in_frames
-                ));
-            }
-
-            let right_src_in = if item.kind == ClipKind::Video || item.kind == ClipKind::Audio {
-                item.src_in_frame + opencut_core::SpeedMap::new(&item).src_offset(offset as f64).round() as i64
-            } else {
-                item.src_in_frame
-            };
-            // 关键帧随内容拆分，拆分点两侧补当前值保证画面连续
-            let (left_keys, right_keys) = item.transform.split_keyframes(offset);
-            let mut left = item.clone();
-            left.duration_in_frames = offset;
-            left.fade_out_frames = 0;
-            left.transform.keyframes = left_keys;
-
-            let mut right = item;
-            right.transform.keyframes = right_keys;
-            right.id = format!("clip_{}", uuid::Uuid::new_v4().simple());
-            right.start_frame = split_frame;
-            right.duration_in_frames -= offset;
-            right.src_in_frame = right_src_in;
-            right.fade_in_frames = 0;
-
-            let right_id = right.id.clone();
-            tl.items[idx] = left;
-            tl.items.insert(idx + 1, right);
-            // 原片段作为前一段的转场，现在由右半段与下一片段相接
-            for t in tl.transitions.iter_mut().filter(|t| t.outgoing_item_id == item_id) {
-                t.outgoing_item_id = right_id.clone();
-            }
+            let tl = active_timeline_mut(&mut doc)?;
+            // 与手动分割同一规则：关联片段（分离出的原声）在同一帧一起分割
+            let right_id = format!("clip_{}", uuid::Uuid::new_v4().simple());
+            crate::clip_ops::split_linked(tl, item_id, split_frame, &right_id)?;
             let saved = save_and_notify(state, doc, expected)?;
             Ok(text_result(json!({
                 "leftId": item_id,
@@ -1450,20 +1413,19 @@ fn dispatch_tool(state: &McpServerState, name: &str, args: &Value) -> Result<Val
                 .ok_or_else(|| "缺少 itemId 参数".to_string())?;
             let mut doc = load_target_doc(state)?;
             let expected = doc.revision;
-            let active_id = doc.active_timeline_id.clone();
-            let tl = doc
-                .timelines
-                .iter_mut()
-                .find(|t| t.id == active_id)
-                .ok_or_else(|| "未找到活跃时间轴".to_string())?;
-            let before = tl.items.len();
-            tl.items.retain(|i| i.id != item_id);
-            if tl.items.len() == before {
+            let tl = active_timeline_mut(&mut doc)?;
+            if !tl.items.iter().any(|i| i.id == item_id) {
                 return Err(format!("未找到片段: {item_id}"));
+            }
+            // 与手动删除同一规则：连同关联原声一起删；主轨开启磁吸时后面内容自动补位（保存时统一处理）
+            let removed = crate::clip_ops::remove_items(tl, &[item_id.to_string()]);
+            if removed == 0 {
+                return Err("片段所在轨道已锁定，没有删除；请只修改未锁定的轨道，或请用户先解锁".into());
             }
             let saved = save_and_notify(state, doc, expected)?;
             Ok(text_result(json!({
                 "removedId": item_id,
+                "removedCount": removed,
                 "projectRevision": saved.revision,
             })))
         }
@@ -1474,28 +1436,22 @@ fn dispatch_tool(state: &McpServerState, name: &str, args: &Value) -> Result<Val
                 .ok_or_else(|| "缺少 itemId 参数".to_string())?;
             let mut doc = load_target_doc(state)?;
             let expected = doc.revision;
-            let active_id = doc.active_timeline_id.clone();
-            let tl = doc
-                .timelines
-                .iter_mut()
-                .find(|t| t.id == active_id)
-                .ok_or_else(|| "未找到活跃时间轴".to_string())?;
-            let idx = tl
+            let tl = active_timeline_mut(&mut doc)?;
+            let dur = tl
                 .items
                 .iter()
-                .position(|i| i.id == item_id)
+                .find(|i| i.id == item_id)
+                .map(|i| i.duration_in_frames)
                 .ok_or_else(|| format!("未找到片段: {item_id}"))?;
-            let removed = tl.items.remove(idx);
-            let cut_end = removed.start_frame + removed.duration_in_frames;
-            for item in &mut tl.items {
-                if item.track_id == removed.track_id && item.start_frame >= cut_end {
-                    item.start_frame = (item.start_frame - removed.duration_in_frames).max(0);
-                }
+            let removed = crate::clip_ops::ripple_delete_items(tl, &[item_id.to_string()]);
+            if removed == 0 {
+                return Err("片段所在轨道已锁定，没有删除；请只修改未锁定的轨道，或请用户先解锁".into());
             }
             let saved = save_and_notify(state, doc, expected)?;
             Ok(text_result(json!({
                 "rippleDeletedId": item_id,
-                "shiftedFrames": removed.duration_in_frames,
+                "removedCount": removed,
+                "shiftedFrames": dur,
                 "projectRevision": saved.revision,
             })))
         }
