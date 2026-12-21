@@ -44,7 +44,7 @@ import type { TranscriptEditPayload, TranscriptView } from "./editor/transcriptV
 import { playbackDiag } from "./editor/playbackDiag";
 import { relativeTime, snapshotTitle } from "./editor/versions";
 import { srcLength, srcOffset } from "./editor/speedCurve";
-import { flattenTimeline } from "./editor/compound";
+import { compoundPath, flattenTimeline, frameInAncestor, frameInsideCompound } from "./editor/compound";
 import {
   BITRATE_OPTIONS,
   BUILTIN_PRESETS,
@@ -289,6 +289,7 @@ export function App() {
   const doc = history.present;
   const previewDoc = previewingDraft && pendingProposal ? pendingProposal.resultDoc : doc;
   const timeline = useMemo(() => getActiveTimeline(doc), [doc]);
+  const compoundCrumbs = useMemo(() => (timeline.isCompound ? compoundPath(doc, timeline.id) : undefined), [doc, timeline]);
   // 预览用展开后的时间轴：复合片段展开成虚拟片段，预跑播放 / 混音机制直接复用
   const previewTimeline = useMemo(() => flattenTimeline(previewDoc, getActiveTimeline(previewDoc)), [previewDoc]);
   const selectedItem = useMemo(
@@ -2167,7 +2168,7 @@ export function App() {
           onRefineCuts={handleRefineCuts}
           onZoomJumpCuts={handleZoomJumpCuts}
           onNormalizeLoudness={handleNormalizeLoudness}
-          timelineList={doc.timelines.filter((t) => !t.isCompound).map((t) => ({ id: t.id, name: t.name }))}
+          timelineList={timeline.isCompound ? undefined : doc.timelines.filter((t) => !t.isCompound).map((t) => ({ id: t.id, name: t.name }))}
           onSwitchTimeline={(timelineId) => dispatch({ type: "tl.switch", timelineId })}
           onReframe={handleReframe}
           onSplitAtPlayhead={(allTracks = false) =>
@@ -2216,6 +2217,19 @@ export function App() {
             setStatusMessage("已打包为复合片段（右键可解包，⌘Z 撤回）");
           }}
           onUnpackCompound={(itemId) => dispatch({ type: "item.unpackCompound", itemId })}
+          onEnterCompound={(itemId) => {
+            const c = timeline.items.find((i) => i.id === itemId);
+            if (!c?.sourceAssetId || !doc.timelines.some((t) => t.id === c.sourceAssetId)) return;
+            const inner = frameInsideCompound(c, playheadFrameRef.current);
+            dispatch({ type: "tl.switch", timelineId: c.sourceAssetId });
+            setPlayheadFrame(inner);
+          }}
+          compoundPath={compoundCrumbs}
+          onExitCompound={(timelineId) => {
+            const outer = frameInAncestor(doc, timeline.id, timelineId, playheadFrameRef.current);
+            dispatch({ type: "tl.switch", timelineId });
+            if (outer !== null) setPlayheadFrame(outer);
+          }}
           onAddTextAtFrame={(frame) => {
             const clip = buildTextClip(doc, "OpenCut 文字层", frame, timeline.fps * 3);
             dispatch({ type: "item.add", item: clip });

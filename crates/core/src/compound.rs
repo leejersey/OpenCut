@@ -2,12 +2,23 @@
 //!
 //! 复合片段：`kind = Sequence`，`source_asset_id` = 子时间轴 ID，`src_in_frame` = 从子时间轴第几帧开始。
 //! 合成 / 混音 / 导出前展开成虚拟片段：按复合片段位置平移、裁到其时间范围，轨道插在复合片段所在轨道之上，
-//! 外层的位置 / 缩放 / 旋转 / 透明度 / 音量与内层组合。
+//! 外层的位置 / 缩放 / 旋转 / 透明度 / 调色 / 音量与内层组合，外层匀速倍速按比例压缩内层时间；
+//! 外层或内层有动画时，组合结果按 `BAKE_STEP` 帧采样烘焙成关键帧。
 
-use crate::{ClipKind, ClipTransform, ProjectDoc, SpeedMap, Timeline, TimelineItem};
+use crate::keyframes::eval_prop;
+use crate::{ClipFilters, ClipKind, ClipTransform, ProjectDoc, SpeedMap, Timeline, TimelineItem, TransformKeyframe};
 
 pub const MAX_COMPOUND_DEPTH: usize = 4;
 pub const VIRTUAL_SEP: &str = "::";
+/// 组合动画烘焙的采样间隔（帧，线性插值）
+pub const BAKE_STEP: i64 = 2;
+/// 参与组合的可动画属性分组：只有某组在内层或外层有动画时才生成该组关键帧
+const PROP_GROUPS: [&[&str]; 3] = [&["x", "y", "scale", "rotation", "opacity"], &["brightness", "contrast", "saturation"], &["volume"]];
+
+/// 与 JS `Math.round` 一致（.5 向正无穷）
+fn js_round(v: f64) -> i64 {
+    (v + 0.5).floor() as i64
+}
 
 pub fn is_compound(item: &TimelineItem) -> bool {
     item.kind == ClipKind::Sequence && item.source_asset_id.is_some()
@@ -29,6 +40,116 @@ pub fn compose_transform(outer: &ClipTransform, inner: &ClipTransform, canvas_w:
         opacity: inner.opacity * outer.opacity,
         ..inner.clone()
     }
+}
+
+/// 外层调色 ∘ 内层调色：亮度 / 对比度 / 饱和度相乘，模糊相加；内层没有 LUT 时沿用外层 LUT
+pub fn compose_filters(outer: &ClipFilters, inner: &ClipFilters) -> ClipFilters {
+    let lut = if inner.lut_path.is_some() { inner } else { outer };
+    ClipFilters {
+        brightness: inner.brightness * outer.brightness,
+        contrast: inner.contrast * outer.contrast,
+        saturation: inner.saturation * outer.saturation,
+        blur: inner.blur + outer.blur,
+        lut_path: lut.lut_path.clone(),
+        lut_strength: lut.lut_strength,
+    }
+}
+
+fn volume_at(item: &TimelineItem, local: f32) -> f32 {
+    eval_prop(&item.transform.keyframes, "volume", local).unwrap_or(item.volume)
+}
+
+fn animated(item: &TimelineItem, props: &[&str]) -> bool {
+    item.transform.keyframes.iter().any(|k| props.contains(&k.prop.as_str()))
+}
+
+fn animated_any(item: &TimelineItem) -> bool {
+    PROP_GROUPS.iter().any(|g| animated(item, g))
+}
+
+fn is_identity_outer(c: &TimelineItem) -> bool {
+    let t = &c.transform;
+    let f = &c.filters;
+    !animated_any(c)
+        && t.x == 0.0
+        && t.y == 0.0
+        && t.scale_x == 1.0
+        && t.scale_y == 1.0
+        && t.rotation == 0.0
+        && t.opacity == 1.0
+        && f.brightness == 1.0
+        && f.contrast == 1.0
+        && f.saturation == 1.0
+        && f.blur == 0.0
+        && f.lut_path.is_none()
+        && c.volume == 1.0
+}
+
+/// 内层片段 i 在复合片段 c 里的组合变换 / 调色 / 音量（同前端 `composeItem`）
+#[allow(clippy::too_many_arguments)]
+pub fn compose_item(
+    c: &TimelineItem,
+    i: &TimelineItem,
+    cl0: i64,
+    head: i64,
+    rate: f64,
+    duration: i64,
+    canvas_w: f32,
+    canvas_h: f32,
+) -> (ClipTransform, ClipFilters, f32) {
+    let at = |f: i64| {
+        let cl = (cl0 + f) as f32;
+        let il = (head as f64 + f as f64 * rate) as f32;
+        let t = compose_transform(&c.transform.at(cl), &i.transform.at(il), canvas_w, canvas_h);
+        let fl = compose_filters(&c.filters.at(&c.transform.keyframes, cl), &i.filters.at(&i.transform.keyframes, il));
+        (t, fl, volume_at(i, il) * volume_at(c, cl))
+    };
+    let own_keys: Vec<TransformKeyframe> = i
+        .transform
+        .keyframes
+        .iter()
+        .map(|k| TransformKeyframe { frame: js_round((k.frame - head) as f64 / rate), ..k.clone() })
+        .collect();
+    if is_identity_outer(c) {
+        let mut t = i.transform.clone();
+        t.keyframes = own_keys;
+        return (t, i.filters.clone(), i.volume);
+    }
+    let (mut t0, f0, v0) = at(0);
+    if !animated_any(c) && !animated_any(i) {
+        t0.keyframes = own_keys;
+        return (t0, f0, v0);
+    }
+    let composed: Vec<&str> = PROP_GROUPS.iter().flat_map(|g| g.iter().copied()).collect();
+    let baked: Vec<&str> =
+        PROP_GROUPS.iter().filter(|g| animated(c, g) || animated(i, g)).flat_map(|g| g.iter().copied()).collect();
+    let mut keys: Vec<TransformKeyframe> = own_keys.into_iter().filter(|k| !composed.contains(&k.prop.as_str())).collect();
+    let mut push = |frame: i64| {
+        let (t, f, v) = at(frame);
+        for prop in &baked {
+            let value = match *prop {
+                "x" => t.x,
+                "y" => t.y,
+                "scale" => t.scale_x,
+                "rotation" => t.rotation,
+                "opacity" => t.opacity,
+                "brightness" => f.brightness,
+                "contrast" => f.contrast,
+                "saturation" => f.saturation,
+                _ => v,
+            };
+            keys.push(TransformKeyframe { frame, prop: (*prop).to_string(), value, easing: "linear".into() });
+        }
+    };
+    let last = (duration - 1).max(0);
+    let mut f = 0;
+    while f < last {
+        push(f);
+        f += BAKE_STEP;
+    }
+    push(last);
+    t0.keyframes = keys;
+    (t0, f0, v0)
 }
 
 /// 时间轴里是否有复合片段
@@ -79,10 +200,11 @@ fn flatten_inner(doc: &ProjectDoc, tl: &Timeline, depth: usize) -> Timeline {
                 continue;
             }
             let inner = flatten_inner(doc, sub, depth + 1);
+            let rate = c.playback_rate.max(0.05);
             let from = c.src_in_frame;
-            let to = c.src_in_frame + c.duration_in_frames;
-            // 外层动画取复合片段中点的值（外层关键帧完整支持待做）
-            let outer_t = c.transform.at((c.duration_in_frames / 2) as f32);
+            let to = c.src_in_frame as f64 + c.duration_in_frames as f64 * rate;
+            // 子时间轴帧 → 复合片段内帧（外层匀速倍速）
+            let to_outer = |f: f64| js_round((f - from as f64) / rate);
             for inner_track in &inner.track_order {
                 let Some(flags) = inner.tracks.get(inner_track) else { continue };
                 let vt = format!("{track_id}{VIRTUAL_SEP}{}{VIRTUAL_SEP}{inner_track}", c.id);
@@ -94,29 +216,33 @@ fn flatten_inner(doc: &ProjectDoc, tl: &Timeline, depth: usize) -> Timeline {
                 out.track_order.push(vt.clone());
                 for i in inner.items.iter().filter(|x| &x.track_id == inner_track) {
                     let start = i.start_frame.max(from);
-                    let end = (i.start_frame + i.duration_in_frames).min(to);
-                    if end <= start {
+                    let end = ((i.start_frame + i.duration_in_frames) as f64).min(to);
+                    if end <= start as f64 {
+                        continue;
+                    }
+                    let cl0 = to_outer(start as f64);
+                    let duration = c.duration_in_frames.min(to_outer(end)) - cl0;
+                    if duration <= 0 {
                         continue;
                     }
                     let head = start - i.start_frame;
-                    let tail_cut = i.start_frame + i.duration_in_frames > end;
+                    let tail_cut = ((i.start_frame + i.duration_in_frames) as f64) > end;
                     let media = matches!(i.kind, ClipKind::Video | ClipKind::Audio);
-                    let mut shifted = i.transform.clone();
-                    for k in shifted.keyframes.iter_mut() {
-                        k.frame -= head;
-                    }
+                    let (transform, filters, volume) = compose_item(c, i, cl0, head, rate, duration, w, h);
                     let mut v = i.clone();
                     v.id = format!("{}{VIRTUAL_SEP}{}", c.id, i.id);
                     v.track_id = vt.clone();
-                    v.start_frame = c.start_frame + (start - from);
-                    v.duration_in_frames = end - start;
+                    v.start_frame = c.start_frame + cl0;
+                    v.duration_in_frames = duration;
                     if media {
-                        v.src_in_frame = (i.src_in_frame as f64 + SpeedMap::new(i).src_offset(head as f64)).round() as i64;
+                        v.src_in_frame = js_round(i.src_in_frame as f64 + SpeedMap::new(i).src_offset(head as f64));
                     }
-                    v.transform = compose_transform(&outer_t, &shifted, w, h);
-                    v.volume = i.volume * c.volume;
-                    v.fade_in_frames = if head > 0 { 0 } else { i.fade_in_frames };
-                    v.fade_out_frames = if tail_cut { 0 } else { i.fade_out_frames };
+                    v.playback_rate = i.playback_rate * rate;
+                    v.transform = transform;
+                    v.filters = filters;
+                    v.volume = volume;
+                    v.fade_in_frames = if head > 0 { 0 } else { js_round(i.fade_in_frames as f64 / rate) };
+                    v.fade_out_frames = if tail_cut { 0 } else { js_round(i.fade_out_frames as f64 / rate) };
                     v.disabled = i.disabled || c.disabled;
                     v.link_group = i.link_group.as_ref().map(|g| format!("{}{VIRTUAL_SEP}{g}", c.id));
                     out.items.push(v);
@@ -125,6 +251,7 @@ fn flatten_inner(doc: &ProjectDoc, tl: &Timeline, depth: usize) -> Timeline {
                     let mut nt = t.clone();
                     nt.id = format!("{}{VIRTUAL_SEP}{}", c.id, t.id);
                     nt.track_id = vt.clone();
+                    nt.duration_in_frames = js_round(t.duration_in_frames as f64 / rate).max(1);
                     nt.outgoing_item_id = format!("{}{VIRTUAL_SEP}{}", c.id, t.outgoing_item_id);
                     nt.incoming_item_id = format!("{}{VIRTUAL_SEP}{}", c.id, t.incoming_item_id);
                     out.transitions.push(nt);
@@ -190,5 +317,49 @@ mod tests {
         let pos = |t: &str| flat.track_order.iter().position(|x| x == t).unwrap();
         assert!(pos(&y.track_id) < pos(&x.track_id) && pos(&x.track_id) < pos("V1"));
         assert!(flatten_timeline(&doc, &doc.timelines[2]).is_none());
+    }
+
+    #[test]
+    fn outer_keyframes_filters_and_speed_compose_like_the_editor() {
+        let mut doc = ProjectDoc::new("复合");
+        let mut sub = Timeline::new_default("sub1", "复合片段 1");
+        sub.is_compound = true;
+        sub.items = vec![clip("x", "V1", 0, 100, 500), clip("y", "V2", 50, 100, 0)];
+        sub.items[0].filters.brightness = 1.5;
+        sub.items[1].transform.keyframes = vec![
+            TransformKeyframe { frame: 0, prop: "x".into(), value: 0.0, easing: "linear".into() },
+            TransformKeyframe { frame: 100, prop: "x".into(), value: 50.0, easing: "linear".into() },
+        ];
+        let mut c = clip("C", "V1", 90, 120, 30);
+        c.kind = ClipKind::Sequence;
+        c.source_asset_id = Some("sub1".into());
+        c.transform.keyframes = vec![
+            TransformKeyframe { frame: 0, prop: "opacity".into(), value: 0.0, easing: "linear".into() },
+            TransformKeyframe { frame: 120, prop: "opacity".into(), value: 1.0, easing: "linear".into() },
+        ];
+        c.filters.brightness = 1.2;
+        doc.timelines[0].items = vec![c.clone()];
+        doc.timelines.push(sub);
+
+        let flat = flatten_timeline(&doc, &doc.timelines[0]).unwrap();
+        let y = flat.items.iter().find(|i| i.id == "C::y").unwrap();
+        for f in [0.0_f32, 10.0, 41.0, 99.0] {
+            let t = y.transform.at(f);
+            assert!((t.opacity - (20.0 + f) / 120.0).abs() < 0.01, "外层透明度按帧变化 @{f}");
+            assert!((t.x - f * 0.5).abs() < 0.01, "内层动画保留 @{f}");
+        }
+        let x = flat.items.iter().find(|i| i.id == "C::x").unwrap();
+        assert!((x.filters.brightness - 1.8).abs() < 1e-5);
+
+        // 2 倍速：60 帧覆盖子时间轴 [30,150)
+        doc.timelines[0].items[0].playback_rate = 2.0;
+        doc.timelines[0].items[0].duration_in_frames = 60;
+        let flat = flatten_timeline(&doc, &doc.timelines[0]).unwrap();
+        let get = |id: &str| flat.items.iter().find(|i| i.id == id).unwrap().clone();
+        let x = get("C::x");
+        assert_eq!((x.start_frame, x.duration_in_frames, x.src_in_frame), (90, 35, 530));
+        assert_eq!(x.playback_rate, 2.0);
+        let y = get("C::y");
+        assert_eq!((y.start_frame, y.duration_in_frames), (100, 50));
     }
 }

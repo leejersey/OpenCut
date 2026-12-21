@@ -105,3 +105,58 @@ test("pack then unpack round-trips; flattened preview equals the original layout
   assert.equal(back.items.find((i) => i.id === `${over.id}_u`)?.transform.x, 20);
   assert.ok(!draft.doc.timelines.some((t) => t.id === "subX"), "没有引用的子时间轴被删除");
 });
+
+test("outer keyframes animate inner clips frame by frame (baked)", async () => {
+  const { evalTransform } = await import("./keyframes.ts");
+  const { doc, tl } = setup();
+  const c = tl.items.find((i) => i.id === "C")!;
+  // 外层透明度 0 → 1（复合片段内 0 → 120 帧线性），内层 x 自带位移动画
+  c.transform = { ...defaultClipTransform(), keyframes: [
+    { frame: 0, prop: "opacity", value: 0, easing: "linear" },
+    { frame: 120, prop: "opacity", value: 1, easing: "linear" },
+  ] };
+  doc.timelines[1].items[1].transform = { ...defaultClipTransform(), keyframes: [
+    { frame: 0, prop: "x", value: 0, easing: "linear" },
+    { frame: 100, prop: "x", value: 50, easing: "linear" },
+  ] };
+  const flat = flattenTimeline(doc, tl);
+  const y = flat.items.find((i) => i.id === "C::y")!; // 主时间轴 [110,210) → 复合片段内 20..120
+  for (const f of [0, 10, 41, 99]) {
+    const t = evalTransform(y.transform, f);
+    assert.ok(Math.abs(t.opacity - (20 + f) / 120) < 0.01, `外层透明度按帧变化 @${f}`);
+    assert.ok(Math.abs(t.x - f * 0.5) < 0.01, `内层动画保留 @${f}`);
+  }
+  // 只烘焙有动画的属性组（这里只有画面变换组，没有调色 / 音量关键帧）
+  const x = flat.items.find((i) => i.id === "C::x")!;
+  assert.ok((x.transform.keyframes ?? []).every((k) => ["x", "y", "scale", "rotation", "opacity"].includes(k.prop)));
+});
+
+test("outer filters multiply and constant speed compresses inner timing", () => {
+  const { doc, tl } = setup();
+  const c = tl.items.find((i) => i.id === "C")!;
+  c.filters = { brightness: 1.2, contrast: 1, saturation: 0, blur: 0 };
+  c.playbackRate = 2;
+  c.durationInFrames = 60; // 2 倍速：60 帧覆盖子时间轴 [30,150)
+  doc.timelines[1].items[0].filters = { brightness: 1.5, contrast: 1, saturation: 1, blur: 0 };
+  const flat = flattenTimeline(doc, tl);
+  const x = flat.items.find((i) => i.id === "C::x")!;
+  const y = flat.items.find((i) => i.id === "C::y")!;
+  assert.ok(Math.abs(x.filters.brightness - 1.8) < 1e-9);
+  assert.equal(x.filters.saturation, 0);
+  // x 子时间轴 [30,100) → 复合片段内 [0,35)，y [50,150) → [10,60)
+  assert.deepEqual([x.startFrame, x.durationInFrames, x.srcInFrame, x.playbackRate], [90, 35, 530, 2]);
+  assert.deepEqual([y.startFrame, y.durationInFrames, y.playbackRate], [100, 50, 2]);
+});
+
+test("breadcrumb path and playhead mapping in and out of a compound", async () => {
+  const { compoundPath, frameInsideCompound, frameInAncestor } = await import("./compound.ts");
+  const { doc, tl } = setup();
+  const c = tl.items.find((i) => i.id === "C")!;
+  assert.deepEqual(compoundPath(doc, "sub1").map((p) => p.id), [tl.id, "sub1"]);
+  assert.deepEqual(compoundPath(doc, tl.id).map((p) => p.id), [tl.id]);
+  // 外层第 100 帧 = 复合片段内第 10 帧 = 子时间轴第 40 帧
+  assert.equal(frameInsideCompound(c, 100), 40);
+  assert.equal(frameInsideCompound(c, 0), 30, "播放头在片段前面时取入点");
+  assert.equal(frameInAncestor(doc, "sub1", tl.id, 40), 100);
+  assert.equal(frameInAncestor(doc, "sub1", tl.id, 5000), 209, "超出范围时停在片段末尾");
+});

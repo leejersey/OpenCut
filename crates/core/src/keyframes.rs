@@ -172,7 +172,19 @@ impl VolumeEnvelope {
         if self.keys.is_empty() {
             return self.base;
         }
-        eval_prop(&self.keys, "volume", local_frame).unwrap_or(self.base).max(0.0)
+        // 已按帧排序且全是音量关键帧：二分查找所在区间（复合片段烘焙的关键帧很密）
+        let ks = &self.keys;
+        if local_frame <= ks[0].frame as f32 {
+            return ks[0].value.max(0.0);
+        }
+        let idx = ks.partition_point(|k| (k.frame as f32) <= local_frame);
+        if idx >= ks.len() {
+            return ks[ks.len() - 1].value.max(0.0);
+        }
+        let (a, b) = (&ks[idx - 1], &ks[idx]);
+        let span = (b.frame - a.frame).max(1) as f32;
+        let t = ease(&a.easing, (local_frame - a.frame as f32) / span);
+        (a.value + (b.value - a.value) * t).max(0.0)
     }
 
     /// 整个片段可能出现的最大音量（判断是否完全静音）

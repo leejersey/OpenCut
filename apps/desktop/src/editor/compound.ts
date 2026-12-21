@@ -1,17 +1,27 @@
-import { evalTransform, shiftTransform } from "./keyframes.ts";
+import { evalFilters, evalProp, evalTransform } from "./keyframes.ts";
 import { srcOffset } from "./speedCurve.ts";
-import type { ClipTransform, ProjectDoc, Timeline, TimelineItem, TrackFlags } from "./types.ts";
+import type { ClipFilters, ClipTransform, ProjectDoc, Timeline, TimelineItem, TrackFlags, TransformKeyframe } from "./types.ts";
 
 /**
  * 复合片段（kind = "sequence"，sourceAssetId = 子时间轴 ID，srcInFrame = 从子时间轴第几帧开始）。
  *
  * 预览 / 合成 / 混音 / 导出前统一「展开」：子时间轴里的片段按复合片段的位置平移、裁到复合片段的时间范围，
- * 轨道插在复合片段所在轨道之上（保持内部层级），外层的位置 / 缩放 / 旋转 / 透明度 / 音量与内层组合。
+ * 轨道插在复合片段所在轨道之上（保持内部层级），外层的位置 / 缩放 / 旋转 / 透明度 / 调色 / 音量与内层组合，
+ * 外层匀速倍速按比例压缩内层时间。外层或内层有动画时，组合结果按 BAKE_STEP 帧采样烘焙成关键帧。
  * 这样预览的预跑播放、混音、导出都直接复用，不需要第二套播放机制（Rust `flatten_timeline` 为同一规则）。
  */
 
 export const MAX_COMPOUND_DEPTH = 4;
 export const VIRTUAL_SEP = "::";
+/** 组合动画烘焙的采样间隔（帧，线性插值） */
+export const BAKE_STEP = 2;
+/** 参与组合的可动画属性，分组烘焙：只有某组在内层或外层有动画时才生成该组关键帧（变速曲线只作用于内层自身） */
+const PROP_GROUPS = [
+  ["x", "y", "scale", "rotation", "opacity"],
+  ["brightness", "contrast", "saturation"],
+  ["volume"],
+];
+const COMPOSED_PROPS = PROP_GROUPS.flat();
 
 export function isCompound(item: TimelineItem): boolean {
   return item.kind === "sequence" && Boolean(item.sourceAssetId);
@@ -38,6 +48,90 @@ export function composeTransform(outer: ClipTransform, inner: ClipTransform, can
   };
 }
 
+/** 外层调色 ∘ 内层调色：亮度 / 对比度 / 饱和度相乘，模糊相加；内层没有 LUT 时沿用外层 LUT */
+export function composeFilters(outer: ClipFilters, inner: ClipFilters): ClipFilters {
+  const lut = inner.lutPath ? inner : outer;
+  return {
+    ...inner,
+    brightness: inner.brightness * outer.brightness,
+    contrast: inner.contrast * outer.contrast,
+    saturation: inner.saturation * outer.saturation,
+    blur: inner.blur + outer.blur,
+    lutPath: lut.lutPath ?? null,
+    lutStrength: lut.lutStrength,
+  };
+}
+
+function volumeAt(item: TimelineItem, local: number): number {
+  return evalProp(item.transform.keyframes ?? [], "volume", local) ?? item.volume;
+}
+
+function isAnimated(item: TimelineItem, props: string[] = COMPOSED_PROPS): boolean {
+  return (item.transform.keyframes ?? []).some((k) => props.includes(k.prop));
+}
+
+/** 外层是恒等（无变换 / 调色 / 音量 / 倍速变化）：内层原样平移即可 */
+function isIdentityOuter(c: TimelineItem): boolean {
+  const t = c.transform;
+  const f = c.filters;
+  return (
+    !isAnimated(c) &&
+    t.x === 0 && t.y === 0 && t.scaleX === 1 && t.scaleY === 1 && t.rotation === 0 && t.opacity === 1 &&
+    f.brightness === 1 && f.contrast === 1 && f.saturation === 1 && !f.blur && !f.lutPath &&
+    c.volume === 1
+  );
+}
+
+/**
+ * 内层片段 i 在复合片段 c 里的组合属性。
+ * @param cl0 虚拟片段第 0 帧对应的复合片段内帧号
+ * @param head 虚拟片段第 0 帧对应的内层片段内帧号
+ * @param rate 外层倍速（虚拟片段每帧 = 内层 rate 帧）
+ */
+export function composeItem(
+  c: TimelineItem,
+  i: TimelineItem,
+  cl0: number,
+  head: number,
+  rate: number,
+  duration: number,
+  canvasW: number,
+  canvasH: number
+): Pick<TimelineItem, "transform" | "filters" | "volume"> {
+  const at = (f: number) => {
+    const cl = cl0 + f;
+    const il = head + f * rate;
+    return {
+      t: composeTransform(evalTransform(c.transform, cl), evalTransform(i.transform, il), canvasW, canvasH),
+      f: composeFilters(evalFilters(c, cl), evalFilters(i, il)),
+      v: volumeAt(i, il) * volumeAt(c, cl),
+    };
+  };
+  // 内层自己的变速曲线 / 其余关键帧：平移到虚拟片段开头并按外层倍速压缩
+  const ownKeys = (i.transform.keyframes ?? []).map((k) => ({ ...k, frame: Math.round((k.frame - head) / rate) }));
+  if (isIdentityOuter(c)) {
+    return { transform: { ...i.transform, keyframes: ownKeys.length ? ownKeys : i.transform.keyframes }, filters: i.filters, volume: i.volume };
+  }
+  const first = at(0);
+  if (!isAnimated(c) && !isAnimated(i)) {
+    return { transform: { ...first.t, keyframes: i.transform.keyframes ? ownKeys : undefined }, filters: first.f, volume: first.v };
+  }
+  const baked = PROP_GROUPS.filter((g) => isAnimated(c, g) || isAnimated(i, g)).flat();
+  const keys: TransformKeyframe[] = ownKeys.filter((k) => !COMPOSED_PROPS.includes(k.prop));
+  const push = (frame: number) => {
+    const s = at(frame);
+    const values: Record<string, number> = {
+      x: s.t.x, y: s.t.y, scale: s.t.scaleX, rotation: s.t.rotation, opacity: s.t.opacity,
+      brightness: s.f.brightness, contrast: s.f.contrast, saturation: s.f.saturation, volume: s.v,
+    };
+    for (const prop of baked) keys.push({ frame, prop, value: values[prop], easing: "linear" });
+  };
+  const last = Math.max(0, duration - 1);
+  for (let f = 0; f < last; f += BAKE_STEP) push(f);
+  push(last);
+  return { transform: { ...first.t, keyframes: keys }, filters: first.f, volume: first.v };
+}
+
 /** 是否有复合片段需要展开 */
 export function hasCompounds(tl: Timeline): boolean {
   return tl.items.some(isCompound);
@@ -56,10 +150,11 @@ export function flattenTimeline(doc: ProjectDoc, tl: Timeline, depth = 0): Timel
       const sub = doc.timelines.find((t) => t.id === c.sourceAssetId);
       if (!sub || sub.id === tl.id) continue;
       const inner = flattenTimeline(doc, sub, depth + 1);
+      const rate = Math.max(0.05, c.playbackRate);
       const from = c.srcInFrame;
-      const to = c.srcInFrame + c.durationInFrames;
-      // 外层动画取复合片段中点的值（外层关键帧的完整支持待做）
-      const outerT = evalTransform(c.transform, Math.floor(c.durationInFrames / 2));
+      const to = c.srcInFrame + c.durationInFrames * rate;
+      // 子时间轴帧 → 复合片段内帧（外层匀速倍速）
+      const toOuter = (f: number) => Math.round((f - from) / rate);
       for (const innerTrack of inner.trackOrder) {
         const vt = `${trackId}${VIRTUAL_SEP}${c.id}${VIRTUAL_SEP}${innerTrack}`;
         const f = inner.tracks[innerTrack];
@@ -75,20 +170,23 @@ export function flattenTimeline(doc: ProjectDoc, tl: Timeline, depth = 0): Timel
           const start = Math.max(i.startFrame, from);
           const end = Math.min(i.startFrame + i.durationInFrames, to);
           if (end <= start) continue;
+          const cl0 = toOuter(start);
+          const duration = Math.min(c.durationInFrames, toOuter(end)) - cl0;
+          if (duration <= 0) continue;
           const head = start - i.startFrame;
           const tailCut = i.startFrame + i.durationInFrames > end;
           const media = i.kind === "video" || i.kind === "audio";
           items.push({
             ...i,
+            ...composeItem(c, i, cl0, head, rate, duration, tl.width, tl.height),
             id: `${c.id}${VIRTUAL_SEP}${i.id}`,
             trackId: vt,
-            startFrame: c.startFrame + (start - from),
-            durationInFrames: end - start,
+            startFrame: c.startFrame + cl0,
+            durationInFrames: duration,
             srcInFrame: media ? Math.round(i.srcInFrame + srcOffset(i, head)) : i.srcInFrame,
-            transform: composeTransform(outerT, shiftTransform(i.transform, head), tl.width, tl.height),
-            volume: i.volume * c.volume,
-            fadeInFrames: head > 0 ? 0 : i.fadeInFrames,
-            fadeOutFrames: tailCut ? 0 : i.fadeOutFrames,
+            playbackRate: i.playbackRate * rate,
+            fadeInFrames: head > 0 ? 0 : Math.round(i.fadeInFrames / rate),
+            fadeOutFrames: tailCut ? 0 : Math.round(i.fadeOutFrames / rate),
             disabled: Boolean(i.disabled || c.disabled),
             linkGroup: i.linkGroup ? `${c.id}${VIRTUAL_SEP}${i.linkGroup}` : i.linkGroup,
           });
@@ -99,6 +197,7 @@ export function flattenTimeline(doc: ProjectDoc, tl: Timeline, depth = 0): Timel
             ...t,
             id: `${c.id}${VIRTUAL_SEP}${t.id}`,
             trackId: vt,
+            durationInFrames: Math.max(1, Math.round(t.durationInFrames / rate)),
             outgoingItemId: `${c.id}${VIRTUAL_SEP}${t.outgoingItemId}`,
             incomingItemId: `${c.id}${VIRTUAL_SEP}${t.incomingItemId}`,
           });
@@ -237,4 +336,47 @@ export function unpackCompound(doc: ProjectDoc, tl: Timeline, compoundId: string
       .filter((t) => stillUsed || t.id !== c.sourceAssetId)
       .map((t) => (t.id === tl.id ? nextTl : t)),
   };
+}
+
+/** 引用某个子时间轴的第一个复合片段（及其所在时间轴） */
+export function compoundParent(doc: ProjectDoc, subTimelineId: string): { timeline: Timeline; item: TimelineItem } | null {
+  for (const t of doc.timelines) {
+    if (t.id === subTimelineId) continue;
+    const item = t.items.find((i) => isCompound(i) && i.sourceAssetId === subTimelineId);
+    if (item) return { timeline: t, item };
+  }
+  return null;
+}
+
+/** 面包屑：从最外层时间轴到当前时间轴 */
+export function compoundPath(doc: ProjectDoc, timelineId: string): Array<{ id: string; name: string }> {
+  const path: Array<{ id: string; name: string }> = [];
+  let cur = doc.timelines.find((t) => t.id === timelineId);
+  while (cur && path.length <= MAX_COMPOUND_DEPTH + 1) {
+    path.unshift({ id: cur.id, name: cur.name });
+    if (!cur.isCompound) break;
+    cur = compoundParent(doc, cur.id)?.timeline;
+  }
+  return path;
+}
+
+/** 进入复合片段编辑：外层播放头 → 子时间轴帧（播放头不在片段上时取最近端点） */
+export function frameInsideCompound(c: TimelineItem, outerFrame: number): number {
+  const local = Math.max(0, Math.min(c.durationInFrames - 1, outerFrame - c.startFrame));
+  return Math.round(c.srcInFrame + local * Math.max(0.05, c.playbackRate));
+}
+
+/** 返回上层：子时间轴帧沿父链映射到目标时间轴（找不到父链时返回 null） */
+export function frameInAncestor(doc: ProjectDoc, fromTimelineId: string, toTimelineId: string, frame: number): number | null {
+  let id = fromTimelineId;
+  let f = frame;
+  for (let depth = 0; id !== toTimelineId; depth += 1) {
+    const parent = compoundParent(doc, id);
+    if (!parent || depth > MAX_COMPOUND_DEPTH) return null;
+    const c = parent.item;
+    const local = Math.max(0, Math.min(c.durationInFrames - 1, (f - c.srcInFrame) / Math.max(0.05, c.playbackRate)));
+    f = Math.round(c.startFrame + local);
+    id = parent.timeline.id;
+  }
+  return f;
 }

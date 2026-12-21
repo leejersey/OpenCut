@@ -133,6 +133,10 @@ interface TimelinePanelProps {
   /** 打包为复合片段 / 解包 */
   onPackCompound: (itemIds: string[]) => void;
   onUnpackCompound: (itemId: string) => void;
+  /** 进入复合片段编辑 / 面包屑（最外层 → 当前时间轴，长度 > 1 表示正在编辑复合片段） */
+  onEnterCompound?: (itemId: string) => void;
+  compoundPath?: Array<{ id: string; name: string }>;
+  onExitCompound?: (timelineId: string) => void;
   onAddTextAtFrame: (frame: number) => void;
   onAddTrack: (kind: TrackKind) => void;
   onRemoveTrack: (trackId: string) => void;
@@ -366,6 +370,9 @@ export const TimelinePanel = memo(function TimelinePanel({
   onReverse,
   onPackCompound,
   onUnpackCompound,
+  onEnterCompound,
+  compoundPath,
+  onExitCompound,
   onAddTextAtFrame,
   onAddTrack,
   onRemoveTrack,
@@ -1471,6 +1478,31 @@ export const TimelinePanel = memo(function TimelinePanel({
         </div>
       </div>
 
+      {compoundPath && compoundPath.length > 1 && onExitCompound && (
+        <div className="compound-breadcrumbs" role="navigation" aria-label="复合片段层级">
+          <button
+            className="btn-pill"
+            onClick={() => onExitCompound(compoundPath[compoundPath.length - 2].id)}
+            title="返回上一层时间轴"
+          >
+            ← 返回
+          </button>
+          {compoundPath.map((p, idx) => (
+            <span key={p.id} className="compound-crumb">
+              {idx > 0 && <span className="compound-crumb-sep">›</span>}
+              {idx === compoundPath.length - 1 ? (
+                <strong>{p.name}</strong>
+              ) : (
+                <button className="btn-link" onClick={() => onExitCompound(p.id)}>
+                  {p.name}
+                </button>
+              )}
+            </span>
+          ))}
+          <span className="compound-crumb-hint">正在编辑复合片段：改动会同步到所有引用它的位置</span>
+        </div>
+      )}
+
       <div className="timeline-body">
         <div className="track-headers" ref={trackHeadersRef}>
           <div className="ruler-corner">轨道 · {timeline.trackOrder.length}</div>
@@ -1713,6 +1745,12 @@ export const TimelinePanel = memo(function TimelinePanel({
                             return;
                           }
                           startClipDrag(e, item, "move");
+                        }}
+                        onDoubleClick={(e) => {
+                          if (item.kind === "sequence" && onEnterCompound) {
+                            e.stopPropagation();
+                            onEnterCompound(item.id);
+                          }
                         }}
                         onContextMenu={(e) => {
                           e.preventDefault();
@@ -2010,6 +2048,17 @@ export const TimelinePanel = memo(function TimelinePanel({
                   title="在播放头处插入 3 秒静帧，后面的内容顺延"
                 >
                   定格帧（3 秒）
+                </button>
+              )}
+              {contextMenu.item.kind === "sequence" && onEnterCompound && (
+                <button
+                  onClick={() => {
+                    onEnterCompound(contextMenu.item.id);
+                    setContextMenu(null);
+                  }}
+                  title="进入复合片段内部编辑（也可双击片段）"
+                >
+                  进入复合片段编辑
                 </button>
               )}
               {contextMenu.item.kind === "sequence" ? (
