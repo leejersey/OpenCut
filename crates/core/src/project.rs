@@ -315,6 +315,9 @@ pub struct TimelineItem {
     /// 视频片段的原声已分离到音频轨：视频自身不再出声
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub audio_detached: bool,
+    /// 变速时保持原音调（默认开启；关闭则随倍速变调，如 2 倍速声音变尖）
+    #[serde(default = "default_true")]
+    pub preserve_pitch: bool,
 }
 
 impl TimelineItem {
@@ -778,6 +781,7 @@ mod tests {
             label: None,
             link_group: None,
             audio_detached: false,
+            preserve_pitch: true,
         }
     }
 

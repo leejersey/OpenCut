@@ -360,6 +360,16 @@ export function InspectorPanel({
               }
             />
           </label>
+          {(item.kind === "video" || item.kind === "audio") && (
+            <label className="check-row" title="默认变速时保持原音调；勾选后声音随倍速变调（2 倍速变尖、慢放变粗）">
+              <input
+                type="checkbox"
+                checked={item.preservePitch === false}
+                onChange={(e) => onUpdateItem(item.id, { preservePitch: !e.target.checked })}
+              />
+              <span>声音变调</span>
+            </label>
+          )}
         </div>
 
         {item.kind !== "audio" && (

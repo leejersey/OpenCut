@@ -135,6 +135,7 @@ mod tests {
             label: None,
             link_group: None,
             audio_detached: false,
+            preserve_pitch: true,
         });
         let full = comp.render_timeline_frame(&doc, 20, 64, 64).unwrap().frame;
         let half = comp.render_timeline_frame(&doc, 5, 64, 64).unwrap().frame;
@@ -214,6 +215,7 @@ mod tests {
                 label: None,
                 link_group: None,
                 audio_detached: false,
+                preserve_pitch: true,
             });
         }
         tl.transitions.push(TransitionItem {

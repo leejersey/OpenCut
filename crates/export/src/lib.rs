@@ -487,6 +487,7 @@ mod tests {
                 label: Some("测试源视频".into()),
                 link_group: None,
                 audio_detached: false,
+                preserve_pitch: true,
             });
             tl.items.push(TimelineItem {
                 id: "c1".into(),
@@ -507,6 +508,7 @@ mod tests {
                 label: Some("字幕".into()),
                 link_group: None,
                 audio_detached: false,
+                preserve_pitch: true,
             });
         }
 
@@ -579,6 +581,7 @@ mod tests {
                 label: None,
                 link_group: None,
                 audio_detached: false,
+                preserve_pitch: true,
             });
         }
         let (tx, rx) = std::sync::mpsc::channel();

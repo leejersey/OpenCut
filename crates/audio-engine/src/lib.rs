@@ -15,6 +15,7 @@ use std::path::Path;
 use thiserror::Error;
 
 pub mod preview;
+pub mod stretch;
 
 pub const INTERNAL_SAMPLE_RATE: u32 = 48_000;
 pub const INTERNAL_CHANNELS: u16 = 2;
@@ -377,6 +378,15 @@ where
         let rate_ratio =
             item.playback_rate.max(0.05) * (source.sample_rate as f64) / (spec.sample_rate as f64);
 
+        // 变速不变调：倍速明显偏离 1 时用 WSOLA 取样，否则直接线性插值
+        let mut stretcher = (item.preserve_pitch && (item.playback_rate - 1.0).abs() > 0.01).then(|| {
+            stretch::Stretcher::new(
+                source,
+                src_in_samples,
+                rate_ratio,
+                source.sample_rate as f64 / spec.sample_rate as f64,
+            )
+        });
         for out_idx in render_start..render_end {
             let local_sample = window_start_sample + out_idx as f64 - item_start_sample;
             if local_sample < -ext_in || local_sample >= item_duration_samples + ext_out {
@@ -423,8 +433,10 @@ where
                 gain *= (dist_to_end / declick_samples) as f32;
             }
 
-            let src_sample = src_in_samples + local_sample * rate_ratio;
-            let (l, r) = source.sample_stereo(src_sample);
+            let (l, r) = match stretcher.as_mut() {
+                Some(st) => st.sample(local_sample),
+                None => source.sample_stereo(src_in_samples + local_sample * rate_ratio),
+            };
             out[out_idx * 2] += l * gain;
             out[out_idx * 2 + 1] += r * gain;
         }
@@ -567,6 +579,7 @@ mod tests {
             label: None,
             link_group: None,
             audio_detached: false,
+            preserve_pitch: true,
         });
 
         // 源音频前半秒为 0.2，后半秒为 0.8；通过 kept_segments 跳过前半秒直接读 0.8
@@ -630,6 +643,38 @@ mod tests {
         assert!((at(45) - 0.5).abs() < 0.03, "关键帧之后保持 1.0: {}", at(45));
     }
 
+    #[test]
+    fn speed_change_keeps_pitch_unless_pitch_shift_is_requested() {
+        let n = 48_000 * 6;
+        let pcm: Vec<f32> = (0..n)
+            .flat_map(|i| {
+                let v = (2.0 * std::f64::consts::PI * 200.0 * i as f64 / 48_000.0).sin() as f32 * 0.5;
+                [v, v]
+            })
+            .collect();
+        let mut map = HashMap::new();
+        map.insert(
+            "asset_a".to_string(),
+            DecodedAudioSource { sample_rate: 48_000, channels: 2, interleaved: pcm, src_offset_frames: 0, extra_spans: Vec::new(), kept_segments: None },
+        );
+        let freq = |preserve: bool| {
+            let mut tl = Timeline::new_default("tl_s", "变速");
+            tl.fps = 30;
+            let mut c = clip("s", 0, 60, 0);
+            c.playback_rate = 2.0;
+            c.preserve_pitch = preserve;
+            tl.items.push(c);
+            let mixed = mix_timeline_window(&tl, &map, 0, 60, &AudioEngineSpec::default());
+            let left: Vec<f32> = mixed.iter().step_by(2).copied().collect();
+            let body = &left[4_800..left.len() - 4_800];
+            body.windows(2).filter(|w| w[0] <= 0.0 && w[1] > 0.0).count() as f64 / (body.len() as f64 / 48_000.0)
+        };
+        let kept = freq(true);
+        let shifted = freq(false);
+        assert!((kept - 200.0).abs() < 8.0, "默认保持音调: {kept}Hz");
+        assert!((shifted - 400.0).abs() < 12.0, "勾选声音变调后随倍速升高: {shifted}Hz");
+    }
+
     fn clip(id: &str, start: i64, dur: i64, src_in: i64) -> TimelineItem {
         TimelineItem {
             id: id.into(),
@@ -650,6 +695,7 @@ mod tests {
             label: None,
             link_group: None,
             audio_detached: false,
+            preserve_pitch: true,
         }
     }
 

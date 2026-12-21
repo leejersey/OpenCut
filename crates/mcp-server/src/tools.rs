@@ -1004,6 +1004,7 @@ fn dispatch_tool(state: &McpServerState, name: &str, args: &Value) -> Result<Val
                     .map(str::to_string),
                     link_group: None,
                     audio_detached: false,
+                    preserve_pitch: true,
             };
             let created_id = item.id.clone();
             tl.items.push(item.clone());
@@ -1364,6 +1365,7 @@ fn dispatch_tool(state: &McpServerState, name: &str, args: &Value) -> Result<Val
                         label: Some(cue.text.chars().take(18).collect()),
                         link_group: None,
                         audio_detached: false,
+                        preserve_pitch: true,
                     });
                 }
                 let saved = save_and_notify(state, doc, expected)?;
@@ -1985,6 +1987,7 @@ fn dispatch_tool(state: &McpServerState, name: &str, args: &Value) -> Result<Val
                 label: Some(name.clone()),
                 link_group: None,
                 audio_detached: false,
+                preserve_pitch: true,
             });
             let mut mapping = std::collections::HashMap::new();
             mapping.insert(
@@ -2506,6 +2509,7 @@ fn dispatch_tool(state: &McpServerState, name: &str, args: &Value) -> Result<Val
                     label: Some(format!("背景音乐 · {}", asset.name)),
                     link_group: None,
                     audio_detached: false,
+                    preserve_pitch: true,
                 });
                 cursor += dur;
             }

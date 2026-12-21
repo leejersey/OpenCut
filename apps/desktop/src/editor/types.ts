@@ -98,6 +98,8 @@ export interface TimelineItem {
   linkGroup?: string | null;
   /** 视频原声已分离到音频轨，视频自身不再出声 */
   audioDetached?: boolean;
+  /** 变速时保持原音调（缺省 = 保持；false = 随倍速变调） */
+  preservePitch?: boolean;
 }
 
 export interface CaptionStyle {
