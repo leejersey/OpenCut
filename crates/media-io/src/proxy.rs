@@ -698,7 +698,11 @@ mod tests {
             assert!(std::time::Instant::now() < deadline, "代理生成超时: {:?}", q.status(&src));
             std::thread::sleep(std::time::Duration::from_millis(50));
         }
-        std::thread::sleep(std::time::Duration::from_millis(50));
+        // 状态变为 Ready 与「完成」事件送达之间有先后，等事件到齐（并行跑测试时可能慢一点）
+        while !matches!(events.lock().unwrap().last().map(|e| &e.status), Some(ProxyStatus::Ready { .. })) {
+            assert!(std::time::Instant::now() < deadline, "未收到完成事件");
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
         let ev = events.lock().unwrap();
         assert!(matches!(ev.first().map(|e| &e.status), Some(ProxyStatus::Queued)));
         assert!(matches!(ev.last().map(|e| &e.status), Some(ProxyStatus::Ready { .. })));
