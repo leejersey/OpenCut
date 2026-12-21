@@ -7,7 +7,74 @@ use crate::{ClipFilters, ClipTransform, TimelineItem};
 use serde::{Deserialize, Serialize};
 
 /// 可动画的属性（画面变换 + 调色 + 音量；关键帧统一存放在 `ClipTransform.keyframes`）
-pub const KEYFRAME_PROPS: &[&str] = &["x", "y", "scale", "rotation", "opacity", "brightness", "contrast", "saturation", "volume"];
+pub const KEYFRAME_PROPS: &[&str] = &["x", "y", "scale", "rotation", "opacity", "brightness", "contrast", "saturation", "volume", "speed"];
+
+/// 变速曲线的速度范围（相对片段基础倍速）
+pub const SPEED_MIN: f32 = 0.1;
+pub const SPEED_MAX: f32 = 10.0;
+
+/// 片段源时间映射：片段内第 t 帧（时间轴帧）对应源上偏离入点多少源帧。
+/// 无速度曲线时为 t × 基础倍速；有曲线时对 基础倍速 × 速度(t) 积分（按帧梯形累加，帧内线性插值）。
+#[derive(Debug, Clone)]
+pub struct SpeedMap {
+    base: f64,
+    /// cumulative[i] = 片段第 i 帧开头对应的源帧偏移；None 表示匀速
+    cumulative: Option<Vec<f64>>,
+}
+
+impl SpeedMap {
+    pub fn new(item: &TimelineItem) -> Self {
+        let base = item.playback_rate.max(0.05);
+        let mut keys: Vec<TransformKeyframe> =
+            item.transform.keyframes.iter().filter(|k| k.prop == "speed").cloned().collect();
+        if keys.is_empty() {
+            return Self { base, cumulative: None };
+        }
+        keys.sort_by_key(|k| k.frame);
+        let n = item.duration_in_frames.max(1) as usize;
+        let speed = |f: f64| eval_prop(&keys, "speed", f as f32).unwrap_or(1.0).clamp(SPEED_MIN, SPEED_MAX) as f64;
+        let mut cumulative = Vec::with_capacity(n + 2);
+        let mut acc = 0.0;
+        cumulative.push(0.0);
+        for i in 0..=n {
+            acc += (speed(i as f64) + speed(i as f64 + 1.0)) * 0.5 * base;
+            cumulative.push(acc);
+        }
+        Self { base, cumulative: Some(cumulative) }
+    }
+
+    pub fn is_variable(&self) -> bool {
+        self.cumulative.is_some()
+    }
+
+    /// 片段内第 `local`（可为小数 / 负数 / 超出时长）帧对应的源帧偏移
+    pub fn src_offset(&self, local: f64) -> f64 {
+        let Some(c) = &self.cumulative else {
+            return local * self.base;
+        };
+        if local <= 0.0 {
+            // 片段开头之前（交叉淡化余量）：按开头的速度外推
+            return local * (c[1] - c[0]);
+        }
+        let last = c.len() - 1;
+        if local >= last as f64 {
+            return c[last] + (local - last as f64) * (c[last] - c[last - 1]);
+        }
+        let i = local.floor() as usize;
+        c[i] + (local - i as f64) * (c[i + 1] - c[i])
+    }
+
+    /// 片段内第 `local` 帧的瞬时倍速（源帧 / 时间轴帧）
+    pub fn rate_at(&self, local: f64) -> f64 {
+        match &self.cumulative {
+            None => self.base,
+            Some(c) => {
+                let i = (local.max(0.0).floor() as usize).min(c.len() - 2);
+                c[i + 1] - c[i]
+            }
+        }
+    }
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
@@ -191,6 +258,40 @@ impl ClipTransform {
                     right.push(TransformKeyframe { frame: k.frame - at_local, ..k.clone() });
                 }
             }
+            if *prop == "speed" {
+                // 速度曲线：切点所在段按原曲线每 4 帧采样成线性关键帧，保持形状与积分（与前端一致）
+                let own: Vec<&TransformKeyframe> = self.keyframes.iter().filter(|k| k.prop == "speed").collect();
+                let prev = own.iter().filter(|k| k.frame < at_local).map(|k| k.frame).max();
+                let next = own.iter().filter(|k| k.frame > at_local).map(|k| k.frame).min();
+                if let Some(last) = left.iter_mut().filter(|k| k.prop == "speed").max_by_key(|k| k.frame) {
+                    if last.easing != "hold" {
+                        last.easing = "linear".into();
+                    }
+                }
+                let sample = |f: i64| eval_prop(&self.keyframes, "speed", f as f32).unwrap_or(v);
+                if let Some(p) = prev {
+                    let mut f = p + 4;
+                    while f < at_local {
+                        left.push(TransformKeyframe { frame: f, prop: "speed".into(), value: sample(f), easing: "linear".into() });
+                        f += 4;
+                    }
+                }
+                if let Some(n) = next {
+                    let mut f = at_local + 4;
+                    while f < n {
+                        right.push(TransformKeyframe { frame: f - at_local, prop: "speed".into(), value: sample(f), easing: "linear".into() });
+                        f += 4;
+                    }
+                }
+                left.push(TransformKeyframe { frame: at_local, prop: "speed".into(), value: v, easing: "linear".into() });
+                right.push(TransformKeyframe {
+                    frame: 0,
+                    prop: "speed".into(),
+                    value: v,
+                    easing: if next.is_some() { "linear".into() } else { easing },
+                });
+                continue;
+            }
             left.push(TransformKeyframe { frame: at_local, prop: prop.to_string(), value: v, easing: easing.clone() });
             right.push(TransformKeyframe { frame: 0, prop: prop.to_string(), value: v, easing });
         }
@@ -271,6 +372,35 @@ pub fn apply_zoom_preset(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn speed_map_integrates_the_speed_curve() {
+        let mut item: TimelineItem = serde_json::from_value(serde_json::json!({
+            "id": "c", "kind": "video", "trackId": "V1", "startFrame": 0, "durationInFrames": 60,
+            "srcInFrame": 0, "playbackRate": 1.0, "volume": 1.0, "fadeInFrames": 0, "fadeOutFrames": 0
+        }))
+        .unwrap();
+        // 匀速：基础倍速 1.5
+        item.playback_rate = 1.5;
+        let m = SpeedMap::new(&item);
+        assert!(!m.is_variable());
+        assert!((m.src_offset(10.0) - 15.0).abs() < 1e-9);
+        // 速度 1 → 3 线性渐变（30 帧内），之后保持 3：前 30 帧平均 2 倍
+        item.playback_rate = 1.0;
+        item.transform.keyframes = vec![
+            TransformKeyframe { frame: 0, prop: "speed".into(), value: 1.0, easing: "linear".into() },
+            TransformKeyframe { frame: 30, prop: "speed".into(), value: 3.0, easing: "linear".into() },
+        ];
+        let m = SpeedMap::new(&item);
+        assert!(m.is_variable());
+        assert!((m.src_offset(30.0) - 60.0).abs() < 0.2, "{}", m.src_offset(30.0));
+        assert!((m.src_offset(60.0) - 150.0).abs() < 0.2, "{}", m.src_offset(60.0));
+        assert!((m.rate_at(45.0) - 3.0).abs() < 1e-6);
+        assert!(m.src_offset(12.0) < m.src_offset(12.5), "单调递增");
+        // 速度被限制在 0.1~10
+        item.transform.keyframes[1].value = 100.0;
+        assert!(SpeedMap::new(&item).rate_at(50.0) <= SPEED_MAX as f64 + 1e-9);
+    }
 
     #[test]
     fn cubic_bezier_easing_and_filter_keyframes() {

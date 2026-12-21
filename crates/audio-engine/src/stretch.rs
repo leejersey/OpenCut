@@ -27,8 +27,8 @@ pub struct Stretcher<'a> {
     source: &'a DecodedAudioSource,
     /// 片段起点（逻辑源采样）
     src_in: f64,
-    /// 每个输出采样推进的源采样数（含倍速与采样率换算）
-    rate_ratio: f64,
+    /// 输出采样（相对片段开头）→ 源采样偏移：匀速时为线性，速度曲线时为积分映射
+    map: Box<dyn Fn(f64) -> f64 + 'a>,
     /// 源采样率 / 输出采样率
     sr_ratio: f64,
     deltas: HashMap<i64, Vec<f64>>,
@@ -36,11 +36,16 @@ pub struct Stretcher<'a> {
 
 impl<'a> Stretcher<'a> {
     pub fn new(source: &'a DecodedAudioSource, src_in: f64, rate_ratio: f64, sr_ratio: f64) -> Self {
-        Self { source, src_in, rate_ratio, sr_ratio, deltas: HashMap::new() }
+        Self::with_map(source, src_in, Box::new(move |n| n * rate_ratio), sr_ratio)
+    }
+
+    /// 任意单调映射（速度曲线）：每片的理想源位置按映射取，片内仍按原速读取（保持音调）
+    pub fn with_map(source: &'a DecodedAudioSource, src_in: f64, map: Box<dyn Fn(f64) -> f64 + 'a>, sr_ratio: f64) -> Self {
+        Self { source, src_in, map, sr_ratio, deltas: HashMap::new() }
     }
 
     fn ideal(&self, k: i64) -> f64 {
-        self.src_in + (k as f64) * HOP as f64 * self.rate_ratio
+        self.src_in + (self.map)((k as f64) * HOP as f64)
     }
 
     fn mono_run(&self, start: f64, len: usize) -> Vec<f32> {

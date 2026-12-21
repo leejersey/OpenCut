@@ -83,8 +83,8 @@ impl PreviewAudioMixer {
             if ov_end <= ov_start {
                 continue;
             }
-            let rate = item.playback_rate.max(0.05);
-            let src = |f: i64| (item.src_in_frame as f64 + (f - item.start_frame) as f64 * rate) / fps;
+            let speed = opencut_core::SpeedMap::new(item);
+            let src = |f: i64| (item.src_in_frame as f64 + speed.src_offset((f - item.start_frame) as f64)) / fps;
             needed
                 .entry(asset_id)
                 .or_default()

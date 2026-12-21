@@ -141,7 +141,8 @@ fn prepare_mixed_audio_wav(
             continue;
         };
         let src_start = item.src_in_frame.max(0) as f64 / fps;
-        let src_end = src_start + item.duration_in_frames.max(0) as f64 * item.playback_rate.max(0.05) / fps;
+        let speed = opencut_core::SpeedMap::new(item);
+        let src_end = src_start + speed.src_offset(item.duration_in_frames.max(0) as f64 + 1.0) / fps;
         let span = used_spans.entry(asset_id.as_str()).or_insert((src_start, src_end));
         span.0 = span.0.min(src_start);
         span.1 = span.1.max(src_end);

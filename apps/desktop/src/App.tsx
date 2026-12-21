@@ -43,6 +43,7 @@ import { waveformBucketsFor, type WaveformData } from "./editor/timelineView";
 import type { TranscriptEditPayload, TranscriptView } from "./editor/transcriptView";
 import { playbackDiag } from "./editor/playbackDiag";
 import { relativeTime, snapshotTitle } from "./editor/versions";
+import { srcLength, srcOffset } from "./editor/speedCurve";
 import {
   BITRATE_OPTIONS,
   BUILTIN_PRESETS,
@@ -1360,7 +1361,7 @@ export function App() {
       if (!asset || !path) return;
       try {
         setStatusMessage("正在截取定格帧…");
-        const srcSec = (item.srcInFrame + (frame - item.startFrame) * item.playbackRate) / Math.max(1, timeline.fps);
+        const srcSec = (item.srcInFrame + srcOffset(item, frame - item.startFrame)) / Math.max(1, timeline.fps);
         const stillPath = await desktopBridge.extractStillFrame(path, srcSec, asset.width ?? timeline.width, asset.height ?? timeline.height);
         if (!stillPath) return;
         const stillAsset: MediaAsset = {
@@ -1397,7 +1398,7 @@ export function App() {
       if (!asset || !path || reversingRef.current) return;
       const fps = Math.max(1, timeline.fps);
       const startSec = item.srcInFrame / fps;
-      const durationSec = (item.durationInFrames * item.playbackRate) / fps;
+      const durationSec = srcLength(item) / fps;
       reversingRef.current = true;
       let unlisten: (() => void) | null = null;
       try {
@@ -2096,6 +2097,7 @@ export function App() {
                   }
                   onDuplicateItem={(itemId) => dispatch({ type: "item.duplicate", itemId })}
                   onFreezeFrame={(itemId) => void handleFreezeFrame(itemId)}
+                  onSetSpeedCurve={(itemId, curve) => dispatch({ type: "item.setSpeedCurve", itemId, curve })}
                   onDeleteItem={(itemId) => dispatch({ type: "item.remove", itemIds: [itemId] })}
                 />
               )}

@@ -27,6 +27,7 @@ import { defaultTrackKindForClip, isClipCompatibleWithTrack } from "../editor/re
 import type { EditorToolMode } from "../editor/shortcuts";
 import { usePlayheadFrame, type PlayheadStore } from "../editor/playheadStore";
 import { keyframeFrames, moveKeyframeFrames } from "../editor/keyframes";
+import { srcOffset } from "../editor/speedCurve";
 import { playbackDiag } from "../editor/playbackDiag";
 import {
   rangeIntersects,
@@ -1664,7 +1665,7 @@ export const TimelinePanel = memo(function TimelinePanel({
                     const durText = `${(effectiveDur / timeline.fps).toFixed(1)}s`;
                     const fpsSafe = Math.max(1, timeline.fps);
                     const srcStartSec =
-                      (item.srcInFrame + (effectiveStart - item.startFrame) * item.playbackRate) / fpsSafe;
+                      (item.srcInFrame + srcOffset(item, effectiveStart - item.startFrame)) / fpsSafe;
 
                     return (
                       <div
@@ -1793,7 +1794,7 @@ export const TimelinePanel = memo(function TimelinePanel({
                           <ClipWaveform
                             data={waveforms[item.sourceAssetId]}
                             srcStartSec={srcStartSec}
-                            srcEndSec={srcStartSec + (effectiveDur * item.playbackRate) / fpsSafe}
+                            srcEndSec={(item.srcInFrame + srcOffset(item, effectiveStart - item.startFrame + effectiveDur)) / fpsSafe}
                             clipWidthPx={width}
                             visibleFromPx={visibleFromPx - left}
                             visibleToPx={visibleToPx - left}

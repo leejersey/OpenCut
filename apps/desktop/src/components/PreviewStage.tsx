@@ -23,6 +23,7 @@ import { evalFilters, evalTransform, setPropValue, valueAt } from "../editor/key
 import { PROXY_MODES, type ProxyMode } from "../editor/proxies";
 import { playbackDiag } from "../editor/playbackDiag";
 import { cropClipPath } from "../editor/crop";
+import { rateAt, srcOffset } from "../editor/speedCurve";
 import { AudioMeter } from "./AudioMeter";
 import { planTrackSlots, prerollTarget } from "../editor/videoSlots";
 import { resolveTransitions } from "../editor/transitions";
@@ -509,7 +510,7 @@ export const PreviewStage = memo(function PreviewStage({
         const localFrames = playheadFrame - item.startFrame;
         const srcFrame =
           item.kind === "video"
-            ? Math.round(item.srcInFrame + localFrames * item.playbackRate)
+            ? Math.round(item.srcInFrame + srcOffset(item, localFrames))
             : 0;
         let fadeFactor = 1;
         if (item.fadeInFrames > 0 && localFrames < item.fadeInFrames) {
@@ -691,7 +692,8 @@ export const PreviewStage = memo(function PreviewStage({
             return;
           }
           lastPrerollTargetRef.current.delete(slotKey);
-          const baseRate = Math.max(0.25, Math.min(4, item.playbackRate * playbackSpeed));
+          // 预跑在入点之前：按入点处的瞬时倍速（速度曲线）跑
+          const baseRate = Math.max(0.1, Math.min(8, rateAt(item, 0) * playbackSpeed));
           const target = Math.min(pt.sec, maxT);
           const drift = target - el.currentTime;
           const secToCut = (item.startFrame - liveFrame) / fps / Math.max(0.25, playbackSpeed);
@@ -746,10 +748,7 @@ export const PreviewStage = memo(function PreviewStage({
         lastSyncedClipBySlotRef.current.set(slotKey, `active:${item.id}`);
 
         const localFrames = playheadFrame - item.startFrame;
-        const targetSec = Math.max(
-          0,
-          (item.srcInFrame + localFrames * item.playbackRate) / fps
-        );
+        const targetSec = Math.max(0, (item.srcInFrame + srcOffset(item, localFrames)) / fps);
         const maxT =
           Number.isFinite(el.duration) && el.duration > 0
             ? Math.max(0, el.duration - 0.03)
@@ -760,11 +759,12 @@ export const PreviewStage = memo(function PreviewStage({
         if (!el.muted) el.muted = true;
 
         if (isPlaying && playbackSpeed > 0) {
-          const baseRate = Math.max(0.25, Math.min(4, item.playbackRate * playbackSpeed));
           // 以声音主时钟（每次调用实时读取）为准计算画面应处位置，而不是 25fps 节流后的播放头
           const liveFrame = audioEngineRef.current?.clockFrame() ?? playheadFrame;
+          // 速度曲线：倍速随片段内位置变化，每次同步按当前位置的瞬时倍速设置
+          const baseRate = Math.max(0.1, Math.min(8, rateAt(item, liveFrame - item.startFrame) * playbackSpeed));
           const liveTarget = Math.min(
-            Math.max(0, (item.srcInFrame + (liveFrame - item.startFrame) * item.playbackRate) / fps),
+            Math.max(0, (item.srcInFrame + srcOffset(item, liveFrame - item.startFrame)) / fps),
             maxT
           );
           const drift = liveTarget - el.currentTime;

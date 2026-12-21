@@ -1054,7 +1054,7 @@ fn dispatch_tool(state: &McpServerState, name: &str, args: &Value) -> Result<Val
             }
 
             let right_src_in = if item.kind == ClipKind::Video || item.kind == ClipKind::Audio {
-                item.src_in_frame + ((offset as f64) * item.playback_rate).round() as i64
+                item.src_in_frame + opencut_core::SpeedMap::new(&item).src_offset(offset as f64).round() as i64
             } else {
                 item.src_in_frame
             };

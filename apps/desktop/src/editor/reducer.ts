@@ -12,6 +12,7 @@ import {
 import { captionPreset, captionStyleOf } from "./captions.ts";
 import { magnetize, mainTrackId } from "./magnetic.ts";
 import { relinkedAsset } from "./relink.ts";
+import { applySpeedCurve, clearSpeedCurve, rateAt, SPEED_CURVES, srcLength, srcOffset } from "./speedCurve.ts";
 import {
   detachAudio,
   expandLinkedMoves,
@@ -70,6 +71,8 @@ export type AtomicAction =
   | { type: "item.reverse"; itemId: string; reversedAsset: MediaAsset }
   /** 取消倒放：恢复原素材（倒放后又修剪过也能换算回原区间） */
   | { type: "item.unreverse"; itemId: string }
+  /** 变速曲线：套用预设（源内容不变、按平均速度重算时长；对齐的关联片段一起套用），curve = null 清除 */
+  | { type: "item.setSpeedCurve"; itemId: string; curve: string | null }
   /** 滚动编辑：移动相邻两段之间的切点（⌥ 拖动切点） */
   | { type: "item.roll"; leftItemId: string; rightItemId: string; deltaFrames: number }
   | { type: "item.split"; itemId: string; splitFrame: number; rightItemId?: string }
@@ -132,6 +135,7 @@ export const MUTATING_ACTION_TYPES = new Set<AtomicAction["type"]>([
   "item.jlCut",
   "item.roll",
   "item.freezeFrame",
+  "item.setSpeedCurve",
   "item.reverse",
   "item.unreverse",
   "item.split",
@@ -475,7 +479,7 @@ function reduceAction(doc: ProjectDoc, action: AtomicAction): ProjectDoc {
           const endFrame = g.startFrame + g.durationInFrames;
           const minStartBySrc =
             g.kind === "video" || g.kind === "audio"
-              ? g.startFrame - Math.floor(g.srcInFrame / Math.max(0.05, g.playbackRate))
+              ? g.startFrame - Math.floor(g.srcInFrame / Math.max(0.05, rateAt(g, 0)))
               : 0;
           const c = Math.max(0, minStartBySrc, Math.min(endFrame - 1, want));
           clampedStart = want < item.startFrame ? Math.max(clampedStart, c) : Math.min(clampedStart, c);
@@ -488,7 +492,7 @@ function reduceAction(doc: ProjectDoc, action: AtomicAction): ProjectDoc {
           const nextDuration = g.durationInFrames - delta;
           const nextSrcIn =
             g.kind === "video" || g.kind === "audio"
-              ? Math.max(0, Math.round(g.srcInFrame + delta * g.playbackRate))
+              ? Math.max(0, Math.round(g.srcInFrame + srcOffset(g, delta)))
               : g.srcInFrame;
           return {
             ...g,
@@ -551,7 +555,7 @@ function reduceAction(doc: ProjectDoc, action: AtomicAction): ProjectDoc {
         const rightId = action.rightItemId ?? `clip_${crypto.randomUUID().replace(/-/g, "")}`;
         const rightSrcIn =
           item.kind === "video" || item.kind === "audio"
-            ? item.srcInFrame + Math.round(offset * item.playbackRate)
+            ? item.srcInFrame + Math.round(srcOffset(item, offset))
             : item.srcInFrame;
 
         const [leftTransform, rightTransform] = splitTransform(item.transform, offset);
@@ -597,7 +601,7 @@ function reduceAction(doc: ProjectDoc, action: AtomicAction): ProjectDoc {
               durationInFrames: p.durationInFrames - pOffset,
               srcInFrame:
                 p.kind === "video" || p.kind === "audio"
-                  ? p.srcInFrame + Math.round(pOffset * p.playbackRate)
+                  ? p.srcInFrame + Math.round(srcOffset(p, pOffset))
                   : p.srcInFrame,
               fadeInFrames: 0,
               fadeOutFrames: Math.min(p.fadeOutFrames, p.durationInFrames - pOffset),
@@ -683,7 +687,7 @@ function reduceAction(doc: ProjectDoc, action: AtomicAction): ProjectDoc {
           const rightId = `clip_${crypto.randomUUID().replace(/-/g, "")}`;
           const rightSrcIn =
             item.kind === "video" || item.kind === "audio"
-              ? item.srcInFrame + Math.round(offset * item.playbackRate)
+              ? item.srcInFrame + Math.round(srcOffset(item, offset))
               : item.srcInFrame;
 
           const [leftTransform, rightTransform] = splitTransform(item.transform, offset);
@@ -745,7 +749,7 @@ function reduceAction(doc: ProjectDoc, action: AtomicAction): ProjectDoc {
         const nextDuration = target.durationInFrames - delta;
         const nextSrcIn =
           target.kind === "video" || target.kind === "audio"
-            ? target.srcInFrame + Math.round(delta * target.playbackRate)
+            ? target.srcInFrame + Math.round(srcOffset(target, delta))
             : target.srcInFrame;
 
         const items = tl.items.map((item) => {
@@ -958,7 +962,7 @@ function reduceAction(doc: ProjectDoc, action: AtomicAction): ProjectDoc {
       const tl0 = getActiveTimeline(doc);
       const item = tl0.items.find((i) => i.id === action.itemId);
       if (!item || !item.sourceAssetId || item.reversedFrom || tl0.tracks[item.trackId]?.locked) return doc;
-      const srcLength = item.durationInFrames * item.playbackRate;
+      const srcLen = srcLength(item);
       const same = (i: TimelineItem) =>
         i.sourceAssetId === item.sourceAssetId && i.srcInFrame === item.srcInFrame &&
         i.startFrame === item.startFrame && i.durationInFrames === item.durationInFrames;
@@ -972,7 +976,7 @@ function reduceAction(doc: ProjectDoc, action: AtomicAction): ProjectDoc {
                 ...i,
                 sourceAssetId: action.reversedAsset.id,
                 srcInFrame: 0,
-                reversedFrom: { assetId: item.sourceAssetId as string, srcInFrame: item.srcInFrame, srcLengthFrames: srcLength },
+                reversedFrom: { assetId: item.sourceAssetId as string, srcInFrame: item.srcInFrame, srcLengthFrames: srcLen },
                 label: `倒放 · ${i.label ?? ""}`.trim(),
               }
             : i
@@ -992,7 +996,7 @@ function reduceAction(doc: ProjectDoc, action: AtomicAction): ProjectDoc {
             if (!targets.has(i.id) || !i.reversedFrom) return i;
             const f = i.reversedFrom;
             // 倒序文件里的 [r, r + 长度] 对应原素材的 [起点 + 总长 − r − 长度, 起点 + 总长 − r]
-            const len = i.durationInFrames * i.playbackRate;
+            const len = srcLength(i);
             const srcIn = Math.max(0, Math.round(f.srcInFrame + f.srcLengthFrames - i.srcInFrame - len));
             return {
               ...i,
@@ -1002,6 +1006,24 @@ function reduceAction(doc: ProjectDoc, action: AtomicAction): ProjectDoc {
               label: (i.label ?? "").replace(/^倒放 · /, ""),
             };
           }),
+        };
+      });
+
+    case "item.setSpeedCurve":
+      return updateActiveTimeline(doc, (tl) => {
+        const item = tl.items.find((i) => i.id === action.itemId);
+        if (!item || tl.tracks[item.trackId]?.locked || (item.kind !== "video" && item.kind !== "audio")) return tl;
+        const preset = action.curve ? SPEED_CURVES.find((c) => c.id === action.curve) : null;
+        if (action.curve && !preset) return tl;
+        const aligned = (i: TimelineItem) =>
+          i.sourceAssetId === item.sourceAssetId && i.srcInFrame === item.srcInFrame &&
+          i.startFrame === item.startFrame && i.durationInFrames === item.durationInFrames;
+        const targets = new Set([item.id, ...partnersOf(tl, item).filter(aligned).map((p) => p.id)]);
+        return {
+          ...tl,
+          items: tl.items.map((i) =>
+            targets.has(i.id) ? (preset ? applySpeedCurve(i, preset.points) : clearSpeedCurve(i)) : i
+          ),
         };
       });
 

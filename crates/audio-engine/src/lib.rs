@@ -379,11 +379,21 @@ where
             item.playback_rate.max(0.05) * (source.sample_rate as f64) / (spec.sample_rate as f64);
 
         // 变速不变调：倍速明显偏离 1 时用 WSOLA 取样，否则直接线性插值
-        let mut stretcher = (item.preserve_pitch && (item.playback_rate - 1.0).abs() > 0.01).then(|| {
-            stretch::Stretcher::new(
+        // 速度曲线：输出采样 → 源采样的映射（匀速时即 local × rate_ratio）
+        let speed = opencut_core::SpeedMap::new(item);
+        let src_samples_per_frame = source.sample_rate as f64 / fps;
+        let map_src = |local_sample: f64| -> f64 {
+            if speed.is_variable() {
+                speed.src_offset(local_sample / samples_per_frame) * src_samples_per_frame
+            } else {
+                local_sample * rate_ratio
+            }
+        };
+        let mut stretcher = (item.preserve_pitch && ((item.playback_rate - 1.0).abs() > 0.01 || speed.is_variable())).then(|| {
+            stretch::Stretcher::with_map(
                 source,
                 src_in_samples,
-                rate_ratio,
+                Box::new(map_src),
                 source.sample_rate as f64 / spec.sample_rate as f64,
             )
         });
@@ -435,7 +445,7 @@ where
 
             let (l, r) = match stretcher.as_mut() {
                 Some(st) => st.sample(local_sample),
-                None => source.sample_stereo(src_in_samples + local_sample * rate_ratio),
+                None => source.sample_stereo(src_in_samples + map_src(local_sample)),
             };
             out[out_idx * 2] += l * gain;
             out[out_idx * 2 + 1] += r * gain;
@@ -672,6 +682,21 @@ mod tests {
         };
         let kept = freq(true);
         let shifted = freq(false);
+
+        // 速度曲线（1 → 2 倍渐变）：保持音调时频率始终 ≈ 200Hz，且读到的源比匀速 1 倍更远
+        let mut tl = Timeline::new_default("tl_c", "曲线");
+        tl.fps = 30;
+        let mut c = clip("ramp", 0, 60, 0);
+        c.transform.keyframes = vec![
+            opencut_core::TransformKeyframe { frame: 0, prop: "speed".into(), value: 1.0, easing: "linear".into() },
+            opencut_core::TransformKeyframe { frame: 60, prop: "speed".into(), value: 2.0, easing: "linear".into() },
+        ];
+        tl.items.push(c);
+        let mixed = mix_timeline_window(&tl, &map, 0, 60, &AudioEngineSpec::default());
+        let left: Vec<f32> = mixed.iter().step_by(2).copied().collect();
+        let tail = &left[60_000..92_000];
+        let f = tail.windows(2).filter(|w| w[0] <= 0.0 && w[1] > 0.0).count() as f64 / (tail.len() as f64 / 48_000.0);
+        assert!((f - 200.0).abs() < 10.0, "曲线变速仍保持音调: {f}Hz");
         assert!((kept - 200.0).abs() < 8.0, "默认保持音调: {kept}Hz");
         assert!((shifted - 400.0).abs() < 12.0, "勾选声音变调后随倍速升高: {shifted}Hz");
     }

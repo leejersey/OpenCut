@@ -1,4 +1,5 @@
 import { shiftTransform } from "./keyframes.ts";
+import { rateAt, srcLength, srcOffset } from "./speedCurve.ts";
 import { defaultClipFilters, defaultClipTransform, type MediaAsset, type Timeline, type TimelineItem, type TrackFlags } from "./types.ts";
 
 /**
@@ -212,8 +213,9 @@ export function rightNeighbor(tl: Timeline, item: TimelineItem): TimelineItem | 
 export function clampRoll(tl: Timeline, assets: MediaAsset[], left: TimelineItem, right: TimelineItem, delta: number): number {
   const d = Math.round(delta);
   if (d === 0) return 0;
-  const leftRate = Math.max(0.05, left.playbackRate);
-  const rightRate = Math.max(0.05, right.playbackRate);
+  // 切点处的瞬时倍速（有速度曲线时按曲线取）
+  const leftRate = Math.max(0.05, rateAt(left, left.durationInFrames - 1));
+  const rightRate = Math.max(0.05, rateAt(right, 0));
   if (d > 0) {
     const asset = assets.find((a) => a.id === left.sourceAssetId);
     const srcFrames =
@@ -222,7 +224,7 @@ export function clampRoll(tl: Timeline, assets: MediaAsset[], left: TimelineItem
           ? asset.durationSec * tl.fps
           : Infinity
         : Infinity;
-    const leftRoom = Math.floor((srcFrames - (left.srcInFrame + left.durationInFrames * leftRate)) / leftRate);
+    const leftRoom = Math.floor((srcFrames - (left.srcInFrame + srcLength(left))) / leftRate);
     const shift = Math.min(d, leftRoom, right.durationInFrames - 1);
     return Number.isFinite(shift) ? Math.max(0, shift) : 0;
   }
@@ -242,7 +244,6 @@ export function rollCut(tl: Timeline, assets: MediaAsset[], leftId: string, righ
   if (left.trackId !== right.trackId || left.startFrame + left.durationInFrames !== right.startFrame) return tl;
   const shift = clampRoll(tl, assets, left, right, delta);
   if (shift === 0) return tl;
-  const rightRate = Math.max(0.05, right.playbackRate);
   return {
     ...tl,
     items: tl.items.map((i) => {
@@ -257,7 +258,7 @@ export function rollCut(tl: Timeline, assets: MediaAsset[], leftId: string, righ
           startFrame: i.startFrame + shift,
           durationInFrames: dur,
           srcInFrame:
-            i.kind === "video" || i.kind === "audio" ? Math.max(0, Math.round(i.srcInFrame + shift * rightRate)) : i.srcInFrame,
+            i.kind === "video" || i.kind === "audio" ? Math.max(0, Math.round(i.srcInFrame + srcOffset(right, shift))) : i.srcInFrame,
           transform: shiftTransform(i.transform, shift),
           fadeInFrames: Math.min(i.fadeInFrames, dur),
         };

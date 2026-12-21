@@ -3,7 +3,7 @@ import type { ClipFilters, ClipTransform, Timeline, TimelineItem, TransformKeyfr
 /** 镜像 Rust `opencut_core::keyframes`：关键帧求值、拆分、平移与镜头缩放预设 */
 
 /** 可动画的属性：画面变换 + 调色 + 音量（关键帧统一存放在 transform.keyframes） */
-export const KEYFRAME_PROPS = ["x", "y", "scale", "rotation", "opacity", "brightness", "contrast", "saturation", "volume"] as const;
+export const KEYFRAME_PROPS = ["x", "y", "scale", "rotation", "opacity", "brightness", "contrast", "saturation", "volume", "speed"] as const;
 
 export const ZOOM_PRESETS: { value: string; label: string; amount: number }[] = [
   { value: "punch-in", label: "推近", amount: 0.12 },
@@ -108,6 +108,22 @@ export function splitTransform(t: ClipTransform, at: number): [ClipTransform, Cl
     for (const k of own) {
       if (k.frame < at) left.push(k);
       else if (k.frame > at) right.push({ ...k, frame: k.frame - at });
+    }
+    if (prop === "speed") {
+      // 速度曲线：切点所在段按原曲线每 4 帧采样成线性关键帧，保持形状与积分（源内容不重不漏）
+      const prev = own.filter((k) => k.frame < at).reduce((m, k) => Math.max(m, k.frame), -Infinity);
+      const next = own.filter((k) => k.frame > at).reduce((m, k) => Math.min(m, k.frame), Infinity);
+      const lastLeft = left.filter((k) => k.prop === prop).sort((a, b) => b.frame - a.frame)[0];
+      if (lastLeft && lastLeft.easing !== "hold") lastLeft.easing = "linear";
+      if (Number.isFinite(prev)) {
+        for (let f = prev + 4; f < at; f += 4) left.push({ frame: f, prop, value: evalProp(keys, prop, f) ?? v, easing: "linear" });
+      }
+      if (Number.isFinite(next)) {
+        for (let f = at + 4; f < next; f += 4) right.push({ frame: f - at, prop, value: evalProp(keys, prop, f) ?? v, easing: "linear" });
+      }
+      left.push({ frame: at, prop, value: v, easing: "linear" });
+      right.push({ frame: 0, prop, value: v, easing: Number.isFinite(next) ? "linear" : easing });
+      continue;
     }
     left.push({ frame: at, prop, value: v, easing });
     right.push({ frame: 0, prop, value: v, easing });
@@ -244,6 +260,8 @@ export function staticValue(item: TimelineItem, prop: KeyframeProp): number {
       return item.filters.saturation;
     case "volume":
       return item.volume;
+    case "speed":
+      return 1;
   }
 }
 
@@ -266,6 +284,8 @@ function withStatic(item: TimelineItem, prop: KeyframeProp, v: number): Timeline
       return { ...item, filters: { ...item.filters, [prop]: v } };
     case "volume":
       return { ...item, volume: v };
+    case "speed":
+      return item;
   }
 }
 

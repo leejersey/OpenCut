@@ -1,3 +1,4 @@
+import { rateAt, srcOffset } from "./speedCurve.ts";
 import type { TimelineItem } from "./types.ts";
 
 /**
@@ -115,9 +116,10 @@ export function prerollTarget(
   speed: number
 ): { sec: number; running: boolean; startSec: number } {
   const f = Math.max(1, fps);
-  const rate = Math.max(0.05, clip.playbackRate);
+  // 速度曲线：入点之前按入点处的瞬时倍速外推
+  const rate = rateAt(clip, 0);
   const secToCut = (clip.startFrame - liveFrame) / f / Math.max(0.25, speed);
-  const sec = (clip.srcInFrame + (liveFrame - clip.startFrame) * rate) / f;
+  const sec = (clip.srcInFrame + srcOffset(clip, liveFrame - clip.startFrame)) / f;
   const startSec = Math.max(0, clip.srcInFrame / f - PREROLL_RUN_SEC * rate * Math.max(0.25, speed));
   return { sec, running: secToCut <= PREROLL_RUN_SEC && sec >= 0, startSec };
 }

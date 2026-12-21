@@ -12,8 +12,10 @@ import {
   setPropValue,
   toggleKeyframe,
   valueAt,
+  evalProp,
   type KeyframeProp,
 } from "../editor/keyframes";
+import { hasSpeedCurve, rateAt, SPEED_CURVES } from "../editor/speedCurve";
 import { TRANSITION_OPTIONS } from "../editor/transitions";
 import type { CaptionStyle, TimelineItem } from "../editor/types";
 
@@ -27,6 +29,8 @@ interface InspectorPanelProps {
   onSplitItem: (itemId: string) => void;
   onToggleDisabled: (itemId: string) => void;
   onDuplicateItem: (itemId: string) => void;
+  /** 变速曲线：套用预设 / 清除（null） */
+  onSetSpeedCurve?: (itemId: string, curve: string | null) => void;
   /** 定格帧（视频片段，播放头在片段内时可用） */
   onFreezeFrame?: (itemId: string) => void;
   onDeleteItem: (itemId: string) => void;
@@ -52,6 +56,31 @@ interface KeyframeRowSpec {
   max: number;
   step: number;
   format: (v: number) => string;
+}
+
+/** 速度曲线缩略图：纵轴对数刻度（0.1x ~ 10x，中线 = 1x） */
+function SpeedCurveGraph({ values, small }: { values: number[]; small?: boolean }) {
+  const w = small ? 40 : 220;
+  const h = small ? 18 : 44;
+  const y = (v: number) => h / 2 - (Math.log10(Math.max(0.1, Math.min(10, v))) * (h - 4)) / 2;
+  const d = values.map((v, i) => `${i === 0 ? "M" : "L"}${((i / Math.max(1, values.length - 1)) * w).toFixed(1)} ${y(v).toFixed(1)}`).join(" ");
+  return (
+    <svg className="speed-graph" width={w} height={h} viewBox={`0 0 ${w} ${h}`} aria-hidden="true">
+      <line x1="0" x2={w} y1={h / 2} y2={h / 2} stroke="rgba(148,163,184,0.3)" strokeDasharray="2 2" />
+      <path d={d} fill="none" stroke="#facc15" strokeWidth="1.5" />
+    </svg>
+  );
+}
+
+function presetSamples(points: Array<[number, number]>): number[] {
+  const keys = points.map(([u, v]) => ({ frame: Math.round(u * 100), prop: "speed", value: v, easing: "ease" }));
+  return Array.from({ length: 41 }, (_, i) => evalProp(keys, "speed", i * 2.5) ?? 1);
+}
+
+function sampleCurve(item: TimelineItem): number[] {
+  const base = Math.max(0.05, item.playbackRate);
+  const n = 80;
+  return Array.from({ length: n + 1 }, (_, i) => rateAt(item, (i / n) * (item.durationInFrames - 1)) / base);
 }
 
 const COLOR_ROWS: KeyframeRowSpec[] = [
@@ -115,6 +144,7 @@ export function InspectorPanel({
   onToggleDisabled,
   onDuplicateItem,
   onFreezeFrame,
+  onSetSpeedCurve,
   onDeleteItem,
   transition = null,
   canAddTransition = false,
@@ -373,6 +403,46 @@ export function InspectorPanel({
               }
             />
           </label>
+          {onSetSpeedCurve && (item.kind === "video" || item.kind === "audio") && (
+            <div className="speed-curve-block">
+              <div className="speed-curve-head">
+                <span>曲线变速</span>
+                {hasSpeedCurve(item) && (
+                  <span className="muted small-hint">
+                    {(() => {
+                      const base = Math.max(0.05, item.playbackRate);
+                      let lo = Infinity;
+                      let hi = 0;
+                      for (let f = 0; f < item.durationInFrames; f += Math.max(1, Math.floor(item.durationInFrames / 60))) {
+                        const r = rateAt(item, f) / base;
+                        lo = Math.min(lo, r);
+                        hi = Math.max(hi, r);
+                      }
+                      return `${lo.toFixed(2)}x ~ ${hi.toFixed(2)}x`;
+                    })()}
+                  </span>
+                )}
+              </div>
+              {hasSpeedCurve(item) && <SpeedCurveGraph values={sampleCurve(item)} />}
+              <div className="speed-curve-presets">
+                <button className={`speed-preset${hasSpeedCurve(item) ? "" : " active"}`} onClick={() => onSetSpeedCurve(item.id, null)}>
+                  <SpeedCurveGraph values={[1, 1]} small />
+                  <span>匀速</span>
+                </button>
+                {SPEED_CURVES.map((c) => (
+                  <button
+                    key={c.id}
+                    className="speed-preset"
+                    onClick={() => onSetSpeedCurve(item.id, c.id)}
+                    title="源内容不变，按曲线重新计算片段时长（慢放变长、快放变短），⌘Z 可撤回"
+                  >
+                    <SpeedCurveGraph values={presetSamples(c.points)} small />
+                    <span>{c.label}</span>
+                  </button>
+                ))}
+              </div>
+            </div>
+          )}
           {(item.kind === "video" || item.kind === "audio") && (
             <label className="check-row" title="默认变速时保持原音调；勾选后声音随倍速变调（2 倍速变尖、慢放变粗）">
               <input
