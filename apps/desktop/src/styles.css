@@ -2860,3 +2860,55 @@ body,
   margin-left: 8px;
   vertical-align: middle;
 }
+
+/* 预览电平表 */
+.audio-meter {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  gap: 2px;
+  width: 72px;
+  padding-right: 10px;
+  margin-right: 6px;
+}
+.audio-meter-row {
+  position: relative;
+  height: 4px;
+  border-radius: 2px;
+  overflow: hidden;
+  /* 底色按 -60…0 dB 分段：绿 → 黄（-12）→ 红（-3） */
+  background: linear-gradient(90deg, rgba(34, 197, 94, 0.18) 0 80%, rgba(234, 179, 8, 0.18) 80% 95%, rgba(239, 68, 68, 0.22) 95%);
+}
+.audio-meter-bar {
+  position: absolute;
+  inset: 0;
+  transform-origin: left center;
+  transform: scaleX(0);
+  background: linear-gradient(90deg, #22c55e 0 80%, #eab308 80% 95%, #ef4444 95%);
+  background-size: 72px 100%;
+  will-change: transform;
+}
+.audio-meter-peak {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  width: 2px;
+  margin-left: -1px;
+  left: 0;
+  background: #f8fafc;
+}
+.audio-meter-clip {
+  position: absolute;
+  right: 0;
+  top: 50%;
+  width: 6px;
+  height: 6px;
+  margin-top: -3px;
+  border-radius: 50%;
+  background: rgba(239, 68, 68, 0.2);
+}
+.audio-meter-clip.on {
+  background: #ef4444;
+  box-shadow: 0 0 4px #ef4444;
+}

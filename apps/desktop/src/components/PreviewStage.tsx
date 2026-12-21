@@ -23,6 +23,7 @@ import { evalFilters, evalTransform, setPropValue, valueAt } from "../editor/key
 import { PROXY_MODES, type ProxyMode } from "../editor/proxies";
 import { playbackDiag } from "../editor/playbackDiag";
 import { cropClipPath } from "../editor/crop";
+import { AudioMeter } from "./AudioMeter";
 import { planTrackSlots, prerollTarget } from "../editor/videoSlots";
 import { resolveTransitions } from "../editor/transitions";
 import { PreviewAudioEngine } from "../audio/previewAudioEngine";
@@ -840,6 +841,8 @@ export const PreviewStage = memo(function PreviewStage({
     }
   }, [effectiveUseGpu, isPlaying, playbackSpeed, playheadFrame, timeline.fps, trackVideoSlots]);
 
+  const getMeterLevels = useCallback(() => audioEngineRef.current?.levels() ?? null, []);
+
   const unlockVideoAndAudio = useCallback(() => {
     getAudioEngine().unlock();
   }, [getAudioEngine]);
@@ -1441,6 +1444,7 @@ export const PreviewStage = memo(function PreviewStage({
         </div>
 
         <div className="transport-right">
+          <AudioMeter getLevels={getMeterLevels} active={isPlaying} />
           <div className="preview-volume-ctrl">
             <button
               className={`btn-icon ${masterMuted || masterVolume === 0 ? "danger-icon" : ""}`}

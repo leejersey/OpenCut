@@ -60,6 +60,10 @@ interface Session {
 export class PreviewAudioEngine {
   private ctx: AudioContext | null = null;
   private gain: GainNode | null = null;
+  /** 混音总线（预览音量之前）：电平表在这里取样，测的是时间轴混音本身的电平 */
+  private bus: GainNode | null = null;
+  private analysers: [AnalyserNode, AnalyserNode] | null = null;
+  private meterBuf: Float32Array<ArrayBuffer> | null = null;
   private session: Session | null = null;
   private sessionSeq = 0;
   private pumpTimer: number | null = null;
@@ -135,6 +139,24 @@ export class PreviewAudioEngine {
     return s.lastClock;
   }
 
+  /** 左右声道当前的峰值与 RMS（线性幅度）；音频未初始化时返回 null */
+  public levels(): { peak: [number, number]; rms: [number, number] } | null {
+    if (!this.analysers || !this.meterBuf) return null;
+    const out = this.analysers.map((a) => {
+      a.getFloatTimeDomainData(this.meterBuf!);
+      let peak = 0;
+      let sum = 0;
+      const buf = this.meterBuf!;
+      for (let i = 0; i < buf.length; i += 1) {
+        const v = Math.abs(buf[i]);
+        if (v > peak) peak = v;
+        sum += v * v;
+      }
+      return { peak, rms: Math.sqrt(sum / buf.length) };
+    });
+    return { peak: [out[0].peak, out[1].peak], rms: [out[0].rms, out[1].rms] };
+  }
+
   public stop(): void {
     const s = this.session;
     if (!s) return;
@@ -167,6 +189,18 @@ export class PreviewAudioEngine {
       this.ctx = new AudioContext({ sampleRate: SAMPLE_RATE, latencyHint: "interactive" });
       this.gain = this.ctx.createGain();
       this.gain.connect(this.ctx.destination);
+      this.bus = this.ctx.createGain();
+      this.bus.connect(this.gain);
+      const splitter = this.ctx.createChannelSplitter(2);
+      this.bus.connect(splitter);
+      const make = (ch: number) => {
+        const a = this.ctx!.createAnalyser();
+        a.fftSize = 2048;
+        splitter.connect(a, ch);
+        return a;
+      };
+      this.analysers = [make(0), make(1)];
+      this.meterBuf = new Float32Array(2048);
     }
     return this.ctx;
   }
@@ -308,7 +342,7 @@ export class PreviewAudioEngine {
 
   private scheduleInner(s: Session, pcm: Float32Array): void {
     const ctx = this.ctx;
-    const gain = this.gain;
+    const gain = this.bus ?? this.gain;
     if (!ctx || !gain) return;
     const frames = Math.floor(pcm.length / 2);
     if (frames === 0) return;
