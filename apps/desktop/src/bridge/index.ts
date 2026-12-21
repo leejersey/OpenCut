@@ -562,6 +562,12 @@ export const desktopBridge = {
     return invoke("find_relink_candidates_in", { folder, targets });
   },
 
+  /** 定格帧：从原片截一帧 PNG，返回文件路径 */
+  async extractStillFrame(path: string, timeSec: number, width: number, height: number): Promise<string | null> {
+    if (!isTauriRuntime()) return null;
+    return invoke<string>("extract_still_frame", { path, timeSec, width, height });
+  },
+
   /** 为旧工程素材补算内容指纹 */
   async fingerprintFiles(paths: string[]): Promise<Array<string | null>> {
     if (!isTauriRuntime() || paths.length === 0) return [];

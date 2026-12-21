@@ -470,6 +470,33 @@ fn write_playback_diag(state: State<'_, AppState>, report: serde_json::Value) ->
     Ok(latest.to_string_lossy().into_owned())
 }
 
+/// 定格帧：从原片 time_sec 处按原分辨率截一帧 PNG，存到 ~/.opencut/stills（工程会长期引用），返回路径
+#[tauri::command]
+async fn extract_still_frame(
+    state: State<'_, AppState>,
+    path: String,
+    time_sec: f64,
+    width: u32,
+    height: u32,
+) -> Result<String, String> {
+    let dir = state.diag_dir.parent().map(|p| p.join("stills")).ok_or_else(|| "数据目录异常".to_string())?;
+    tokio::task::spawn_blocking(move || {
+        std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        // 最长边限制 3840，避免超大素材截出巨大的 PNG
+        let scale = (3840.0 / width.max(height).max(1) as f64).min(1.0);
+        let w = ((width.max(2) as f64 * scale) as u32) & !1;
+        let h = ((height.max(2) as f64 * scale) as u32) & !1;
+        let frame = opencut_media_io::decode_frame_rgba(std::path::Path::new(&path), time_sec.max(0.0), w, h)
+            .map_err(|e| e.to_string())?;
+        let png = opencut_media_io::encode_rgba_to_png(&frame).map_err(|e| e.to_string())?;
+        let out = dir.join(format!("still_{}.png", uuid::Uuid::new_v4().simple()));
+        std::fs::write(&out, png).map_err(|e| e.to_string())?;
+        Ok(out.to_string_lossy().into_owned())
+    })
+    .await
+    .map_err(|e| format!("截取定格帧任务异常: {e}"))?
+}
+
 /// 前端未捕获异常写进日志（发布版看不到控制台）
 #[tauri::command]
 fn report_frontend_error(message: String) {
@@ -845,6 +872,7 @@ pub fn run() {
             write_playback_diag,
             exit_app,
             report_frontend_error,
+            extract_still_frame,
             find_relink_candidates_in,
             probe_relink_file,
             get_edit_proxy_statuses,

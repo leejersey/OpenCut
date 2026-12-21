@@ -10,7 +10,7 @@ import {
   type CaptionStyle,
 } from "./types.ts";
 import { captionPreset, captionStyleOf } from "./captions.ts";
-import { magnetize } from "./magnetic.ts";
+import { magnetize, mainTrackId } from "./magnetic.ts";
 import { relinkedAsset } from "./relink.ts";
 import {
   detachAudio,
@@ -24,7 +24,7 @@ import {
   rollCut,
   unlinkItems,
 } from "./linked.ts";
-import { applyZoomPreset, planJumpCutZoom, shiftTransform, splitTransform, ZOOM_PRESETS } from "./keyframes.ts";
+import { applyZoomPreset, evalTransform, planJumpCutZoom, shiftTransform, splitTransform, ZOOM_PRESETS } from "./keyframes.ts";
 import { findNextAdjacent, pruneTransitions } from "./transitions.ts";
 
 export type AtomicAction =
@@ -54,6 +54,18 @@ export type AtomicAction =
   | { type: "item.reattachAudio"; itemIds: string[] }
   | { type: "item.unlink"; itemIds: string[] }
   | { type: "item.jlCut"; itemId: string; mode: "J" | "L"; frames: number }
+  /**
+   * 定格帧：在 frame 处分割片段，插入一张从该帧截出的静帧图片（stillAsset），后面的内容顺延 durationFrames。
+   * 静帧继承片段当时的位置 / 缩放 / 裁剪 / 调色；一步撤销。
+   */
+  | {
+      type: "item.freezeFrame";
+      itemId: string;
+      frame: number;
+      stillAsset: MediaAsset;
+      durationFrames: number;
+      stillItemId?: string;
+    }
   /** 滚动编辑：移动相邻两段之间的切点（⌥ 拖动切点） */
   | { type: "item.roll"; leftItemId: string; rightItemId: string; deltaFrames: number }
   | { type: "item.split"; itemId: string; splitFrame: number; rightItemId?: string }
@@ -115,6 +127,7 @@ export const MUTATING_ACTION_TYPES = new Set<AtomicAction["type"]>([
   "item.unlink",
   "item.jlCut",
   "item.roll",
+  "item.freezeFrame",
   "item.split",
   "item.splitAtPlayhead",
   "item.trimToPlayheadLeft",
@@ -885,6 +898,55 @@ function reduceAction(doc: ProjectDoc, action: AtomicAction): ProjectDoc {
 
     case "item.jlCut":
       return updateActiveTimeline(doc, (tl) => jlCut(tl, doc.assets, action.itemId, action.mode, action.frames));
+
+    case "item.freezeFrame": {
+      const tl0 = getActiveTimeline(doc);
+      const item = tl0.items.find((i) => i.id === action.itemId);
+      if (!item || tl0.tracks[item.trackId]?.locked) return doc;
+      const frame = Math.round(action.frame);
+      if (frame < item.startFrame || frame >= item.startFrame + item.durationInFrames) return doc;
+      const dur = Math.max(1, Math.round(action.durationFrames));
+      let next = reduceAction(doc, { type: "asset.add", assets: [action.stillAsset] });
+      const rightId = `${item.id}_fr${frame}`;
+      if (frame > item.startFrame) next = reduceAction(next, { type: "item.split", itemId: item.id, splitFrame: frame, rightItemId: rightId });
+      const local = frame - item.startFrame;
+      const still: TimelineItem = {
+        ...item,
+        id: action.stillItemId ?? `clip_${crypto.randomUUID().replace(/-/g, "")}`,
+        kind: "image",
+        sourceAssetId: action.stillAsset.id,
+        startFrame: frame,
+        durationInFrames: dur,
+        srcInFrame: 0,
+        playbackRate: 1,
+        // 动画在这一帧的取值作为静态值（静帧不再带关键帧）
+        transform: { ...evalTransform(item.transform, local), keyframes: undefined },
+        fadeInFrames: 0,
+        fadeOutFrames: 0,
+        linkGroup: null,
+        audioDetached: false,
+        label: `定格 · ${item.label ?? ""}`.trim(),
+      };
+      return updateActiveTimeline(next, (tl) => {
+        const magneticMain = tl.magnetic !== false && mainTrackId(tl) === item.trackId;
+        // 磁吸主轨由重排顺延；其他情况手动把同轨后面的片段（连同关联片段）后移
+        const shiftIds = new Set<string>();
+        if (!magneticMain) {
+          for (const i of tl.items) {
+            if (i.trackId === item.trackId && i.startFrame >= frame) {
+              shiftIds.add(i.id);
+              for (const p of partnersOf(tl, i)) shiftIds.add(p.id);
+            }
+          }
+        }
+        const shifted = tl.items.map((i) => (shiftIds.has(i.id) ? { ...i, startFrame: i.startFrame + dur } : i));
+        // 静帧排在后半段之前：磁吸同位置时按数组顺序决定先后
+        const at = shifted.findIndex((i) => i.trackId === item.trackId && i.startFrame >= frame && i.id !== still.id);
+        const items = shifted.slice();
+        items.splice(at < 0 ? items.length : at, 0, still);
+        return { ...tl, items, selectedId: still.id, selectedIds: [still.id] };
+      });
+    }
 
     case "item.roll":
       return updateActiveTimeline(doc, (tl) =>

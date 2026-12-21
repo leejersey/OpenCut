@@ -125,6 +125,8 @@ interface TimelinePanelProps {
   onCutSelected: () => void;
   onPasteAtFrame: (frame: number) => void;
   onDuplicateItem: (itemId: string) => void;
+  /** 定格帧：在播放头处插入 3 秒静帧 */
+  onFreezeFrame: (itemId: string) => void;
   onAddTextAtFrame: (frame: number) => void;
   onAddTrack: (kind: TrackKind) => void;
   onRemoveTrack: (trackId: string) => void;
@@ -354,6 +356,7 @@ export const TimelinePanel = memo(function TimelinePanel({
   onCutSelected,
   onPasteAtFrame,
   onDuplicateItem,
+  onFreezeFrame,
   onAddTextAtFrame,
   onAddTrack,
   onRemoveTrack,
@@ -1966,6 +1969,17 @@ export const TimelinePanel = memo(function TimelinePanel({
               >
                 快速副本 <kbd>⌘D</kbd>
               </button>
+              {contextMenu.item.kind === "video" && (
+                <button
+                  onClick={() => {
+                    onFreezeFrame(contextMenu.item.id);
+                    setContextMenu(null);
+                  }}
+                  title="在播放头处插入 3 秒静帧，后面的内容顺延"
+                >
+                  定格帧（3 秒）
+                </button>
+              )}
               <button
                 onClick={() => {
                   onMoveItemToNewTrack(

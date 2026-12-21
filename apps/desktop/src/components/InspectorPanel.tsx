@@ -27,6 +27,8 @@ interface InspectorPanelProps {
   onSplitItem: (itemId: string) => void;
   onToggleDisabled: (itemId: string) => void;
   onDuplicateItem: (itemId: string) => void;
+  /** 定格帧（视频片段，播放头在片段内时可用） */
+  onFreezeFrame?: (itemId: string) => void;
   onDeleteItem: (itemId: string) => void;
   /** 与同轨下一片段之间的转场（无则 null） */
   transition?: { type: string; durationInFrames: number } | null;
@@ -112,6 +114,7 @@ export function InspectorPanel({
   onSplitItem,
   onToggleDisabled,
   onDuplicateItem,
+  onFreezeFrame,
   onDeleteItem,
   transition = null,
   canAddTransition = false,
@@ -292,6 +295,16 @@ export function InspectorPanel({
           >
             {item.disabled ? "恢复" : "停用"}
           </button>
+          {onFreezeFrame && item.kind === "video" && (
+            <button
+              className="btn-xs"
+              disabled={!canSplit && playheadFrame !== item.startFrame}
+              onClick={() => onFreezeFrame(item.id)}
+              title="在播放头处插入 3 秒静帧，后面的内容顺延"
+            >
+              定格
+            </button>
+          )}
           <button className="btn-xs" onClick={() => onDuplicateItem(item.id)}>
             复制
           </button>

@@ -71,6 +71,7 @@ import {
 } from "./editor/shortcuts";
 import {
   createLocalProjectDoc,
+  formatTimecode,
   getActiveTimeline,
   getTimelineEndFrame,
   type MediaAsset,
@@ -1310,6 +1311,48 @@ export function App() {
     setPlayheadFrame(Math.max(0, f));
   }, []);
 
+  // 定格帧：截取播放头所在帧（原片原分辨率），在播放头处插入 3 秒静帧
+  const handleFreezeFrame = useCallback(
+    async (itemId?: string) => {
+      const frame = playheadFrameRef.current;
+      const inClip = (i: TimelineItem) => frame >= i.startFrame && frame < i.startFrame + i.durationInFrames;
+      const orderIdx = new Map(timeline.trackOrder.map((id, idx) => [id, idx]));
+      const item =
+        (itemId ? timeline.items.find((i) => i.id === itemId) : undefined) ??
+        timeline.items.find((i) => i.id === timeline.selectedId && i.kind === "video" && inClip(i)) ??
+        timeline.items
+          .filter((i) => i.kind === "video" && !i.disabled && inClip(i))
+          .sort((a, b) => (orderIdx.get(a.trackId) ?? 99) - (orderIdx.get(b.trackId) ?? 99))[0];
+      if (!item || item.kind !== "video" || !inClip(item)) {
+        setStatusMessage("把播放头移到要定格的视频片段上再定格");
+        return;
+      }
+      const asset = doc.assets.find((a) => a.id === item.sourceAssetId);
+      const path = asset?.originalFilePath || asset?.src;
+      if (!asset || !path) return;
+      try {
+        setStatusMessage("正在截取定格帧…");
+        const srcSec = (item.srcInFrame + (frame - item.startFrame) * item.playbackRate) / Math.max(1, timeline.fps);
+        const stillPath = await desktopBridge.extractStillFrame(path, srcSec, asset.width ?? timeline.width, asset.height ?? timeline.height);
+        if (!stillPath) return;
+        const stillAsset: MediaAsset = {
+          id: `asset_still_${crypto.randomUUID().replace(/-/g, "")}`,
+          kind: "image",
+          name: `定格 ${formatTimecode(frame, timeline.fps)}.png`,
+          src: stillPath,
+          originalFilePath: stillPath,
+          width: asset.width,
+          height: asset.height,
+        };
+        dispatch({ type: "item.freezeFrame", itemId: item.id, frame, stillAsset, durationFrames: Math.round(timeline.fps * 3) });
+        setStatusMessage("已插入 3 秒定格帧（可拖动边缘调整时长，⌘Z 撤回）");
+      } catch (err) {
+        setStatusMessage(`定格失败: ${String(err)}`);
+      }
+    },
+    [dispatch, doc.assets, timeline]
+  );
+
   const handleRefineCuts = useCallback(async () => {
     try {
       await flushSaveNow();
@@ -1965,6 +2008,7 @@ export function App() {
                     dispatch({ type: "item.toggleDisabled", itemIds: [itemId] })
                   }
                   onDuplicateItem={(itemId) => dispatch({ type: "item.duplicate", itemId })}
+                  onFreezeFrame={(itemId) => void handleFreezeFrame(itemId)}
                   onDeleteItem={(itemId) => dispatch({ type: "item.remove", itemIds: [itemId] })}
                 />
               )}
@@ -2074,6 +2118,7 @@ export function App() {
             }
           }}
           onDuplicateItem={(itemId) => dispatch({ type: "item.duplicate", itemId })}
+          onFreezeFrame={(itemId) => void handleFreezeFrame(itemId)}
           onAddTextAtFrame={(frame) => {
             const clip = buildTextClip(doc, "OpenCut 文字层", frame, timeline.fps * 3);
             dispatch({ type: "item.add", item: clip });
