@@ -3,6 +3,7 @@
 //! 对齐 OpenChatCut `ProjectDoc` (V3) 时间轴 Schema，作为前端 TS 与 Rust 渲染/存储层的单一事实源（SSOT）。
 
 pub mod captions;
+pub mod clip_ops;
 pub mod ext;
 pub mod compound;
 pub mod edit;

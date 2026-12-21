@@ -3337,7 +3337,7 @@ fn dispatch_tool(state: &McpServerState, name: &str, args: &Value) -> Result<Val
             let still_asset_id = still_asset.id.clone();
             doc.assets.push(still_asset);
             let tl = active_timeline_mut(&mut doc)?;
-            let still_id = freeze_frame(tl, &item.id, frame, duration, &still_asset_id)?;
+            let still_id = freeze_frame(tl, &item.id, frame, duration, &still_asset_id, &format!("clip_{}", uuid::Uuid::new_v4().simple()))?;
             let saved = save_and_notify(state, doc, expected)?;
             Ok(text_result(json!({
                 "stillItemId": still_id,

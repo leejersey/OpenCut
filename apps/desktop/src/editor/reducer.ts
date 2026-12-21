@@ -10,11 +10,12 @@ import {
   type CaptionStyle,
 } from "./types.ts";
 import { captionPreset, captionStyleOf } from "./captions.ts";
-import { magnetize, mainTrackId } from "./magnetic.ts";
+import { magnetize } from "./magnetic.ts";
 import { relinkedAsset } from "./relink.ts";
 import { packCompound, unpackCompound } from "./compound.ts";
 import {
   engineDetachAudio,
+  engineEdit,
   engineJlCut,
   engineMove,
   engineReattachAudio,
@@ -26,9 +27,9 @@ import {
   engineTrimRight,
   engineTrimToPlayhead,
 } from "./engine.ts";
-import { applySpeedCurve, clearSpeedCurve, SPEED_CURVES, srcLength, srcOffset } from "./speedCurve.ts";
+import { srcOffset } from "./speedCurve.ts";
 import { partnersOf, regroupRightHalves, relinkPasted, unlinkItems } from "./linked.ts";
-import { applyZoomPreset, evalTransform, planJumpCutZoom, splitTransform, ZOOM_PRESETS } from "./keyframes.ts";
+import { applyZoomPreset, planJumpCutZoom, splitTransform, ZOOM_PRESETS } from "./keyframes.ts";
 import { findNextAdjacent } from "./transitions.ts";
 
 export type AtomicAction =
@@ -642,46 +643,18 @@ function reduceAction(doc: ProjectDoc, action: AtomicAction): ProjectDoc {
       if (!item || tl0.tracks[item.trackId]?.locked) return doc;
       const frame = Math.round(action.frame);
       if (frame < item.startFrame || frame >= item.startFrame + item.durationInFrames) return doc;
-      const dur = Math.max(1, Math.round(action.durationFrames));
-      let next = reduceAction(doc, { type: "asset.add", assets: [action.stillAsset] });
-      const rightId = `${item.id}_fr${frame}`;
-      if (frame > item.startFrame) next = reduceAction(next, { type: "item.split", itemId: item.id, splitFrame: frame, rightItemId: rightId });
-      const local = frame - item.startFrame;
-      const still: TimelineItem = {
-        ...item,
-        id: action.stillItemId ?? `clip_${crypto.randomUUID().replace(/-/g, "")}`,
-        kind: "image",
-        sourceAssetId: action.stillAsset.id,
-        startFrame: frame,
-        durationInFrames: dur,
-        srcInFrame: 0,
-        playbackRate: 1,
-        // 动画在这一帧的取值作为静态值（静帧不再带关键帧）
-        transform: { ...evalTransform(item.transform, local), keyframes: undefined },
-        fadeInFrames: 0,
-        fadeOutFrames: 0,
-        linkGroup: null,
-        audioDetached: false,
-        label: `定格 · ${item.label ?? ""}`.trim(),
-      };
+      const stillId = action.stillItemId ?? `clip_${crypto.randomUUID().replace(/-/g, "")}`;
+      const next = reduceAction(doc, { type: "asset.add", assets: [action.stillAsset] });
+      // 定格规则（切开片段与关联片段、插入静帧、后续顺延）由剪辑引擎执行（与 AI 的 freeze_frame 同一份实现）
       return updateActiveTimeline(next, (tl) => {
-        const magneticMain = tl.magnetic !== false && mainTrackId(tl) === item.trackId;
-        // 磁吸主轨由重排顺延；其他情况手动把同轨后面的片段（连同关联片段）后移
-        const shiftIds = new Set<string>();
-        if (!magneticMain) {
-          for (const i of tl.items) {
-            if (i.trackId === item.trackId && i.startFrame >= frame) {
-              shiftIds.add(i.id);
-              for (const p of partnersOf(tl, i)) shiftIds.add(p.id);
-            }
-          }
-        }
-        const shifted = tl.items.map((i) => (shiftIds.has(i.id) ? { ...i, startFrame: i.startFrame + dur } : i));
-        // 静帧排在后半段之前：磁吸同位置时按数组顺序决定先后
-        const at = shifted.findIndex((i) => i.trackId === item.trackId && i.startFrame >= frame && i.id !== still.id);
-        const items = shifted.slice();
-        items.splice(at < 0 ? items.length : at, 0, still);
-        return { ...tl, items, selectedId: still.id, selectedIds: [still.id] };
+        const r = engineEdit("freeze", tl, {
+          itemId: item.id,
+          frame,
+          duration: Math.max(1, Math.round(action.durationFrames)),
+          assetId: action.stillAsset.id,
+          stillId,
+        });
+        return r === tl ? tl : { ...r, selectedId: stillId, selectedIds: [stillId] };
       });
     }
 
@@ -689,51 +662,15 @@ function reduceAction(doc: ProjectDoc, action: AtomicAction): ProjectDoc {
       const tl0 = getActiveTimeline(doc);
       const item = tl0.items.find((i) => i.id === action.itemId);
       if (!item || !item.sourceAssetId || item.reversedFrom || tl0.tracks[item.trackId]?.locked) return doc;
-      const srcLen = srcLength(item);
-      const same = (i: TimelineItem) =>
-        i.sourceAssetId === item.sourceAssetId && i.srcInFrame === item.srcInFrame &&
-        i.startFrame === item.startFrame && i.durationInFrames === item.durationInFrames;
-      const targets = new Set([item.id, ...partnersOf(tl0, item).filter(same).map((p) => p.id)]);
       const next = reduceAction(doc, { type: "asset.add", assets: [action.reversedAsset] });
-      return updateActiveTimeline(next, (tl) => ({
-        ...tl,
-        items: tl.items.map((i) =>
-          targets.has(i.id)
-            ? {
-                ...i,
-                sourceAssetId: action.reversedAsset.id,
-                srcInFrame: 0,
-                reversedFrom: { assetId: item.sourceAssetId as string, srcInFrame: item.srcInFrame, srcLengthFrames: srcLen },
-                label: `倒放 · ${i.label ?? ""}`.trim(),
-              }
-            : i
-        ),
-      }));
+      return updateActiveTimeline(next, (tl) => engineEdit("reverse", tl, { itemId: item.id, assetId: action.reversedAsset.id }));
     }
 
     case "item.unreverse":
       return updateActiveTimeline(doc, (tl) => {
         const item = tl.items.find((i) => i.id === action.itemId);
-        const rf = item?.reversedFrom;
-        if (!item || !rf || tl.tracks[item.trackId]?.locked) return tl;
-        const targets = new Set([item.id, ...partnersOf(tl, item).filter((p) => p.reversedFrom && p.sourceAssetId === item.sourceAssetId).map((p) => p.id)]);
-        return {
-          ...tl,
-          items: tl.items.map((i) => {
-            if (!targets.has(i.id) || !i.reversedFrom) return i;
-            const f = i.reversedFrom;
-            // 倒序文件里的 [r, r + 长度] 对应原素材的 [起点 + 总长 − r − 长度, 起点 + 总长 − r]
-            const len = srcLength(i);
-            const srcIn = Math.max(0, Math.round(f.srcInFrame + f.srcLengthFrames - i.srcInFrame - len));
-            return {
-              ...i,
-              sourceAssetId: f.assetId,
-              srcInFrame: srcIn,
-              reversedFrom: null,
-              label: (i.label ?? "").replace(/^倒放 · /, ""),
-            };
-          }),
-        };
+        if (!item?.reversedFrom || tl.tracks[item.trackId]?.locked) return tl;
+        return engineEdit("unreverse", tl, { itemId: item.id });
       });
 
     case "item.packCompound":
@@ -746,22 +683,8 @@ function reduceAction(doc: ProjectDoc, action: AtomicAction): ProjectDoc {
       return unpackCompound(doc, getActiveTimeline(doc), action.itemId, action.idSuffix ?? crypto.randomUUID().slice(0, 6));
 
     case "item.setSpeedCurve":
-      return updateActiveTimeline(doc, (tl) => {
-        const item = tl.items.find((i) => i.id === action.itemId);
-        if (!item || tl.tracks[item.trackId]?.locked || (item.kind !== "video" && item.kind !== "audio")) return tl;
-        const preset = action.curve ? SPEED_CURVES.find((c) => c.id === action.curve) : null;
-        if (action.curve && !preset) return tl;
-        const aligned = (i: TimelineItem) =>
-          i.sourceAssetId === item.sourceAssetId && i.srcInFrame === item.srcInFrame &&
-          i.startFrame === item.startFrame && i.durationInFrames === item.durationInFrames;
-        const targets = new Set([item.id, ...partnersOf(tl, item).filter(aligned).map((p) => p.id)]);
-        return {
-          ...tl,
-          items: tl.items.map((i) =>
-            targets.has(i.id) ? (preset ? applySpeedCurve(i, preset.points) : clearSpeedCurve(i)) : i
-          ),
-        };
-      });
+      // 曲线变速（源内容不变、按平均速度重算时长、对齐的关联原声一起变）由剪辑引擎执行
+      return updateActiveTimeline(doc, (tl) => engineEdit("speedCurve", tl, { itemId: action.itemId, curve: action.curve }));
 
     case "item.roll":
       return updateActiveTimeline(doc, (tl) =>

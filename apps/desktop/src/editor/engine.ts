@@ -146,6 +146,12 @@ export function engineMagnetize(prev: Timeline, next: Timeline, force = false): 
   return applyPatch(next, engineCall("magnetize", { prev: engineTimeline(prev), next: engineTimeline(next), force }));
 }
 
+/** 通用：执行引擎操作并合并结果（引擎报错时时间轴不变） */
+export function engineEdit(op: string, tl: Timeline, args: Record<string, unknown>): Timeline {
+  const patch = engineCall(op, { timeline: engineTimeline(tl), ...args });
+  return patch.error ? tl : applyPatch(tl, patch);
+}
+
 /** 执行一个剪辑操作并合并结果；返回新时间轴与操作返回值 */
 function run(op: string, tl: Timeline, args: Record<string, unknown>): { tl: Timeline; result: unknown } {
   const patch = engineCall(op, { timeline: engineTimeline(tl), ...args });

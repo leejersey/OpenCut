@@ -34,7 +34,8 @@ pub struct Upsert {
 
 /// 存储格式里「为空则省略」的字段在补丁里显式写出
 fn explicit_item(item: &TimelineItem) -> Value {
-    let mut v = serde_json::to_value(item).unwrap_or(Value::Null);
+    // 先序列化成字符串再解析：f32 字段按最短表示输出（0.1 而不是 0.10000000149），前端拿到的数值与原来一致
+    let mut v: Value = serde_json::to_string(item).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or(Value::Null);
     if let Some(o) = v.as_object_mut() {
         for (k, d) in [("linkGroup", Value::Null), ("audioDetached", json!(false)), ("reversedFrom", Value::Null)] {
             o.entry(k).or_insert(d);
@@ -113,6 +114,14 @@ struct EditInput {
     /// 左段素材总长（帧），滚动编辑 / J-L 剪辑向后延长时的上限
     #[serde(default)]
     left_src_frames: Option<f64>,
+    #[serde(default)]
+    curve: Option<String>,
+    #[serde(default)]
+    duration: i64,
+    #[serde(default)]
+    asset_id: String,
+    #[serde(default)]
+    still_id: String,
 }
 
 #[derive(Deserialize)]
@@ -125,9 +134,14 @@ struct MagnetizeInput {
 
 /// 执行一个剪辑操作，返回补丁 JSON（出错时 `{"error": "..."}`）
 pub fn call(op: &str, input: &str) -> Value {
+    serde_json::from_str(&call_str(op, input)).unwrap_or(Value::Null)
+}
+
+/// 同 `call`，直接输出 JSON 字符串（f32 字段保持最短表示）
+pub fn call_str(op: &str, input: &str) -> String {
     let result: Result<Patch, String> = (|| match op {
         "split" | "remove" | "rippleDelete" | "move" | "trimLeft" | "trimRight" | "trimToPlayhead" | "roll" | "jlCut"
-        | "detachAudio" | "reattachAudio" => {
+        | "detachAudio" | "reattachAudio" | "speedCurve" | "freeze" | "reverse" | "unreverse" => {
             use opencut_core::edit;
             let inp: EditInput = serde_json::from_str(input).map_err(|e| format!("输入解析失败: {e}"))?;
             let mut tl = inp.timeline.clone();
@@ -143,6 +157,23 @@ pub fn call(op: &str, input: &str) -> Value {
                 // 前端语义：滚不动时什么都不做（不报错）
                 "jlCut" => json!(tl.jl_cut(&inp.item_id, inp.mode == "J", inp.frames, inp.left_src_frames).unwrap_or(0)),
                 "detachAudio" => json!(tl.detach_audio(&inp.item_ids)),
+                "speedCurve" => json!(opencut_core::clip_ops::set_speed_curve(&mut tl, &inp.item_id, inp.curve.as_deref())),
+                "freeze" => json!(opencut_core::clip_ops::freeze_frame(
+                    &mut tl,
+                    &inp.item_id,
+                    inp.frame.round() as i64,
+                    inp.duration,
+                    &inp.asset_id,
+                    &inp.still_id
+                )?),
+                "reverse" => {
+                    opencut_core::clip_ops::reverse_item(&mut tl, &inp.item_id, &inp.asset_id)?;
+                    json!(true)
+                }
+                "unreverse" => {
+                    opencut_core::clip_ops::unreverse_item(&mut tl, &inp.item_id)?;
+                    json!(true)
+                }
                 _ => json!(tl.reattach_audio(&inp.item_ids)),
             };
             let mut p = diff(&inp.timeline, &tl);
@@ -158,8 +189,8 @@ pub fn call(op: &str, input: &str) -> Value {
         _ => Err(format!("未知操作 {op}")),
     })();
     match result {
-        Ok(p) => serde_json::to_value(p).unwrap_or_else(|e| json!({ "error": e.to_string() })),
-        Err(e) => json!({ "error": e }),
+        Ok(p) => serde_json::to_string(&p).unwrap_or_else(|e| json!({ "error": e.to_string() }).to_string()),
+        Err(e) => json!({ "error": e }).to_string(),
     }
 }
 
@@ -189,7 +220,7 @@ pub unsafe extern "C" fn oc_call(op_ptr: *const u8, op_len: usize, in_ptr: *cons
     let (op, input) = unsafe { (std::slice::from_raw_parts(op_ptr, op_len), std::slice::from_raw_parts(in_ptr, in_len)) };
     let op = std::str::from_utf8(op).unwrap_or("");
     let input = std::str::from_utf8(input).unwrap_or("");
-    let out = call(op, input).to_string().into_bytes();
+    let out = call_str(op, input).into_bytes();
     let len = out.len();
     let mut boxed = out.into_boxed_slice();
     let ptr = boxed.as_mut_ptr();
@@ -218,6 +249,10 @@ mod tests {
         assert_eq!(ups[1]["after"], "a");
         assert_eq!(ups[1]["item"]["srcInFrame"], 50);
         assert_eq!(ups[1]["item"]["audioDetached"], false, "空值显式写出");
+        let mut t = tl.clone();
+        t.items[0].transform.crop_left = 0.1;
+        let text = call_str("split", &json!({ "timeline": t, "itemId": "a", "frame": 40, "rightId": "b" }).to_string());
+        assert!(text.contains("\"cropLeft\":0.1,") || text.contains("\"cropLeft\":0.1}"), "f32 保持最短表示: {text}");
         assert!(ups[1]["item"]["linkGroup"].is_null());
         assert!(call("split", &json!({ "timeline": tl, "itemId": "a", "frame": 0, "rightId": "b" }).to_string())["error"].is_string());
     }
