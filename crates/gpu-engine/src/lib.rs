@@ -71,6 +71,7 @@ mod tests {
                 lut_strength: 0.0,
                 blur_sigma_px: 0.0,
                 clip_rect: FULL_CLIP_RECT,
+                crop_rect: FULL_CLIP_RECT,
                 lut_path: None,
             },
             CompositeLayerInput {
@@ -83,6 +84,7 @@ mod tests {
                 lut_strength: 0.0,
                 blur_sigma_px: 0.0,
                 clip_rect: FULL_CLIP_RECT,
+                crop_rect: FULL_CLIP_RECT,
                 lut_path: None,
             },
         ];
@@ -158,6 +160,7 @@ mod tests {
             lut_strength: 0.0,
             blur_sigma_px: sigma,
             clip_rect: FULL_CLIP_RECT,
+            crop_rect: FULL_CLIP_RECT,
             lut_path: None,
         };
         let sharp = comp.composite_layers(64, 64, &[layer(0.0)], None).unwrap();
@@ -165,6 +168,36 @@ mod tests {
         let edge = (32 * 64 + 31) * 4;
         assert!(sharp.data[edge + 1] < 10);
         assert!(blurred.data[edge + 1] > 60, "模糊后分界左侧应混入绿色");
+    }
+
+    #[test]
+    fn crop_hides_cropped_source_area_without_moving_the_picture() {
+        let comp = GpuCompositor::new().expect("init GPU compositor");
+        let red = std::sync::Arc::new(RgbaFrame::solid(64, 64, [255, 0, 0, 255]));
+        let mut t = ClipTransform::default();
+        t.crop_left = 0.5;
+        t.crop_bottom = 0.25;
+        let layer = CompositeLayerInput {
+            frame: red,
+            crop_rect: crate::compositor::content_crop_rect(&t, Some(64), Some(64), 64, 64),
+            transform: t,
+            filters: ClipFilters::default(),
+            lut_strength: 0.0,
+            blur_sigma_px: 0.0,
+            clip_rect: FULL_CLIP_RECT,
+            lut_path: None,
+        };
+        let out = comp.composite_layers(64, 64, &[layer], None).unwrap();
+        let px = |x: usize, y: usize| out.data[(y * 64 + x) * 4];
+        assert!(px(16, 16) < 10, "左半边被裁掉");
+        assert!(px(48, 16) > 240, "右半边保持原位");
+        assert!(px(48, 60) < 10, "底部 1/4 被裁掉");
+
+        // 16:9 素材放进方形画布（上下有透明边）：裁剪比例相对素材画面而不是画布
+        let wide = ClipTransform { crop_top: 0.25, ..ClipTransform::default() };
+        let r = crate::compositor::content_crop_rect(&wide, Some(1920), Some(1080), 64, 64);
+        let content_h = 1080.0 / 1920.0;
+        assert!((r[1] - ((1.0 - content_h) / 2.0 + 0.25 * content_h)).abs() < 1e-5);
     }
 
     /// 两张纯色图片做相邻片段（红 → 绿），切点在第 30 帧

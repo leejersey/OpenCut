@@ -382,6 +382,53 @@ export function InspectorPanel({
               </p>
             </div>
 
+            {(item.kind === "video" || item.kind === "image") && (
+              <div className="field-section">
+                <h3>
+                  裁剪
+                  {(item.transform.cropLeft || item.transform.cropTop || item.transform.cropRight || item.transform.cropBottom) ? (
+                    <button
+                      className="btn-xs crop-reset"
+                      onClick={() =>
+                        onUpdateItem(item.id, {
+                          transform: { ...item.transform, cropLeft: 0, cropTop: 0, cropRight: 0, cropBottom: 0 },
+                        })
+                      }
+                    >
+                      重置
+                    </button>
+                  ) : null}
+                </h3>
+                {(
+                  [
+                    ["cropTop", "上"],
+                    ["cropBottom", "下"],
+                    ["cropLeft", "左"],
+                    ["cropRight", "右"],
+                  ] as const
+                ).map(([key, label]) => (
+                  <label key={key} className="slider-row">
+                    <span>
+                      {label} ({Math.round((item.transform[key] ?? 0) * 100)}%)
+                    </span>
+                    <input
+                      type="range"
+                      min={0}
+                      max={0.45}
+                      step={0.005}
+                      value={item.transform[key] ?? 0}
+                      onPointerDown={onBeginGesture}
+                      onPointerUp={onEndGesture}
+                      onChange={(e) =>
+                        onUpdateItem(item.id, { transform: { ...item.transform, [key]: Number(e.target.value) } })
+                      }
+                    />
+                  </label>
+                ))}
+                <p className="muted small-hint">从素材画面四边裁掉，裁掉的部分透明，画面位置与缩放不变（导出一致）。</p>
+              </div>
+            )}
+
             <div className="field-section">
               <h3>基础调色</h3>
               {renderKeyframeRows(COLOR_ROWS)}

@@ -263,6 +263,31 @@ pub struct ClipTransform {
     /// 变换关键帧（为空表示静态）；求值见 `ClipTransform::at`
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub keyframes: Vec<crate::keyframes::TransformKeyframe>,
+    /// 裁剪：从素材画面四边裁掉的比例（0~0.49）；裁掉部分透明，画面位置与缩放不变
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub crop_left: f32,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub crop_top: f32,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub crop_right: f32,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub crop_bottom: f32,
+}
+
+fn is_zero(v: &f32) -> bool {
+    *v == 0.0
+}
+
+impl ClipTransform {
+    /// 裁剪后保留的素材区域（x0, y0, x1, y1，0~1，相对素材画面）
+    pub fn crop_box(&self) -> [f32; 4] {
+        let c = |v: f32| v.clamp(0.0, 0.49);
+        [c(self.crop_left), c(self.crop_top), 1.0 - c(self.crop_right), 1.0 - c(self.crop_bottom)]
+    }
+
+    pub fn has_crop(&self) -> bool {
+        self.crop_left > 0.0 || self.crop_top > 0.0 || self.crop_right > 0.0 || self.crop_bottom > 0.0
+    }
 }
 
 impl Default for ClipTransform {
@@ -275,6 +300,10 @@ impl Default for ClipTransform {
             rotation: 0.0,
             opacity: 1.0,
             keyframes: Vec::new(),
+            crop_left: 0.0,
+            crop_top: 0.0,
+            crop_right: 0.0,
+            crop_bottom: 0.0,
         }
     }
 }

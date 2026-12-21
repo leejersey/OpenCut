@@ -2856,3 +2856,7 @@ body,
   margin: 2px 0 6px;
   cursor: pointer;
 }
+.crop-reset {
+  margin-left: 8px;
+  vertical-align: middle;
+}

@@ -17,6 +17,8 @@ struct LayerUniforms {
     color_grade: vec4<f32>,
     // 输出画面可见矩形 x0, y0, x1, y1（擦除类转场）
     clip_rect: vec4<f32>,
+    // 源纹理保留区域 x0, y0, x1, y1（画面裁剪）
+    crop_rect: vec4<f32>,
 };
 
 @group(0) @binding(0) var src_tex: texture_2d<f32>;
@@ -74,6 +76,9 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let sample_uv = vec2<f32>(rotated.x / (aspect * sx) + 0.5, rotated.y / sy + 0.5);
 
     if (sample_uv.x < 0.0 || sample_uv.x > 1.0 || sample_uv.y < 0.0 || sample_uv.y > 1.0) {
+        return vec4<f32>(0.0, 0.0, 0.0, 0.0);
+    }
+    if (sample_uv.x < u.crop_rect.x || sample_uv.x > u.crop_rect.z || sample_uv.y < u.crop_rect.y || sample_uv.y > u.crop_rect.w) {
         return vec4<f32>(0.0, 0.0, 0.0, 0.0);
     }
 

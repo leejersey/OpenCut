@@ -64,6 +64,11 @@ export interface ClipTransform {
   opacity: number;
   /** 变换关键帧（推拉缩放等动画），为空表示静态 */
   keyframes?: TransformKeyframe[];
+  /** 裁剪：从素材画面四边裁掉的比例（0~0.49），裁掉部分透明，画面位置与缩放不变 */
+  cropLeft?: number;
+  cropTop?: number;
+  cropRight?: number;
+  cropBottom?: number;
 }
 
 export interface ClipFilters {

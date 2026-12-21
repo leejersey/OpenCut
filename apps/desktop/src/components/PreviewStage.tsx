@@ -22,6 +22,7 @@ import { captionCss, captionStyleOf } from "../editor/captions";
 import { evalFilters, evalTransform, setPropValue, valueAt } from "../editor/keyframes";
 import { PROXY_MODES, type ProxyMode } from "../editor/proxies";
 import { playbackDiag } from "../editor/playbackDiag";
+import { cropClipPath } from "../editor/crop";
 import { planTrackSlots, prerollTarget } from "../editor/videoSlots";
 import { resolveTransitions } from "../editor/transitions";
 import { PreviewAudioEngine } from "../audio/previewAudioEngine";
@@ -1093,6 +1094,9 @@ export const PreviewStage = memo(function PreviewStage({
       tr.scaleX !== 1 ||
       tr.scaleY !== 1 ||
       tr.rotation !== 0;
+    // 画面裁剪：按素材在画布中的实际区域换算（与导出一致）
+    const srcAsset = item.sourceAssetId ? assetMap.get(item.sourceAssetId) : undefined;
+    const clipPath = cropClipPath(item.transform, srcAsset?.width, srcAsset?.height, timeline.width, timeline.height);
     // 亮度 / 对比度 / 饱和度关键帧按当前帧求值
     const fl = evalFilters(item, Math.max(0, localFrames));
     const hasFilter = fl.brightness !== 1 || fl.contrast !== 1 || fl.saturation !== 1 || fl.blur !== 0;
@@ -1105,6 +1109,7 @@ export const PreviewStage = memo(function PreviewStage({
           }
         : {}),
       ...(finalOpacity < 0.999 ? { opacity: finalOpacity } : {}),
+      ...(clipPath ? { clipPath, WebkitClipPath: clipPath } : {}),
       ...(hasFilter
         ? {
             filter: `brightness(${fl.brightness}) contrast(${fl.contrast}) saturate(${fl.saturation}) blur(${

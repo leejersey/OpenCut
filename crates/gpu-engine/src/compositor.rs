@@ -26,6 +26,8 @@ struct LayerUniforms {
     color_grade: [f32; 4],
     /// 输出画面上的可见矩形 (x0, y0, x1, y1)，0~1；用于擦除类转场
     clip_rect: [f32; 4],
+    /// 源纹理上保留的区域 (x0, y0, x1, y1)，0~1；用于画面裁剪
+    crop_rect: [f32; 4],
 }
 
 #[repr(C)]
@@ -47,12 +49,39 @@ pub struct CompositeLayerInput {
     pub blur_sigma_px: f32,
     /// 输出画面上的可见矩形 (x0, y0, x1, y1)，默认全画面
     pub clip_rect: [f32; 4],
+    /// 源纹理上保留的区域（画面裁剪），默认不裁
+    pub crop_rect: [f32; 4],
     /// 本图层专用 3D LUT（.cube 路径）；为空时使用 composite_layers 传入的全局 LUT
     pub lut_path: Option<String>,
 }
 
 /// 全画面可见
 pub const FULL_CLIP_RECT: [f32; 4] = [0.0, 0.0, 1.0, 1.0];
+
+/// 解码帧按画布尺寸等比放入并补透明边：把「相对素材画面」的裁剪框换算成纹理坐标
+pub fn content_crop_rect(
+    t: &opencut_core::ClipTransform,
+    src_w: Option<u32>,
+    src_h: Option<u32>,
+    canvas_w: u32,
+    canvas_h: u32,
+) -> [f32; 4] {
+    let canvas_aspect = canvas_w.max(1) as f32 / canvas_h.max(1) as f32;
+    let src_aspect = match (src_w, src_h) {
+        (Some(w), Some(h)) if w > 0 && h > 0 => w as f32 / h as f32,
+        _ => canvas_aspect,
+    };
+    // 素材画面在纹理中的区域
+    let (cx0, cy0, cw, ch) = if src_aspect > canvas_aspect {
+        let h = canvas_aspect / src_aspect;
+        (0.0, (1.0 - h) / 2.0, 1.0, h)
+    } else {
+        let w = src_aspect / canvas_aspect;
+        ((1.0 - w) / 2.0, 0.0, w, 1.0)
+    };
+    let [l, top, r, b] = t.crop_box();
+    [cx0 + l * cw, cy0 + top * ch, cx0 + r * cw, cy0 + b * ch]
+}
 
 #[derive(Debug, Clone)]
 pub struct RenderedTimelineFrame {
@@ -135,6 +164,7 @@ fn layer_input(
         lut_strength: if lut_path.is_some() { item.filters.lut_strength.clamp(0.0, 1.0) } else { 0.0 },
         blur_sigma_px: item.filters.blur.max(0.0) * blur_scale,
         clip_rect: FULL_CLIP_RECT,
+        crop_rect: FULL_CLIP_RECT,
         lut_path,
     }
 }
@@ -760,6 +790,7 @@ impl GpuCompositor {
                     layer.blur_sigma_px,
                 ],
                 clip_rect: layer.clip_rect,
+                crop_rect: layer.crop_rect,
             };
             let layer_lut_view = layer.lut_path.as_deref().and_then(|p| self.lut_view_for(p));
             self.queue.write_buffer(&ub, 0, bytemuck::bytes_of(&uniforms));
@@ -958,7 +989,11 @@ impl GpuCompositor {
                     let decoder_key = format!("{}@{path_str}@{preview_w}x{preview_h}@{grid_fps}", item.id);
                     self.stream_frame(&decoder_key, Path::new(path_str), src_sec, preview_w, preview_h, grid_fps)?
                 };
-                Some(layer_input(item, fade_frame, decoded, blur_scale))
+                let mut layer = layer_input(item, fade_frame, decoded, blur_scale);
+                if item.transform.has_crop() {
+                    layer.crop_rect = content_crop_rect(&item.transform, asset.width, asset.height, preview_w, preview_h);
+                }
+                Some(layer)
             }
             ClipKind::Solid => Some(layer_input(
                 item,
