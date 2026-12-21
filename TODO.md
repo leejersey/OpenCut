@@ -76,6 +76,8 @@
 - [x] ~~代理生成规则可设置~~：预览栏「代理：自动 / 所有视频 / 仅手动」，记在本机偏好
 
 ## Epic A：更强 Agent、改完自查再汇报与多 Agent 并发剪辑
+- [x] **A0 · Agent 掌握新剪辑能力**：`set_speed`（匀速 / 曲线 / 自定义点，源内容不变、顺延后续，关联原声同步）、`set_keyframes`、`freeze_frame`（结尾定格不切分）、`reverse_clip`、`pack_compound` / `unpack_compound`（打包后压住主轨后续时自动顺延）、`update_clip` 裁剪 / 保持音调；`read_timeline` 附复合片段内部摘要；Agent 规则补充用法（真实 MCP 端到端验证 + 渲染抽帧确认）
+  - [ ] 遗留：界面里打包时若复合片段比原主轨片段长，也应顺延后续（目前依赖磁吸重排）
 - [ ] **A1 · Agent 改完自查再汇报（`EditInspector` 实现）**
   - ✅ 已有：`validate_timeline` 结构 + 切点声音质检（吞字 / 连读 / 粘连 / 节奏），skill 要求按问题码修复后再汇报
   - [ ] 时间轴规则校验器：自动检测黑帧空隙、意外重叠、音画不同步、音频削波、字幕超长/越界。

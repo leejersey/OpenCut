@@ -6,6 +6,7 @@
 pub mod agent_bridge;
 pub mod auth;
 pub mod builtin_agent;
+pub mod clip_ops;
 pub mod cut_snap;
 pub mod edit_session;
 pub mod highlights;

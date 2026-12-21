@@ -264,6 +264,153 @@ fn flatten_inner(doc: &ProjectDoc, tl: &Timeline, depth: usize) -> Timeline {
     out
 }
 
+/// 打包为复合片段（同前端 `packCompound`）：选中片段（连同关联片段）移进新的子时间轴，原位置换成一个复合片段。
+/// 返回复合片段 ID；没有可打包的片段时返回 None。
+pub fn pack_compound(doc: &mut ProjectDoc, timeline_id: &str, item_ids: &[String], compound_id: &str, sub_id: &str) -> Option<String> {
+    let tl_idx = doc.timelines.iter().position(|t| t.id == timeline_id)?;
+    let tl = doc.timelines[tl_idx].clone();
+    let mut wanted: std::collections::HashSet<String> = item_ids.iter().cloned().collect();
+    for i in &tl.items {
+        if wanted.contains(&i.id) {
+            if let Some(g) = &i.link_group {
+                for p in tl.items.iter().filter(|p| p.link_group.as_ref() == Some(g)) {
+                    wanted.insert(p.id.clone());
+                }
+            }
+        }
+    }
+    let locked = |i: &TimelineItem| tl.tracks.get(&i.track_id).is_some_and(|t| t.locked);
+    let sel: Vec<TimelineItem> = tl.items.iter().filter(|i| wanted.contains(&i.id) && !locked(i)).cloned().collect();
+    if sel.is_empty() {
+        return None;
+    }
+    let min_start = sel.iter().map(|i| i.start_frame).min().unwrap_or(0);
+    let max_end = sel.iter().map(|i| i.start_frame + i.duration_in_frames).max().unwrap_or(0);
+    let used: Vec<String> = tl.track_order.iter().filter(|t| sel.iter().any(|i| &&i.track_id == t)).cloned().collect();
+    let host = used
+        .iter()
+        .rev()
+        .find(|t| tl.tracks.get(*t).is_some_and(|f| f.kind == crate::TrackKind::Video))
+        .cloned()
+        .unwrap_or_else(|| sel[0].track_id.clone());
+    let n = doc.timelines.iter().filter(|t| t.is_compound).count() + 1;
+    let sel_ids: std::collections::HashSet<String> = sel.iter().map(|i| i.id.clone()).collect();
+    let mut sub = tl.clone();
+    sub.id = sub_id.to_string();
+    sub.name = format!("复合片段 {n}");
+    sub.order = doc.timelines.iter().map(|t| t.order).max().unwrap_or(0) + 1;
+    sub.is_compound = true;
+    sub.track_order = used.clone();
+    sub.tracks = used
+        .iter()
+        .filter_map(|t| tl.tracks.get(t).map(|f| (t.clone(), crate::TrackFlags { locked: false, ..f.clone() })))
+        .collect();
+    sub.items = sel.iter().map(|i| TimelineItem { start_frame: i.start_frame - min_start, ..i.clone() }).collect();
+    sub.transitions = tl
+        .transitions
+        .iter()
+        .filter(|t| sel_ids.contains(&t.outgoing_item_id) && sel_ids.contains(&t.incoming_item_id))
+        .cloned()
+        .collect();
+    sub.markers = Vec::new();
+    let mut c = sel[0].clone();
+    c.id = compound_id.to_string();
+    c.kind = ClipKind::Sequence;
+    c.track_id = host;
+    c.start_frame = min_start;
+    c.duration_in_frames = max_end - min_start;
+    c.src_in_frame = 0;
+    c.playback_rate = 1.0;
+    c.source_asset_id = Some(sub.id.clone());
+    c.text = None;
+    c.transform = ClipTransform::default();
+    c.filters = crate::ClipFilters::default();
+    c.volume = 1.0;
+    c.fade_in_frames = 0;
+    c.fade_out_frames = 0;
+    c.disabled = false;
+    c.label = Some(sub.name.clone());
+    c.link_group = None;
+    c.audio_detached = false;
+    c.reversed_from = None;
+    let first_idx = tl.items.iter().position(|i| sel_ids.contains(&i.id)).unwrap_or(0);
+    let main = &mut doc.timelines[tl_idx];
+    main.items.retain(|i| !sel_ids.contains(&i.id));
+    let at = first_idx.min(main.items.len());
+    main.items.insert(at, c);
+    main.transitions.retain(|t| !sel_ids.contains(&t.outgoing_item_id) && !sel_ids.contains(&t.incoming_item_id));
+    doc.timelines.push(sub);
+    Some(compound_id.to_string())
+}
+
+/// 解包（同前端 `unpackCompound`）：内层片段放回原轨道（外层效果已烘焙进内层），子时间轴没有其他引用时删除。
+/// 返回放回的片段 ID。
+pub fn unpack_compound(doc: &mut ProjectDoc, timeline_id: &str, compound_id: &str, suffix: &str) -> Result<Vec<String>, String> {
+    let tl_idx = doc.timelines.iter().position(|t| t.id == timeline_id).ok_or("未找到时间轴")?;
+    let tl = doc.timelines[tl_idx].clone();
+    let c = tl.items.iter().find(|i| i.id == compound_id).cloned().ok_or_else(|| format!("未找到片段: {compound_id}"))?;
+    if !is_compound(&c) {
+        return Err("该片段不是复合片段".into());
+    }
+    if tl.tracks.get(&c.track_id).is_some_and(|t| t.locked) {
+        return Err("片段所在轨道已锁定".into());
+    }
+    let mut solo = tl.clone();
+    solo.items = vec![c.clone()];
+    solo.track_order = vec![c.track_id.clone()];
+    solo.tracks = tl.tracks.iter().filter(|(k, _)| **k == c.track_id).map(|(k, v)| (k.clone(), v.clone())).collect();
+    solo.transitions = Vec::new();
+    let flat = flatten_inner(doc, &solo, 0);
+    let prefix = format!("{}{VIRTUAL_SEP}{}{VIRTUAL_SEP}", c.track_id, c.id);
+    let mut tracks = tl.tracks.clone();
+    let mut track_order = tl.track_order.clone();
+    let mut real_track = |vt: &str| -> String {
+        let inner = vt.strip_prefix(&prefix).unwrap_or(vt).to_string();
+        if !tracks.contains_key(&inner) {
+            if let Some(f) = flat.tracks.get(vt) {
+                tracks.insert(inner.clone(), crate::TrackFlags { locked: false, ..f.clone() });
+            }
+            let at = track_order.iter().position(|t| *t == c.track_id).unwrap_or(0);
+            track_order.insert(at, inner.clone());
+        }
+        inner
+    };
+    let strip = |id: &str| format!("{}_{suffix}", id.rsplit(VIRTUAL_SEP).next().unwrap_or(id));
+    let mut unpacked = Vec::new();
+    for i in &flat.items {
+        let mut v = i.clone();
+        v.id = strip(&i.id);
+        v.track_id = real_track(&i.track_id);
+        v.link_group = i.link_group.as_ref().map(|g| strip(g));
+        unpacked.push(v);
+    }
+    let mut new_transitions = Vec::new();
+    for t in &flat.transitions {
+        let mut nt = t.clone();
+        nt.id = strip(&t.id);
+        nt.track_id = real_track(&t.track_id);
+        nt.outgoing_item_id = strip(&t.outgoing_item_id);
+        nt.incoming_item_id = strip(&t.incoming_item_id);
+        new_transitions.push(nt);
+    }
+    let ids: Vec<String> = unpacked.iter().map(|i| i.id.clone()).collect();
+    let main = &mut doc.timelines[tl_idx];
+    let idx = main.items.iter().position(|i| i.id == c.id).unwrap_or(main.items.len());
+    main.items.remove(idx);
+    for (k, v) in unpacked.into_iter().enumerate() {
+        main.items.insert(idx + k, v);
+    }
+    main.tracks = tracks;
+    main.track_order = track_order;
+    main.transitions.extend(new_transitions);
+    let sub_id = c.source_asset_id.clone().unwrap_or_default();
+    let still_used = doc.timelines.iter().any(|t| t.items.iter().any(|i| is_compound(i) && i.source_asset_id.as_deref() == Some(sub_id.as_str())));
+    if !still_used {
+        doc.timelines.retain(|t| t.id != sub_id);
+    }
+    Ok(ids)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -317,6 +464,26 @@ mod tests {
         let pos = |t: &str| flat.track_order.iter().position(|x| x == t).unwrap();
         assert!(pos(&y.track_id) < pos(&x.track_id) && pos(&x.track_id) < pos("V1"));
         assert!(flatten_timeline(&doc, &doc.timelines[2]).is_none());
+    }
+
+    #[test]
+    fn pack_then_unpack_round_trips() {
+        let mut doc = ProjectDoc::new("复合");
+        let tl_id = doc.timelines[0].id.clone();
+        doc.timelines[0].items = vec![clip("a", "V1", 0, 90, 0), clip("b", "V1", 90, 60, 200), clip("c", "V1", 150, 30, 0)];
+        let id = pack_compound(&mut doc, &tl_id, &["b".into(), "c".into()], "C", "sub").unwrap();
+        let main = &doc.timelines[0];
+        assert_eq!(main.items.len(), 2);
+        let c = main.items.iter().find(|i| i.id == id).unwrap();
+        assert_eq!((c.kind.clone(), c.start_frame, c.duration_in_frames), (ClipKind::Sequence, 90, 90));
+        let sub = doc.timelines.iter().find(|t| t.id == "sub").unwrap();
+        assert_eq!(sub.items.iter().map(|i| i.start_frame).collect::<Vec<_>>(), vec![0, 60]);
+        let ids = unpack_compound(&mut doc, &tl_id, "C", "u").unwrap();
+        assert_eq!(ids, vec!["b_u".to_string(), "c_u".to_string()]);
+        let main = &doc.timelines[0];
+        let b = main.items.iter().find(|i| i.id == "b_u").unwrap();
+        assert_eq!((b.track_id.as_str(), b.start_frame, b.duration_in_frames, b.src_in_frame), ("V1", 90, 60, 200));
+        assert!(!doc.timelines.iter().any(|t| t.id == "sub"), "没有其他引用时删除子时间轴");
     }
 
     #[test]

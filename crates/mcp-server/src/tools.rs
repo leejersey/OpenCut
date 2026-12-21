@@ -1,5 +1,9 @@
 //! MCP JSON-RPC 2.0 协议分发与 12 个一期核心剪辑/视觉工具实现
 
+use crate::clip_ops::{
+    change_speed, freeze_frame, main_track_id, reverse_item, ripple_after, set_prop_keyframes, src_length, unreverse_item, SpeedChange,
+    SPEED_CURVES,
+};
 use crate::cut_snap::{frames_covering, snap_span, EnergyEnvelope, WordBounds};
 use crate::ripple::{clear_captions_in_span, is_caption_item, ripple_linked_items, RippleMap, RippleSeg};
 use crate::script_editor::{
@@ -62,7 +66,7 @@ pub fn tool_definitions() -> Value {
         },
         {
             "name": "read_timeline",
-            "description": "读取当前目标工程主时间轴的轨道、片段与转场明细。",
+            "description": "读取当前目标工程主时间轴的轨道、片段与转场明细。kind=sequence 的片段是复合片段，compounds 字段列出其内部内容摘要。",
             "inputSchema": { "type": "object", "properties": {} },
             "annotations": { "readOnlyHint": true, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false }
         },
@@ -106,7 +110,7 @@ pub fn tool_definitions() -> Value {
         },
         {
             "name": "update_clip",
-            "description": "更新指定片段的位置、时长、文字、变换（transform）、调色（filters）、音量或淡入淡出。",
+            "description": "更新指定片段的位置、时长、文字、变换（位置 / 缩放 / 旋转 / 透明度）、四边裁剪、调色（filters）、音量或淡入淡出（静态值；做动画用 set_keyframes，变速用 set_speed）。",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -128,7 +132,13 @@ pub fn tool_definitions() -> Value {
                     "y": { "type": "number" },
                     "scale": { "type": "number" },
                     "rotation": { "type": "number" },
-                    "opacity": { "type": "number" }
+                    "opacity": { "type": "number" },
+                    "cropLeft": { "type": "number", "description": "裁掉画面左边的比例 0~0.49（裁掉部分透明，位置与缩放不变）" },
+                    "cropTop": { "type": "number", "description": "裁掉上边比例 0~0.49" },
+                    "cropRight": { "type": "number", "description": "裁掉右边比例 0~0.49" },
+                    "cropBottom": { "type": "number", "description": "裁掉下边比例 0~0.49" },
+                    "preservePitch": { "type": "boolean", "description": "变速时保持原音调（默认 true；false 则随倍速变调）" },
+                    "disabled": { "type": "boolean" }
                 },
                 "required": ["itemId"]
             }
@@ -564,6 +574,94 @@ pub fn tool_definitions() -> Value {
             "annotations": { "readOnlyHint": true, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false }
         },
         {
+            "name": "set_speed",
+            "description": "片段变速（视频 / 音频 / 复合片段），源内容不变、自动重算片段时长并顺延后面的内容（主轨变速时其他轨道跟随），分离出的关联原声一起变速，声音默认保持音调。三选一：rate=匀速倍速（0.1~10，会清除曲线）；curve=曲线预设 montage(蒙太奇：快-慢-快) | hero(英雄时刻：中段大幅慢放) | bullet(子弹时间：中段极慢) | jump(跳接：中段快进) | flash-in(闪进：开头快) | flash-out(闪出：结尾快) | ease-in(先缓后急) | ease-out(先急后缓)；points=自定义曲线 [[u, 速度], ...]（u 为片段内归一化时间 0~1，速度相对基础倍速）。复合片段只支持 rate。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "itemId": { "type": "string" },
+                    "rate": { "type": "number", "description": "匀速倍速，如 2 = 2 倍速，0.5 = 慢放一半" },
+                    "curve": { "type": "string", "description": "曲线预设 ID" },
+                    "points": { "type": "array", "items": { "type": "array", "items": { "type": "number" } }, "description": "自定义曲线点 [[0,1],[0.5,0.2],[1,1]]" }
+                },
+                "required": ["itemId"]
+            }
+        },
+        {
+            "name": "set_keyframes",
+            "description": "设置片段某个属性的关键帧动画（替换该属性已有关键帧；keyframes 为空数组表示清除该属性动画）。prop: x / y（画布百分比位移，0 = 居中）| scale（等比缩放，1 = 原尺寸）| rotation（度）| opacity（0~1）| brightness / contrast / saturation（1 = 原样）| volume（1 = 原音量）。时间用 atSec（相对片段开头的秒数）或 frame（片段内帧号）。easing（从本关键帧到下一个的缓动）：linear | ease（缓入缓出，默认）| ease-out | hold（保持后跳变）| cubic-bezier(x1,y1,x2,y2)。可用 animations 一次设置多个属性。复合片段的动画会作用到其内部全部内容。镜头推拉优先用 apply_zoom。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "itemId": { "type": "string" },
+                    "prop": { "type": "string" },
+                    "keyframes": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "atSec": { "type": "number" },
+                                "frame": { "type": "integer" },
+                                "value": { "type": "number" },
+                                "easing": { "type": "string" }
+                            },
+                            "required": ["value"]
+                        }
+                    },
+                    "animations": {
+                        "type": "array",
+                        "description": "多个属性：[{prop, keyframes}]",
+                        "items": { "type": "object", "properties": { "prop": { "type": "string" }, "keyframes": { "type": "array" } }, "required": ["prop", "keyframes"] }
+                    }
+                },
+                "required": ["itemId"]
+            }
+        },
+        {
+            "name": "freeze_frame",
+            "description": "定格帧：截取视频片段在 atSec（时间轴秒数）处的原分辨率画面，在该处切开片段并插入一段静帧（默认 3 秒），后面的内容顺延（主轨定格时其他轨道跟随；静帧期间没有原声）。常用于结尾定格、强调某个瞬间。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "itemId": { "type": "string", "description": "视频片段 ID；省略时取 atSec 处主轨上的视频片段" },
+                    "atSec": { "type": "number", "description": "定格时间点（时间轴秒数）；省略时为片段最后一帧" },
+                    "durationSec": { "type": "number", "description": "静帧时长（秒），默认 3" }
+                }
+            }
+        },
+        {
+            "name": "reverse_clip",
+            "description": "倒放：把视频 / 音频片段（画面与声音）倒放，片段时长不变；会在后台生成倒序文件（长片段需要一些时间，最长 10 分钟）。undo=true 取消倒放恢复原片。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "itemId": { "type": "string" },
+                    "undo": { "type": "boolean" }
+                },
+                "required": ["itemId"]
+            }
+        },
+        {
+            "name": "pack_compound",
+            "description": "把多个片段打包为一个复合片段（连同关联片段），之后可整体移动、加动画 / 调色 / 变速（作用到内部全部内容）。返回复合片段 ID。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "itemIds": { "type": "array", "items": { "type": "string" } }
+                },
+                "required": ["itemIds"]
+            }
+        },
+        {
+            "name": "unpack_compound",
+            "description": "解包复合片段：内部片段放回时间轴原位置（外层的变换 / 动画 / 调色已合并进内部片段）。",
+            "inputSchema": {
+                "type": "object",
+                "properties": { "itemId": { "type": "string" } },
+                "required": ["itemId"]
+            }
+        },
+        {
             "name": "load_skill",
             "description": "按 slug 加载内置或用户自定义 SKILL.md 剪辑指南；不传 slug 时列出所有可用技能。",
             "inputSchema": {
@@ -678,6 +776,24 @@ fn error_result(msg: impl Into<String>) -> Value {
         "isError": true,
         "content": [{ "type": "text", "text": msg.into() }]
     })
+}
+
+fn active_timeline_mut(doc: &mut ProjectDoc) -> Result<&mut opencut_core::Timeline, String> {
+    let id = doc.active_timeline_id.clone();
+    doc.timelines.iter_mut().find(|t| t.id == id).ok_or_else(|| "未找到活跃时间轴".to_string())
+}
+
+fn doc_asset(doc: &ProjectDoc, item: &TimelineItem) -> Result<opencut_core::MediaAsset, String> {
+    let id = item.source_asset_id.as_deref().ok_or("片段没有关联素材")?;
+    doc.assets.iter().find(|a| a.id == id).cloned().ok_or_else(|| format!("素材不存在: {id}"))
+}
+
+/// OpenCut 数据目录（同桌面端：OPENCUT_DATA_DIR 或 ~/.opencut）
+fn data_dir() -> PathBuf {
+    if let Ok(custom) = std::env::var("OPENCUT_DATA_DIR") {
+        return PathBuf::from(custom);
+    }
+    dirs::home_dir().unwrap_or_else(|| PathBuf::from(".")).join(".opencut")
 }
 
 /// 每个切点抽两帧（切前 / 切后）拼成一格；每张拼图 4 列 × 3 行 = 6 个切点
@@ -939,7 +1055,30 @@ fn dispatch_tool(state: &McpServerState, name: &str, args: &Value) -> Result<Val
                 .find(|t| t.id == doc.active_timeline_id)
                 .or_else(|| doc.timelines.first())
                 .ok_or_else(|| "工程中不存在时间轴".to_string())?;
-            Ok(text_result(serde_json::to_value(tl).map_err(|e| e.to_string())?))
+            let mut out = serde_json::to_value(tl).map_err(|e| e.to_string())?;
+            // 复合片段：附上内部内容摘要（子时间轴本身不在这里展开）
+            let compounds: Vec<Value> = tl
+                .items
+                .iter()
+                .filter(|i| opencut_core::compound::is_compound(i))
+                .filter_map(|c| {
+                    let sub = doc.timelines.iter().find(|t| Some(&t.id) == c.source_asset_id.as_ref())?;
+                    Some(json!({
+                        "itemId": c.id,
+                        "name": sub.name,
+                        "subTimelineId": sub.id,
+                        "innerItems": sub.items.iter().map(|i| json!({
+                            "id": i.id, "kind": i.kind, "trackId": i.track_id,
+                            "startFrame": i.start_frame, "durationInFrames": i.duration_in_frames,
+                            "label": i.label, "text": i.text,
+                        })).collect::<Vec<_>>(),
+                    }))
+                })
+                .collect();
+            if !compounds.is_empty() {
+                out["compounds"] = json!(compounds);
+            }
+            Ok(text_result(out))
         }
 
         "import_local_media" => {
@@ -1172,6 +1311,22 @@ fn dispatch_tool(state: &McpServerState, name: &str, args: &Value) -> Result<Val
             }
             if let Some(v) = args["disabled"].as_bool() {
                 item.disabled = v;
+            }
+            let crop = |v: f64| (v as f32).clamp(0.0, 0.49);
+            if let Some(v) = args["cropLeft"].as_f64() {
+                item.transform.crop_left = crop(v);
+            }
+            if let Some(v) = args["cropTop"].as_f64() {
+                item.transform.crop_top = crop(v);
+            }
+            if let Some(v) = args["cropRight"].as_f64() {
+                item.transform.crop_right = crop(v);
+            }
+            if let Some(v) = args["cropBottom"].as_f64() {
+                item.transform.crop_bottom = crop(v);
+            }
+            if let Some(v) = args["preservePitch"].as_bool() {
+                item.preserve_pitch = v;
             }
 
             let updated = item.clone();
@@ -2937,6 +3092,235 @@ fn dispatch_tool(state: &McpServerState, name: &str, args: &Value) -> Result<Val
             }
 
             Ok(json!({ "content": content }))
+        }
+
+        "set_speed" => {
+            let item_id = args["itemId"].as_str().ok_or("缺少 itemId 参数")?;
+            let change = if let Some(r) = args["rate"].as_f64() {
+                SpeedChange::Constant(r)
+            } else if let Some(id) = args["curve"].as_str() {
+                let preset = SPEED_CURVES.iter().find(|c| c.0 == id).ok_or_else(|| {
+                    format!("未知曲线预设 {id}，可用：{}", SPEED_CURVES.iter().map(|c| c.0).collect::<Vec<_>>().join(" / "))
+                })?;
+                SpeedChange::Curve(preset.2.to_vec())
+            } else if let Some(points) = args["points"].as_array() {
+                let pts: Vec<(f64, f64)> = points
+                    .iter()
+                    .filter_map(|p| Some((p.get(0)?.as_f64()?.clamp(0.0, 1.0), p.get(1)?.as_f64()?)))
+                    .collect();
+                if pts.len() < 2 {
+                    return Err("points 至少需要 2 个点 [[u, 速度], ...]".into());
+                }
+                SpeedChange::Curve(pts)
+            } else {
+                return Err("需要 rate、curve 或 points 之一".into());
+            };
+            let mut doc = load_target_doc(state)?;
+            let expected = doc.revision;
+            let tl = active_timeline_mut(&mut doc)?;
+            let fps = tl.fps.max(1) as f64;
+            let old = tl.items.iter().find(|i| i.id == item_id).map(|i| i.duration_in_frames).unwrap_or(0);
+            let dur = change_speed(tl, item_id, &change)?;
+            let saved = save_and_notify(state, doc, expected)?;
+            Ok(text_result(json!({
+                "itemId": item_id,
+                "oldDurationSec": (old as f64 / fps * 100.0).round() / 100.0,
+                "newDurationSec": (dur as f64 / fps * 100.0).round() / 100.0,
+                "note": "后面的内容已按新时长顺延",
+                "projectRevision": saved.revision,
+            })))
+        }
+
+        "set_keyframes" => {
+            let item_id = args["itemId"].as_str().ok_or("缺少 itemId 参数")?;
+            let mut groups: Vec<(String, Vec<Value>)> = Vec::new();
+            if let Some(prop) = args["prop"].as_str() {
+                groups.push((prop.to_string(), args["keyframes"].as_array().cloned().unwrap_or_default()));
+            }
+            for a in args["animations"].as_array().into_iter().flatten() {
+                let prop = a["prop"].as_str().ok_or("animations 每项需要 prop")?;
+                groups.push((prop.to_string(), a["keyframes"].as_array().cloned().unwrap_or_default()));
+            }
+            if groups.is_empty() {
+                return Err("需要 prop + keyframes 或 animations".into());
+            }
+            let mut doc = load_target_doc(state)?;
+            let expected = doc.revision;
+            let tl = active_timeline_mut(&mut doc)?;
+            let fps = tl.fps.max(1) as f64;
+            let item = tl.items.iter_mut().find(|i| i.id == item_id).ok_or_else(|| format!("未找到片段: {item_id}"))?;
+            let mut summary = Vec::new();
+            for (prop, keys) in &groups {
+                let parsed: Vec<(i64, f32, String)> = keys
+                    .iter()
+                    .map(|k| {
+                        let frame = k["frame"].as_i64().or_else(|| k["atSec"].as_f64().map(|s| (s * fps).round() as i64)).unwrap_or(0);
+                        let value = k["value"].as_f64().ok_or("每个关键帧需要 value")? as f32;
+                        let easing = k["easing"].as_str().unwrap_or("ease").to_string();
+                        Ok((frame, value, easing))
+                    })
+                    .collect::<Result<_, String>>()?;
+                set_prop_keyframes(item, prop, &parsed)?;
+                summary.push(json!({ "prop": prop, "keyframes": parsed.len() }));
+            }
+            let saved = save_and_notify(state, doc, expected)?;
+            Ok(text_result(json!({ "itemId": item_id, "set": summary, "projectRevision": saved.revision })))
+        }
+
+        "freeze_frame" => {
+            let mut doc = load_target_doc(state)?;
+            let expected = doc.revision;
+            let tl = active_timeline_mut(&mut doc)?;
+            let fps = tl.fps.max(1) as f64;
+            let at = args["atSec"].as_f64().map(|s| (s * fps).round() as i64);
+            let item = match args["itemId"].as_str() {
+                Some(id) => tl.items.iter().find(|i| i.id == id).cloned().ok_or_else(|| format!("未找到片段: {id}"))?,
+                None => {
+                    let f = at.ok_or("需要 itemId 或 atSec")?;
+                    let main = main_track_id(tl);
+                    tl.items
+                        .iter()
+                        .filter(|i| i.kind == ClipKind::Video && !i.disabled && f >= i.start_frame && f < i.start_frame + i.duration_in_frames)
+                        .min_by_key(|i| (Some(&i.track_id) != main.as_ref()) as u8)
+                        .cloned()
+                        .ok_or_else(|| format!("{:.2} 秒处没有视频片段", f as f64 / fps))?
+                }
+            };
+            // 省略 atSec：结尾定格（取最后一帧画面，接在片段后面）
+            let frame = at.unwrap_or(item.start_frame + item.duration_in_frames);
+            if frame < item.start_frame || frame > item.start_frame + item.duration_in_frames {
+                return Err("atSec 不在该片段范围内".into());
+            }
+            let duration = ((args["durationSec"].as_f64().unwrap_or(3.0).clamp(0.1, 60.0)) * fps).round() as i64;
+            let asset = doc_asset(&doc, &item)?;
+            let path = asset.original_file_path.clone().unwrap_or_else(|| asset.src.clone());
+            let local = (frame - item.start_frame).min(item.duration_in_frames - 1);
+            let src_sec = (item.src_in_frame as f64 + opencut_core::SpeedMap::new(&item).src_offset(local as f64)) / fps;
+            let (w0, h0) = (asset.width.unwrap_or(1920), asset.height.unwrap_or(1080));
+            let scale = (3840.0 / w0.max(h0).max(1) as f64).min(1.0);
+            let (w, h) = (((w0.max(2) as f64 * scale) as u32) & !1, ((h0.max(2) as f64 * scale) as u32) & !1);
+            let rgba = opencut_media_io::decode_frame_rgba(std::path::Path::new(&path), src_sec.max(0.0), w, h).map_err(|e| e.to_string())?;
+            let png = encode_rgba_to_png(&rgba).map_err(|e| e.to_string())?;
+            let dir = data_dir().join("stills");
+            std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+            let out = dir.join(format!("still_{}.png", uuid::Uuid::new_v4().simple()));
+            std::fs::write(&out, png).map_err(|e| e.to_string())?;
+            let out_path = out.to_string_lossy().into_owned();
+            let still_asset: opencut_core::MediaAsset = serde_json::from_value(json!({
+                "id": format!("asset_still_{}", uuid::Uuid::new_v4().simple()),
+                "kind": "image",
+                "name": format!("定格 {:.2}s.png", frame as f64 / fps),
+                "src": out_path, "originalFilePath": out_path,
+                "width": asset.width, "height": asset.height,
+            }))
+            .map_err(|e| e.to_string())?;
+            let still_asset_id = still_asset.id.clone();
+            doc.assets.push(still_asset);
+            let tl = active_timeline_mut(&mut doc)?;
+            let still_id = freeze_frame(tl, &item.id, frame, duration, &still_asset_id)?;
+            let saved = save_and_notify(state, doc, expected)?;
+            Ok(text_result(json!({
+                "stillItemId": still_id,
+                "atSec": (frame as f64 / fps * 100.0).round() / 100.0,
+                "durationSec": (duration as f64 / fps * 100.0).round() / 100.0,
+                "projectRevision": saved.revision,
+            })))
+        }
+
+        "reverse_clip" => {
+            let item_id = args["itemId"].as_str().ok_or("缺少 itemId 参数")?;
+            let mut doc = load_target_doc(state)?;
+            let expected = doc.revision;
+            if args["undo"].as_bool().unwrap_or(false) {
+                unreverse_item(active_timeline_mut(&mut doc)?, item_id)?;
+                let saved = save_and_notify(state, doc, expected)?;
+                return Ok(text_result(json!({ "itemId": item_id, "reversed": false, "projectRevision": saved.revision })));
+            }
+            let tl = active_timeline_mut(&mut doc)?;
+            let fps = tl.fps.max(1) as f64;
+            let item = tl.items.iter().find(|i| i.id == item_id).cloned().ok_or_else(|| format!("未找到片段: {item_id}"))?;
+            if !matches!(item.kind, ClipKind::Video | ClipKind::Audio) {
+                return Err("只有视频 / 音频片段可以倒放".into());
+            }
+            if item.reversed_from.is_some() {
+                return Err("片段已经是倒放；取消倒放请传 undo=true".into());
+            }
+            let asset = doc_asset(&doc, &item)?;
+            let path = asset.original_file_path.clone().unwrap_or_else(|| asset.src.clone());
+            let start_sec = item.src_in_frame as f64 / fps;
+            let duration_sec = src_length(&item) / fps;
+            if duration_sec > 600.0 {
+                return Err("倒放片段最长 10 分钟，请先分割成更短的片段".into());
+            }
+            let dir = data_dir().join("reversed");
+            std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+            let out = dir.join(format!("rev_{}.mp4", uuid::Uuid::new_v4().simple()));
+            opencut_media_io::reverse::reverse_segment(std::path::Path::new(&path), &out, start_sec, duration_sec, |_| {})
+                .map_err(|e| e.to_string())?;
+            let out_path = out.to_string_lossy().into_owned();
+            let rev_asset: opencut_core::MediaAsset = serde_json::from_value(json!({
+                "id": format!("asset_rev_{}", uuid::Uuid::new_v4().simple()),
+                "kind": asset.kind,
+                "name": format!("倒放 · {}", asset.name),
+                "src": out_path, "originalFilePath": out_path,
+                "durationSec": duration_sec, "width": asset.width, "height": asset.height, "fps": asset.fps,
+            }))
+            .map_err(|e| e.to_string())?;
+            let rev_id = rev_asset.id.clone();
+            doc.assets.push(rev_asset);
+            reverse_item(active_timeline_mut(&mut doc)?, item_id, &rev_id)?;
+            let saved = save_and_notify(state, doc, expected)?;
+            Ok(text_result(json!({ "itemId": item_id, "reversed": true, "projectRevision": saved.revision })))
+        }
+
+        "pack_compound" => {
+            let ids: Vec<String> = args["itemIds"]
+                .as_array()
+                .map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_string)).collect())
+                .unwrap_or_default();
+            if ids.is_empty() {
+                return Err("缺少 itemIds".into());
+            }
+            let mut doc = load_target_doc(state)?;
+            let expected = doc.revision;
+            let tl_id = active_timeline_mut(&mut doc)?.id.clone();
+            let compound_id = format!("clip_{}", uuid::Uuid::new_v4().simple());
+            let sub_id = format!("tl_{}", uuid::Uuid::new_v4().simple());
+            opencut_core::compound::pack_compound(&mut doc, &tl_id, &ids, &compound_id, &sub_id)
+                .ok_or("没有可打包的片段（片段不存在或轨道已锁定）")?;
+            // 选中的其他轨道内容比所在轨道片段更长时，复合片段会压住同轨后面的片段：主轨顺延，其他轨道给出提示
+            let tl = active_timeline_mut(&mut doc)?;
+            let mut warning = Value::Null;
+            if let Some(c) = tl.items.iter().find(|i| i.id == compound_id).cloned() {
+                let end = c.start_frame + c.duration_in_frames;
+                let hit = tl
+                    .items
+                    .iter()
+                    .filter(|i| i.track_id == c.track_id && i.id != c.id && i.start_frame > c.start_frame && i.start_frame < end)
+                    .map(|i| i.start_frame)
+                    .min();
+                if let Some(at) = hit {
+                    if main_track_id(tl).as_deref() == Some(c.track_id.as_str()) {
+                        ripple_after(tl, &c.track_id, at, end - at, &std::collections::HashSet::from([c.id.clone()]));
+                        warning = json!(format!("复合片段比原主轨片段长，后面的内容已顺延 {:.2} 秒", (end - at) as f64 / tl.fps.max(1) as f64));
+                    } else {
+                        warning = json!("复合片段与同轨后面的片段重叠，请调整位置或时长");
+                    }
+                }
+            }
+            let saved = save_and_notify(state, doc, expected)?;
+            Ok(text_result(json!({ "compoundItemId": compound_id, "warning": warning, "projectRevision": saved.revision })))
+        }
+
+        "unpack_compound" => {
+            let item_id = args["itemId"].as_str().ok_or("缺少 itemId 参数")?;
+            let mut doc = load_target_doc(state)?;
+            let expected = doc.revision;
+            let tl_id = active_timeline_mut(&mut doc)?.id.clone();
+            let suffix = uuid::Uuid::new_v4().simple().to_string()[..6].to_string();
+            let ids = opencut_core::compound::unpack_compound(&mut doc, &tl_id, item_id, &suffix)?;
+            let saved = save_and_notify(state, doc, expected)?;
+            Ok(text_result(json!({ "itemIds": ids, "projectRevision": saved.revision })))
         }
 
         "load_skill" => {

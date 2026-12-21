@@ -808,7 +808,8 @@ pub(crate) const AGENT_RULES: &str = "【核心 AI 剪辑规范（对齐 OpenCha
            - 语义删口误、去重拍、提炼高光或调语序，直接在 `timeline.md` 中用 `~~删词/删行~~` 或调整 `[sN]` 行顺序，再调用 `apply_script` 原子重建多段并自动同步 C1 字幕（严禁手算浮点秒数乱切，严禁编造/改写原台词）。\n\
         2. 字幕校对/同步用 `read_captions` / `edit_captions`；定位口播锚点贴 B-Roll 或文字卡用 `find_transcript`。\n\
         3. 【改完必自查再汇报】：完成剪辑后，必须调用 `validate_timeline` 确认零黑缝、零重叠、字幕对齐，并检查 `audioCutStats` 切点声音质量（`CUT_IN_SPEECH` → 调 `refine_cuts`；`CUT_IN_CONNECTED_SPEECH` → 把删除扩展到完整短语再 `apply_script`；`CUT_PAUSE_TOO_SHORT` → 放宽停顿），并调用 `view_timeline_frames({\"cuts\": true})` 抽检切点画面（结果分页时按 cutOffset 继续，直到覆盖全部切点）；若有阻断问题先修再汇报。\n\
-        4. 【用户友好汇报】：用简洁中文说明删改了哪些具体口播内容、时长变化与自查结果，不要向用户展示 `[s3]`、`clip_xxx` 等内部 ID。\n";
+        4. 画面创意剪辑：变速 / 慢动作 / 子弹时间用 `set_speed`（rate 匀速或 curve 曲线预设，自动顺延后续内容）；淡入淡出以外的动画（位移、缩放、旋转、透明度、调色、音量渐变）用 `set_keyframes`，镜头推拉优先 `apply_zoom`；结尾或强调瞬间定格用 `freeze_frame`；倒放用 `reverse_clip`；裁边 / 画中画裁剪用 `update_clip` 的 cropLeft/Top/Right/Bottom；需要对一组片段整体加动画 / 调色 / 变速时先 `pack_compound` 再对复合片段操作。时间轴改变时长后要重新 `read_timeline` 取最新帧号。\n\
+        5. 【用户友好汇报】：用简洁中文说明删改了哪些具体口播内容、时长变化与自查结果，不要向用户展示 `[s3]`、`clip_xxx` 等内部 ID。\n";
 
 /// 本轮上下文：已加载的技能、本工程最近对话与用户需求
 pub(crate) fn agent_turn_context(state: &McpServerState, req: &ExternalAgentTurnRequest) -> String {
