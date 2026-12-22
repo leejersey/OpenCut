@@ -64,6 +64,22 @@ impl SpeedMap {
         c[i] + (local - i as f64) * (c[i + 1] - c[i])
     }
 
+    /// `src_offset` 的反函数：源帧偏移（可为负 / 超出片段）→ 片段内帧位置
+    pub fn local_at(&self, src_offset: f64) -> f64 {
+        let Some(c) = &self.cumulative else {
+            return src_offset / self.base;
+        };
+        let last = c.len() - 1;
+        if src_offset <= 0.0 {
+            return src_offset / (c[1] - c[0]);
+        }
+        if src_offset >= c[last] {
+            return last as f64 + (src_offset - c[last]) / (c[last] - c[last - 1]);
+        }
+        let i = c.partition_point(|v| *v <= src_offset) - 1;
+        i as f64 + (src_offset - c[i]) / (c[i + 1] - c[i])
+    }
+
     /// 片段内第 `local` 帧的瞬时倍速（源帧 / 时间轴帧）
     pub fn rate_at(&self, local: f64) -> f64 {
         match &self.cumulative {
@@ -127,6 +143,113 @@ fn ease(kind: &str, t: f32) -> f32 {
         k if k.starts_with("cubic-bezier(") => parse_cubic_bezier(k).map_or(t, |p| cubic_bezier(p, t)),
         _ => t * t * (3.0 - 2.0 * t),
     }
+}
+
+/// 缓动曲线只取进度 [t0, t1] 这一段时的等效缓动（曲线都是三次贝塞尔，子段仍是三次贝塞尔）。
+/// 子段首尾值几乎相同（如回弹的顶点两侧）无法归一化时返回 None，由调用方采样
+fn sub_easing(kind: &str, t0: f64, t1: f64) -> Option<String> {
+    if (t0 <= 0.0 && t1 >= 1.0) || kind == "linear" || kind == "hold" {
+        return Some(kind.into());
+    }
+    let c: [f64; 4] = match kind {
+        "ease-out" => [1.0 / 3.0, 2.0 / 3.0, 2.0 / 3.0, 1.0],
+        k if k.starts_with("cubic-bezier(") => match parse_cubic_bezier(k) {
+            Some(p) => p.map(f64::from),
+            None => return Some("linear".into()),
+        },
+        _ => [1.0 / 3.0, 0.0, 2.0 / 3.0, 1.0],
+    };
+    // 三次贝塞尔的极形式：f(s,s,s) 是曲线上的点，f(s0,s0,s1) / f(s0,s1,s1) 是子段的两个控制点
+    let polar = |a: f64, b: f64, u: f64, v: f64, w: f64| {
+        a * (u * (1.0 - v) * (1.0 - w) + (1.0 - u) * v * (1.0 - w) + (1.0 - u) * (1.0 - v) * w)
+            + b * (u * v * (1.0 - w) + u * (1.0 - v) * w + (1.0 - u) * v * w)
+            + u * v * w
+    };
+    let solve = |x: f64| {
+        let (mut lo, mut hi) = (0.0, 1.0);
+        for _ in 0..50 {
+            let mid = (lo + hi) / 2.0;
+            if polar(c[0], c[2], mid, mid, mid) < x {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        (lo + hi) / 2.0
+    };
+    let (s0, s1) = (solve(t0.clamp(0.0, 1.0)), solve(t1.clamp(0.0, 1.0)));
+    let point = |u: f64, v: f64, w: f64| (polar(c[0], c[2], u, v, w), polar(c[1], c[3], u, v, w));
+    let (a, p1, p2, b) = (point(s0, s0, s0), point(s0, s0, s1), point(s0, s1, s1), point(s1, s1, s1));
+    let (dx, dy) = (b.0 - a.0, b.1 - a.1);
+    if dx < 1e-6 || dy.abs() < 1e-2 {
+        return None;
+    }
+    let x = |p: (f64, f64)| ((p.0 - a.0) / dx).clamp(0.0, 1.0);
+    let y = |p: (f64, f64)| (p.1 - a.1) / dy;
+    Some(format!("cubic-bezier({:.4},{:.4},{:.4},{:.4})", x(p1), y(p1), x(p2), y(p2)))
+}
+
+/// 截取片段内 [start, end) 帧对应的关键帧，帧号改为相对 `start`。画面上的值与缓动形状都不变，
+/// 超出原片段的部分（start < 0 等）保持首尾值。
+pub fn window_keyframes(keys: &[TransformKeyframe], start: i64, end: i64) -> Vec<TransformKeyframe> {
+    let mut out = Vec::new();
+    for prop in KEYFRAME_PROPS {
+        let mut ks: Vec<&TransformKeyframe> = keys.iter().filter(|k| k.prop == *prop).collect();
+        if ks.is_empty() {
+            continue;
+        }
+        ks.sort_by_key(|k| k.frame);
+        let mut push = |frame: i64, value: f32, easing: String| {
+            out.push(TransformKeyframe { frame: frame - start, prop: prop.to_string(), value, easing });
+        };
+        let value = |f: i64| eval_prop(keys, prop, f as f32).unwrap_or(0.0);
+        if ks[0].frame > end {
+            push(start, ks[0].value, ks[0].easing.clone());
+            continue;
+        }
+        for (i, a) in ks.iter().enumerate() {
+            let Some(b) = ks.get(i + 1) else {
+                // 最后一个关键帧之后保持不变
+                push(a.frame.max(start), a.value, a.easing.clone());
+                break;
+            };
+            if b.frame <= start && b.frame > a.frame || b.frame < start {
+                continue;
+            }
+            if a.frame > end {
+                break;
+            }
+            let (from, to) = (a.frame.max(start), b.frame.min(end));
+            let from_value = if from == a.frame { a.value } else { value(from) };
+            if to <= from {
+                push(from, from_value, a.easing.clone());
+                if to < b.frame {
+                    break;
+                }
+                continue;
+            }
+            let span = (b.frame - a.frame) as f64;
+            let easing = if a.value == b.value {
+                Some(a.easing.clone())
+            } else {
+                sub_easing(&a.easing, (from - a.frame) as f64 / span, (to - a.frame) as f64 / span)
+            };
+            match easing {
+                Some(e) => push(from, from_value, e),
+                None => {
+                    push(from, from_value, "linear".into());
+                    for f in (from + 2..to).step_by(2) {
+                        push(f, value(f), "linear".into());
+                    }
+                }
+            }
+            if to < b.frame {
+                push(to, value(to), "linear".into());
+                break;
+            }
+        }
+    }
+    out
 }
 
 impl ClipFilters {
@@ -445,6 +568,31 @@ mod tests {
         t.keyframes[0].easing = "ease".into();
         assert!((t.at(15.0).scale_x - 1.5).abs() < 1e-6, "smoothstep 中点也是 0.5");
         assert!(t.at(12.0).scale_x < 1.2, "ease 起步更慢");
+    }
+
+    #[test]
+    fn window_reproduces_the_original_animation() {
+        let k = |frame: i64, prop: &str, value: f32, easing: &str| TransformKeyframe { frame, prop: prop.into(), value, easing: easing.into() };
+        for easing in ["linear", "ease", "ease-out", "hold", "cubic-bezier(0.42,0,1,1)", "cubic-bezier(0.34,1.56,0.64,1)"] {
+            let keys = vec![
+                k(10, "scale", 1.0, easing),
+                k(110, "scale", 2.0, easing),
+                k(160, "scale", 1.5, easing),
+                k(160, "opacity", 0.2, easing),
+                k(200, "opacity", 1.0, easing),
+            ];
+            for (s, e) in [(0, 220), (-8, 30), (0, 5), (30, 60), (60, 140), (10, 110), (110, 111), (111, 160), (160, 200), (195, 230), (210, 240)] {
+                let w = window_keyframes(&keys, s, e);
+                for prop in ["scale", "opacity"] {
+                    for f in s..e {
+                        let want = eval_prop(&keys, prop, f as f32).unwrap();
+                        let got = eval_prop(&w, prop, (f - s) as f32).unwrap();
+                        assert!((want - got).abs() < 0.004, "{easing} {prop} [{s},{e}) 第 {f} 帧: {want} vs {got}");
+                    }
+                }
+            }
+            assert_eq!(window_keyframes(&keys, 0, 220).len(), keys.len(), "完整保留时不增加关键帧");
+        }
     }
 
     #[test]

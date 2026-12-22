@@ -14,7 +14,7 @@ use crate::cut_snap::{frames_covering, snap_span, EnergyEnvelope, WordBounds, SN
 use crate::caption_sync::{sync_captions, AutoCaptions, CaptionMapping, CaptionSeg};
 use crate::ripple::{clear_captions_in_span, is_caption_item, ripple_linked_items, RippleMap, RippleSeg};
 use opencut_core::{
-    CaptionSource, ClipFilters, ClipKind, ClipTransform, ProjectDoc, Timeline, TimelineItem,
+    clip_ops, CaptionSource, ClipFilters, ClipKind, ClipTransform, ProjectDoc, SpeedMap, Timeline, TimelineItem,
 };
 use opencut_inference::{LocalTranscribeResponse, TranscriptWord};
 use opencut_storage::ProjectStore;
@@ -32,7 +32,6 @@ pub struct ScriptWord {
     pub text: String,
     pub start_ms: u64,
     pub end_ms: u64,
-    pub playback_rate: f64,
     pub template_item: TimelineItem,
     pub tl_start_frame: i64,
     pub tl_end_frame: i64,
@@ -591,10 +590,10 @@ pub fn build_timeline_script(
         let Some(words) = transcript_cache.get(aid) else {
             continue;
         };
-        let rate = clip.playback_rate.max(0.05);
+        let speed = SpeedMap::new(clip);
         let clip_src_start_ms = ((clip.src_in_frame as f64) / fps * 1000.0).round() as u64;
         let clip_src_end_ms = (((clip.src_in_frame as f64)
-            + (clip.duration_in_frames as f64) * rate)
+            + speed.src_offset(clip.duration_in_frames as f64))
             / fps
             * 1000.0)
             .round() as u64;
@@ -614,14 +613,10 @@ pub fn build_timeline_script(
                 continue;
             }
             let clamped_e = clamped_e.max(clamped_s + 20);
-            let rel_s_frames = (((clamped_s.saturating_sub(clip_src_start_ms)) as f64 / 1000.0)
-                / rate
-                * fps)
-                .round() as i64;
-            let rel_e_frames = (((clamped_e.saturating_sub(clip_src_start_ms)) as f64 / 1000.0)
-                / rate
-                * fps)
-                .round() as i64;
+            let rel_s_frames =
+                speed.local_at(clamped_s.saturating_sub(clip_src_start_ms) as f64 / 1000.0 * fps).round() as i64;
+            let rel_e_frames =
+                speed.local_at(clamped_e.saturating_sub(clip_src_start_ms) as f64 / 1000.0 * fps).round() as i64;
 
             playable_words.push(ScriptWord {
                 asset_id: aid.to_string(),
@@ -629,7 +624,6 @@ pub fn build_timeline_script(
                 text: w.text.clone(),
                 start_ms: clamped_s,
                 end_ms: clamped_e,
-                playback_rate: rate,
                 template_item: (*clip).clone(),
                 tl_start_frame: clip.start_frame + rel_s_frames,
                 tl_end_frame: (clip.start_frame + rel_e_frames).max(clip.start_frame + rel_s_frames + 1),
@@ -997,8 +991,26 @@ struct PlannedSpan {
     /// 吸附得到的真实发音起止（无能量包络时为 None）
     speech_start_ms: Option<u64>,
     speech_end_ms: Option<u64>,
-    playback_rate: f64,
     label: String,
+}
+
+impl PlannedSpan {
+    /// 从第 `idx` 个保留词开始的新一段
+    fn for_word(w: &ScriptWord, src_start_ms: u64, src_end_ms: u64, idx: usize) -> Self {
+        let label = if idx == 0 { w.template_item.label.clone() } else { None };
+        Self {
+            template: w.template_item.clone(),
+            asset_id: w.asset_id.clone(),
+            src_start_ms,
+            src_end_ms: src_end_ms.max(src_start_ms + 40),
+            first_word_start_ms: w.start_ms,
+            last_word_end_ms: w.end_ms,
+            pause_after_ms: None,
+            speech_start_ms: None,
+            speech_end_ms: None,
+            label: label.unwrap_or_else(|| "口播片段".into()),
+        }
+    }
 }
 
 /// 切点吸附所需的素材路径（asset_id → 本地文件）；None 表示不吸附
@@ -1207,6 +1219,19 @@ fn split_spans_on_real_silences(
     split_count
 }
 
+/// 源上相连的两个旧片段能否合成一段：带动画，或画面 / 音量不同的片段必须各自保留，否则后一段的效果会丢失
+fn can_merge(a: &TimelineItem, b: &TimelineItem) -> bool {
+    a.id == b.id
+        || (a.transform.keyframes.is_empty()
+            && b.transform.keyframes.is_empty()
+            && a.transform == b.transform
+            && a.filters == b.filters
+            && a.volume == b.volume
+            && a.preserve_pitch == b.preserve_pitch
+            && a.audio_detached == b.audio_detached
+            && (a.playback_rate - b.playback_rate).abs() < 0.001)
+}
+
 /// 根据保留词列表与目标最大停顿限制，将连续词合并为平滑的源素材时间区间并写入时间轴 + 同步 C1 字幕
 fn commit_word_sequence_to_timeline(
     tl: &mut Timeline,
@@ -1247,8 +1272,8 @@ fn commit_word_sequence_to_timeline(
         let e_ms = (w.end_ms + cut_pad_ms).min(ceil_ms.max(w.end_ms));
 
         if let Some(last) = spans.last_mut() {
-            let same_asset = last.asset_id == w.asset_id
-                && (last.playback_rate - w.playback_rate).abs() < 0.001;
+            let same_asset = last.asset_id == w.asset_id;
+            let mergeable = can_merge(&last.template, &w.template_item);
 
             // 源上两字之间夹着别的字（即被删掉的字）时绝不能合并，否则删掉的短词会被整段带回成片
             let consecutive_in_source = bounds
@@ -1266,6 +1291,15 @@ fn commit_word_sequence_to_timeline(
                     .unwrap_or(false);
 
                 if !should_compress && s_ms <= last.src_end_ms + 220 {
+                    if !mergeable {
+                        // 声音照常连续，切点留在原来的位置（在两字之间）
+                        let cut_ms = (w.template_item.src_in_frame.max(0) as f64 / tl.fps.max(1) as f64 * 1000.0).round() as u64;
+                        let cut_ms = cut_ms.clamp(last.last_word_end_ms.min(w.start_ms), w.start_ms);
+                        last.src_end_ms = cut_ms.max(last.src_start_ms + 40);
+                        let start_ms = last.src_end_ms;
+                        spans.push(PlannedSpan::for_word(w, start_ms, e_ms, idx));
+                        continue;
+                    }
                     // 源时间自然连续且无需压停顿：直接合并为一段，避免不必要切分
                     last.src_end_ms = last.src_end_ms.max(e_ms);
                     last.last_word_end_ms = last.last_word_end_ms.max(w.end_ms);
@@ -1289,7 +1323,7 @@ fn commit_word_sequence_to_timeline(
                         .saturating_sub(cap - half)
                         .max(last.src_end_ms)
                         .max(floor_ms.min(w.start_ms));
-                    if s_ms <= last.src_end_ms + 20 {
+                    if mergeable && s_ms <= last.src_end_ms + 20 {
                         last.src_end_ms = last.src_end_ms.max(e_ms);
                         last.last_word_end_ms = last.last_word_end_ms.max(w.end_ms);
                         last.pause_after_ms = None;
@@ -1299,27 +1333,7 @@ fn commit_word_sequence_to_timeline(
             }
         }
 
-        let label_hint = if idx == 0 {
-            w.template_item
-                .label
-                .clone()
-                .unwrap_or_else(|| "口播片段".into())
-        } else {
-            "口播片段".to_string()
-        };
-        spans.push(PlannedSpan {
-            template: w.template_item.clone(),
-            asset_id: w.asset_id.clone(),
-            src_start_ms: s_ms,
-            src_end_ms: e_ms.max(s_ms + 40),
-            first_word_start_ms: w.start_ms,
-            last_word_end_ms: w.end_ms,
-            pause_after_ms: None,
-            speech_start_ms: None,
-            speech_end_ms: None,
-            playback_rate: w.playback_rate,
-            label: label_hint,
-        });
+        spans.push(PlannedSpan::for_word(w, s_ms, e_ms, idx));
     }
 
     write_spans_to_timeline(
@@ -1407,16 +1421,12 @@ fn write_spans_to_timeline(
             }
         }
         prev_src_frames = Some((sp.asset_id.clone(), src_in_frame, src_in_frame + src_frames));
-        let duration_in_frames = ((src_frames as f64) / sp.playback_rate).round().max(1.0) as i64;
 
-        let mut clip = sp.template.clone();
+        // 时长按倍速 / 变速曲线换算，关键帧动画跟随各自的内容
+        let (mut clip, local_start) = clip_ops::slice_source(&sp.template, src_in_frame, src_frames);
         clip.id = format!("clip_{}", uuid::Uuid::new_v4().simple());
-        // 重剪后片段时长 / 位置都变了，原关键帧动画不再适用（静态变换保留）
-        clip.transform.keyframes.clear();
         clip.track_id = track_id.to_string();
         clip.start_frame = cursor_frame;
-        clip.duration_in_frames = duration_in_frames;
-        clip.src_in_frame = src_in_frame;
         clip.fade_in_frames = if idx == 0 { sp.template.fade_in_frames } else { 0 };
         clip.fade_out_frames = if idx + 1 == spans.len() {
             sp.template.fade_out_frames
@@ -1425,33 +1435,10 @@ fn write_spans_to_timeline(
         };
         clip.label = Some(format!("{} #{}", sp.label.split(" #").next().unwrap_or("口播"), idx + 1));
 
-        let frame_ms = |f: i64| ((f as f64) / fps * 1000.0).round().max(0.0) as u64;
-        mapping_by_asset.entry(sp.asset_id.clone()).or_default().push(CaptionSeg::linear(
-            frame_ms(src_in_frame),
-            frame_ms(src_in_frame + src_frames),
-            cursor_frame,
-            sp.playback_rate,
-        ));
+        mapping_by_asset.entry(sp.asset_id.clone()).or_default().push(CaptionSeg::from_clip(&clip, fps));
+        ripple_segs.push(RippleSeg::for_piece(&sp.template, local_start, &clip));
 
-        let src_start_sec = src_in_frame as f64 / fps;
-        if let Some(old) = old_speech_clips.iter().find(|c| {
-            let c_src_start = c.src_in_frame as f64 / fps;
-            let c_src_end = c_src_start + c.duration_in_frames as f64 * c.playback_rate.max(0.05) / fps;
-            c.source_asset_id.as_deref() == Some(sp.asset_id.as_str())
-                && src_start_sec >= c_src_start - 0.001
-                && src_start_sec < c_src_end
-        }) {
-            let rate = old.playback_rate.max(0.05);
-            let old_start = old.start_frame
-                + (((src_start_sec - old.src_in_frame as f64 / fps) / rate) * fps).round() as i64;
-            ripple_segs.push(RippleSeg {
-                old_start,
-                old_end: old_start + duration_in_frames,
-                new_start: cursor_frame,
-            });
-        }
-
-        cursor_frame += duration_in_frames;
+        cursor_frame += clip.duration_in_frames;
         new_clips.push(clip);
     }
 
@@ -2092,9 +2079,8 @@ pub fn refine_timeline_cuts(
     let spans: Vec<PlannedSpan> = clips
         .iter()
         .map(|c| {
-            let rate = c.playback_rate.max(0.05);
             let in_ms = ((c.src_in_frame as f64) / fps * 1000.0).round().max(0.0) as u64;
-            let out_ms = (((c.src_in_frame as f64) + c.duration_in_frames as f64 * rate) / fps * 1000.0).round() as u64;
+            let out_ms = (((c.src_in_frame as f64) + clip_ops::src_length(c)) / fps * 1000.0).round() as u64;
             PlannedSpan {
                 template: c.clone(),
                 asset_id: c.source_asset_id.clone().unwrap_or_default(),
@@ -2105,7 +2091,6 @@ pub fn refine_timeline_cuts(
                 pause_after_ms: None,
                 speech_start_ms: None,
                 speech_end_ms: None,
-                playback_rate: rate,
                 label: c.label.clone().unwrap_or_else(|| "口播片段".into()),
             }
         })
@@ -2440,7 +2425,7 @@ fn check_audio_cut_quality(doc: &ProjectDoc, tl: &Timeline, issues: &mut Vec<Val
             if a.start_frame + a.duration_in_frames != b.start_frame {
                 continue;
             }
-            let a_out_f = a.src_in_frame as f64 + a.duration_in_frames as f64 * a.playback_rate;
+            let a_out_f = a.src_in_frame as f64 + clip_ops::src_length(a);
             let continuous = a.source_asset_id == b.source_asset_id && (a_out_f - b.src_in_frame as f64).abs() < 1.0;
             if continuous {
                 continue;
@@ -2637,7 +2622,7 @@ pub fn validate_active_timeline(doc: &ProjectDoc, tl: &Timeline, store: &Project
                 } else if is_video_track && clip.start_frame == pe {
                     if let Some(pc) = prev_clip {
                         let expected_src =
-                            pc.src_in_frame + ((pc.duration_in_frames as f64) * pc.playback_rate).round() as i64;
+                            pc.src_in_frame + clip_ops::src_length(pc).round() as i64;
                         if (clip.src_in_frame - expected_src).abs() > 3 || clip.source_asset_id != pc.source_asset_id {
                             cut_frames.push(clip.start_frame);
                         }
@@ -2724,17 +2709,18 @@ pub fn validate_active_timeline(doc: &ProjectDoc, tl: &Timeline, store: &Project
         let Some(env) = EnergyEnvelope::load(path) else {
             continue;
         };
-        let rate = clip.playback_rate.max(0.05);
+        let speed = SpeedMap::new(clip);
         let src_start_ms = ((clip.src_in_frame as f64) / fps * 1000.0).round().max(0.0) as u64;
-        let src_end_ms = (((clip.src_in_frame as f64) + clip.duration_in_frames as f64 * rate) / fps * 1000.0).round() as u64;
+        let src_end_ms = (((clip.src_in_frame as f64) + clip_ops::src_length(clip)) / fps * 1000.0).round() as u64;
+        let local_sec = |ms: u64| speed.local_at(ms.saturating_sub(src_start_ms) as f64 / 1000.0 * fps) / fps;
         for (sil_s, sil_e) in env.find_silences(src_start_ms, src_end_ms, 1200) {
-            let rel_sec = ((sil_s.saturating_sub(src_start_ms)) as f64 / 1000.0) / rate;
+            let rel_sec = local_sec(sil_s);
             let tl_sec = (((clip.start_frame as f64) / fps + rel_sec) * 100.0).round() / 100.0;
             if reported_pause_secs.iter().any(|s| (*s - tl_sec).abs() < 0.8) {
                 continue;
             }
             reported_pause_secs.push(tl_sec);
-            let dur_sec = ((sil_e - sil_s) as f64 / 1000.0) / rate;
+            let dur_sec = local_sec(sil_e) - rel_sec;
             issues.push(json!({
                 "severity": "warn",
                 "code": "LONG_SILENCE_IN_CLIP",
@@ -3026,6 +3012,102 @@ mod tests {
         assert!(!text.contains("念错了"));
     }
 
+    /// 每个新片段逐帧核对：播放的源内容与画面缩放都和重剪前同一处内容一致
+    fn assert_animation_follows_content(old: &[TimelineItem], new: &[TimelineItem]) {
+        for c in new {
+            let speed = SpeedMap::new(c);
+            for f in (0..c.duration_in_frames).step_by(3) {
+                let src = c.src_in_frame as f64 + speed.src_offset(f as f64);
+                let Some(o) = old.iter().find(|o| (o.src_in_frame as f64..o.src_in_frame as f64 + clip_ops::src_length(o)).contains(&src)) else {
+                    continue; // 切口余量
+                };
+                let local = SpeedMap::new(o).local_at(src - o.src_in_frame as f64);
+                let (want, got) = (o.transform.at(local as f32).scale_x, c.transform.at(f as f32).scale_x);
+                assert!((want - got).abs() < 0.02, "源 {src:.1} 帧缩放 {want} vs {got}");
+                let (want, got) = (SpeedMap::new(o).rate_at(local), speed.rate_at(f as f64));
+                assert!((want - got).abs() < 0.06, "源 {src:.1} 帧速度 {want} vs {got}");
+            }
+        }
+    }
+
+    fn cut_words(doc: &mut ProjectDoc, store: &ProjectStore, from: &str, to: &str) {
+        let md = build_timeline_script(doc, &doc.timelines[0], store, None, false).unwrap().markdown;
+        assert!(md.contains(from), "{md}");
+        apply_timeline_script(doc, store, &md.replace(from, to), None, false, true, 60, true, false).unwrap();
+    }
+
+    fn speech_clips(doc: &ProjectDoc) -> Vec<TimelineItem> {
+        let mut v: Vec<TimelineItem> = doc.timelines[0].items.iter().filter(|i| i.track_id == "V1").cloned().collect();
+        v.sort_by_key(|i| i.start_frame);
+        v
+    }
+
+    #[test]
+    fn recut_keeps_zoom_animation_and_speed_curve_on_the_same_content() {
+        let (mut doc, store) = seed_demo_project_and_store();
+        let clip = &mut doc.timelines[0].items[0];
+        let source = clip_ops::src_length(clip);
+        clip.transform = opencut_core::apply_zoom_preset(&clip.transform, "slow-zoom-in", 480, 0.5, (0.5, 0.5)).unwrap();
+        *clip = clip_ops::apply_speed_curve(clip, &[(0.0, 1.0), (0.5, 2.0), (1.0, 0.8)]);
+        assert!((clip_ops::src_length(clip) - source).abs() < 4.0);
+        let old = speech_clips(&doc);
+        cut_words(&mut doc, &store, "念错了", "~~念错了~~");
+        let new = speech_clips(&doc);
+        assert!(new.len() >= 2 && new.iter().all(|c| c.transform.keyframes.iter().any(|k| k.prop == "speed")));
+        assert_animation_follows_content(&old, &new);
+        for w in new.windows(2) {
+            assert_eq!(w[0].start_frame + w[0].duration_in_frames, w[1].start_frame);
+        }
+        // 字幕仍与发音对齐：「正式」从源 10.6 秒开始
+        let c = new.iter().find(|c| c.src_in_frame < 318 && c.src_in_frame as f64 + clip_ops::src_length(c) > 318.0).unwrap();
+        let at = c.start_frame + SpeedMap::new(c).local_at(318.0 - c.src_in_frame as f64).round() as i64;
+        let cap = doc.timelines[0].items.iter().find(|i| i.track_id == "C1" && i.start_frame <= at && i.start_frame + i.duration_in_frames > at).unwrap();
+        assert!(cap.text.as_deref().unwrap().contains("正式"), "{cap:?}");
+    }
+
+    #[test]
+    fn recut_does_not_merge_neighbours_with_different_looks() {
+        let (mut doc, store) = seed_demo_project_and_store();
+        // 在「欢迎 / 来到」之间切开，右半段推近
+        let right = opencut_core::edit::split_off(&mut doc.timelines[0].items[0], 45, "right".into());
+        doc.timelines[0].items.push(right);
+        doc.timelines[0].items[1].transform.scale_x = 1.3;
+        doc.timelines[0].items[1].transform.scale_y = 1.3;
+        let old = speech_clips(&doc);
+        cut_words(&mut doc, &store, "念错了", "~~念错了~~");
+        let new = speech_clips(&doc);
+        assert_animation_follows_content(&old, &new);
+        assert_eq!(new[1].src_in_frame, new[0].src_in_frame + new[0].duration_in_frames, "两段声音仍然首尾相接");
+        assert_eq!((new[0].transform.scale_x, new[1].transform.scale_x), (1.0, 1.3));
+    }
+
+    #[test]
+    fn recut_keeps_detached_audio_in_sync_with_its_volume_animation() {
+        let (mut doc, store) = seed_demo_project_and_store();
+        let v = &mut doc.timelines[0].items[0];
+        *v = clip_ops::apply_speed_curve(v, &[(0.0, 1.0), (1.0, 2.0)]);
+        v.audio_detached = true;
+        v.link_group = Some("g".into());
+        let mut a = v.clone();
+        a.id = "audio".into();
+        a.kind = ClipKind::Audio;
+        a.track_id = "A1".into();
+        a.audio_detached = false;
+        clip_ops::set_prop_keyframes(&mut a, "volume", &[(0, 0.2, "linear".into()), (300, 1.0, "linear".into())]).unwrap();
+        doc.timelines[0].items.push(a.clone());
+        cut_words(&mut doc, &store, "念错了", "~~念错了~~");
+        for v in speech_clips(&doc) {
+            let n = doc.timelines[0].items.iter().find(|i| i.kind == ClipKind::Audio && i.link_group == v.link_group).unwrap();
+            assert_eq!((n.start_frame, n.duration_in_frames, n.src_in_frame), (v.start_frame, v.duration_in_frames, v.src_in_frame));
+            for f in (0..n.duration_in_frames).step_by(5) {
+                assert!((SpeedMap::new(n).src_offset(f as f64) - SpeedMap::new(&v).src_offset(f as f64)).abs() < 1e-6, "声画同速");
+                let src = n.src_in_frame as f64 + SpeedMap::new(n).src_offset(f as f64);
+                let want = opencut_core::VolumeEnvelope::new(&a).at(SpeedMap::new(&a).local_at(src - a.src_in_frame as f64) as f32);
+                assert!((opencut_core::VolumeEnvelope::new(n).at(f as f32) - want).abs() < 0.02);
+            }
+        }
+    }
+
     #[test]
     fn apply_script_rejects_fabricated_words() {
         let (mut doc, store) = seed_demo_project_and_store();
@@ -3106,6 +3188,9 @@ mod tests {
         let (mut doc, store) = seed_demo_project_and_store();
         doc.timelines[0].items.push(overlay("broll", "V2", ClipKind::Image, 300, 30, None));
         doc.timelines[0].items.push(overlay("music", "A2", ClipKind::Audio, 0, 480, None));
+        let clip = &mut doc.timelines[0].items[0];
+        clip.transform = opencut_core::apply_zoom_preset(&clip.transform, "slow-zoom-in", 480, 0.5, (0.5, 0.5)).unwrap();
+        let old = speech_clips(&doc);
         let store = Arc::new(store);
         let saved = store.save_project(doc, None).expect("save");
         let (tx, _rx) = tokio::sync::broadcast::channel(4);
@@ -3132,6 +3217,7 @@ mod tests {
 
         let doc = store.load_project(&saved.id).unwrap().unwrap();
         let tl = &doc.timelines[0];
+        assert_animation_follows_content(&old, &speech_clips(&doc));
         let broll = tl.items.iter().find(|i| i.id == "broll").unwrap();
         assert_eq!(broll.start_frame, 300 - 84, "B-Roll 跟随后半段口播前移");
         let music = tl.items.iter().find(|i| i.id == "music").unwrap();

@@ -1680,10 +1680,9 @@ fn dispatch_tool(state: &McpServerState, name: &str, args: &Value) -> Result<Val
                     .ok_or_else(|| "主时间轴上没有可粗剪的音视频片段".to_string())?
             };
 
-            let rate = target_item.playback_rate.max(0.05);
             let clip_src_start = (target_item.src_in_frame as f64) / fps;
             let clip_src_end =
-                clip_src_start + ((target_item.duration_in_frames as f64) * rate) / fps;
+                clip_src_start + opencut_core::clip_ops::src_length(&target_item) / fps;
 
             let keep_ranges: Vec<(f64, f64, Option<String>)> =
                 if let Some(arr) = args["keepRangesSec"].as_array() {
@@ -1823,14 +1822,11 @@ fn dispatch_tool(state: &McpServerState, name: &str, args: &Value) -> Result<Val
                     src_frames = (end_f - src_in).max(1);
                 }
                 prev_src_end_frame = src_in + src_frames;
-                let dur_frames = ((src_frames as f64) / rate).round().max(1.0) as i64;
-                let mut piece = target_item.clone();
+                // 时长按倍速 / 变速曲线换算，关键帧动画跟随各自的内容
+                let (mut piece, local_start) = opencut_core::clip_ops::slice_source(&target_item, src_in, src_frames);
+                let dur_frames = piece.duration_in_frames;
                 piece.id = format!("clip_{}", uuid::Uuid::new_v4().simple());
-                // 重剪后片段时长 / 位置都变了，原关键帧动画不再适用（静态变换保留）
-                piece.transform.keyframes.clear();
                 piece.start_frame = cursor_frame;
-                piece.duration_in_frames = dur_frames;
-                piece.src_in_frame = src_in;
                 piece.fade_in_frames = if idx == 0 { target_item.fade_in_frames } else { 0 };
                 piece.fade_out_frames = if idx + 1 == keep_ranges.len() {
                     target_item.fade_out_frames
@@ -1842,19 +1838,8 @@ fn dispatch_tool(state: &McpServerState, name: &str, args: &Value) -> Result<Val
                         .clone()
                         .unwrap_or_else(|| format!("{base_label} #{}", idx + 1)),
                 );
-                caption_mapping.push(CaptionSeg::linear(
-                    ((src_in as f64) / fps * 1000.0).round() as u64,
-                    (((src_in + src_frames) as f64) / fps * 1000.0).round() as u64,
-                    cursor_frame,
-                    rate,
-                ));
-                let old_start = target_item.start_frame
-                    + (((src_in as f64 / fps - clip_src_start) / rate) * fps).round() as i64;
-                ripple_segs.push(RippleSeg {
-                    old_start,
-                    old_end: old_start + dur_frames,
-                    new_start: cursor_frame,
-                });
+                caption_mapping.push(CaptionSeg::from_clip(&piece, fps));
+                ripple_segs.push(RippleSeg::for_piece(&target_item, local_start, &piece));
                 cursor_frame += dur_frames;
                 new_clips.push(piece);
             }
@@ -2227,12 +2212,7 @@ fn dispatch_tool(state: &McpServerState, name: &str, args: &Value) -> Result<Val
             let mut mapping = std::collections::HashMap::new();
             mapping.insert(
                 asset.id.clone(),
-                vec![CaptionSeg::linear(
-                    ((src_in as f64) / fps * 1000.0).round() as u64,
-                    (((src_in + src_frames) as f64) / fps * 1000.0).round() as u64,
-                    0_i64,
-                    1.0_f64,
-                )],
+                vec![CaptionSeg::from_clip(&tl.items[0], fps)],
             );
             let captions = rebuild_synced_captions(&mut tl, &state.store, &mapping);
             let tl_id = tl.id.clone();
@@ -2817,7 +2797,7 @@ fn dispatch_tool(state: &McpServerState, name: &str, args: &Value) -> Result<Val
                 let mut prev: Option<&TimelineItem> = None;
                 for c in clips {
                     if let Some(p) = prev {
-                        let p_out = p.src_in_frame as f64 + p.duration_in_frames as f64 * p.playback_rate;
+                        let p_out = p.src_in_frame as f64 + opencut_core::clip_ops::src_length(p);
                         let continuous = p.source_asset_id == c.source_asset_id
                             && p.start_frame + p.duration_in_frames == c.start_frame
                             && (p_out - c.src_in_frame as f64).abs() < 1.0;

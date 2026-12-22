@@ -13,6 +13,19 @@ pub struct RippleSeg {
     pub new_start: i64,
 }
 
+impl RippleSeg {
+    /// 新片段 `piece` 取自旧片段 `old` 的第 `local_start` 帧起（切口余量可能略早于旧片段开头，不占用前面的内容）
+    pub fn for_piece(old: &TimelineItem, local_start: i64, piece: &TimelineItem) -> Self {
+        let lead = (-local_start).clamp(0, piece.duration_in_frames - 1);
+        let old_start = old.start_frame + local_start + lead;
+        Self {
+            old_start,
+            old_end: old_start + piece.duration_in_frames - lead,
+            new_start: piece.start_frame + lead,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct RippleMap {
     segs: Vec<RippleSeg>,

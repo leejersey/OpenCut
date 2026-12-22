@@ -515,6 +515,14 @@ impl Timeline {
             a.volume = volume;
             a.audio_detached = false;
             a.transform = ClipTransform::default();
+            // 变速曲线必须与画面一致；音量与音量动画取自原来对应这段内容的音频
+            a.transform.keyframes = v.transform.keyframes.iter().filter(|k| k.prop == "speed").cloned().collect();
+            let src_frames = (src_end(v) - v.src_in_frame).max(1);
+            if let Some(old) = before.and_then(|b| old_linked_audio(b, main_track, v, src_frames)) {
+                a.volume = old.volume;
+                let (part, _) = crate::clip_ops::slice_source(old, v.src_in_frame, src_frames);
+                a.transform.keyframes.extend(part.transform.keyframes.into_iter().filter(|k| k.prop == "volume"));
+            }
             a.filters = ClipFilters::default();
             rebuilt.push(a);
         }
@@ -541,13 +549,14 @@ impl Timeline {
             }
             for (id, head, tail) in adjust {
                 if let Some(a) = rebuilt.iter_mut().find(|a| a.id == id) {
-                    let rate = a.playback_rate.max(0.05);
-                    let new_src_in = a.src_in_frame as f64 + head as f64 * rate;
+                    let new_src_in = a.src_in_frame as f64 + SpeedMap::new(a).src_offset(head as f64);
                     let new_dur = a.duration_in_frames - head + tail;
                     if new_src_in >= 0.0 && new_dur >= 1 && a.start_frame + head >= 0 {
                         a.start_frame += head;
                         a.src_in_frame = new_src_in.round() as i64;
                         a.duration_in_frames = new_dur;
+                        a.transform.keyframes =
+                            crate::keyframes::window_keyframes(&a.transform.keyframes, head, head + new_dur);
                     }
                 }
             }
@@ -806,7 +815,22 @@ pub struct TimelineTransaction {
 
 
 fn src_end(i: &TimelineItem) -> i64 {
-    (i.src_in_frame as f64 + i.duration_in_frames as f64 * i.playback_rate.max(0.05)).round() as i64
+    (i.src_in_frame as f64 + crate::clip_ops::src_length(i)).round() as i64
+}
+
+/// 改写前时间轴上，与新片段 `v` 播放同一段内容的主轨视频所关联的音频
+fn old_linked_audio<'a>(before: &'a Timeline, main_track: &str, v: &TimelineItem, src_frames: i64) -> Option<&'a TimelineItem> {
+    let mid = v.src_in_frame + src_frames / 2;
+    let old = before.items.iter().find(|i| {
+        i.track_id == main_track
+            && i.kind == ClipKind::Video
+            && i.audio_detached
+            && i.source_asset_id == v.source_asset_id
+            && i.src_in_frame <= mid
+            && src_end(i) > mid
+    })?;
+    let group = old.link_group.as_ref()?;
+    before.items.iter().find(|a| a.kind == ClipKind::Audio && a.link_group.as_ref() == Some(group))
 }
 
 struct JlBoundary {

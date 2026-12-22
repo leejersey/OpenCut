@@ -15,19 +15,14 @@ pub struct CaptionSeg {
     pub start_ms: u64,
     pub end_ms: u64,
     pub dst_frame: i64,
-    pub rate: f64,
-    /// 带变速曲线的片段：按曲线换算片段内位置
-    curve: Option<TimelineItem>,
+    /// 源时间 ↔ 片段内位置（倍速 / 变速曲线）
+    map: SpeedMap,
 }
 
 pub type CaptionMapping = HashMap<String, Vec<CaptionSeg>>;
 
 impl CaptionSeg {
-    pub fn linear(start_ms: u64, end_ms: u64, dst_frame: i64, rate: f64) -> Self {
-        Self { start_ms, end_ms, dst_frame, rate, curve: None }
-    }
-
-    fn from_clip(clip: &TimelineItem, fps: f64) -> Self {
+    pub fn from_clip(clip: &TimelineItem, fps: f64) -> Self {
         let map = SpeedMap::new(clip);
         let ms = |src_frame: f64| (src_frame / fps * 1000.0).round().max(0.0) as u64;
         let src = clip.src_in_frame as f64;
@@ -35,31 +30,14 @@ impl CaptionSeg {
             start_ms: ms(src),
             end_ms: ms(src + map.src_offset(clip.duration_in_frames as f64)),
             dst_frame: clip.start_frame,
-            rate: clip.playback_rate.max(0.05),
-            curve: map.is_variable().then(|| clip.clone()),
+            map,
         }
     }
 
     /// 源时间（毫秒）→ 时间轴帧
     pub fn frame_at(&self, ms: u64, fps: f64) -> i64 {
         let src_frames = ms.saturating_sub(self.start_ms) as f64 / 1000.0 * fps;
-        let local = match &self.curve {
-            None => src_frames / self.rate,
-            Some(clip) => {
-                // 源偏移随片段内时间单调递增：二分求反函数
-                let map = SpeedMap::new(clip);
-                let (mut lo, mut hi) = (0.0, clip.duration_in_frames as f64);
-                for _ in 0..40 {
-                    let mid = (lo + hi) / 2.0;
-                    if map.src_offset(mid) < src_frames {
-                        lo = mid;
-                    } else {
-                        hi = mid;
-                    }
-                }
-                lo
-            }
-        };
+        let local = self.map.local_at(src_frames);
         self.dst_frame + local.round() as i64
     }
 }

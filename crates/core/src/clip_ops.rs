@@ -3,6 +3,7 @@
 
 use crate::edit::{partner_ids, split_off};
 use crate::keyframes::eval_prop;
+use crate::keyframes::window_keyframes;
 use crate::{ClipKind, ReversedFrom, SpeedMap, Timeline, TimelineItem, TrackKind, TransformKeyframe};
 use std::collections::HashSet;
 
@@ -77,6 +78,26 @@ pub fn ripple_after(tl: &mut Timeline, track_id: &str, at: i64, delta: i64, skip
 /// 片段覆盖的源长度（源帧，计入变速曲线）
 pub fn src_length(item: &TimelineItem) -> f64 {
     SpeedMap::new(item).src_offset(item.duration_in_frames as f64)
+}
+
+/// 从片段中取出源区间 [src_in, src_in + src_frames)（源帧，可略超出原片段）作为新片段，
+/// 时长按倍速 / 变速曲线换算，关键帧跟随内容。返回新片段（ID / 位置 / 淡变由调用方设置）
+/// 与它在原片段内的起点帧
+pub fn slice_source(item: &TimelineItem, src_in: i64, src_frames: i64) -> (TimelineItem, i64) {
+    let map = SpeedMap::new(item);
+    let from = map.local_at((src_in - item.src_in_frame) as f64);
+    let to = map.local_at((src_in + src_frames - item.src_in_frame) as f64);
+    let start = js_round(from);
+    let mut out = item.clone();
+    out.src_in_frame = src_in;
+    // 先多取几帧，再按新片段自己的曲线求准确时长（起点取整会让曲线错开不到一帧）
+    let probe = (to - from).ceil() as i64 + 3;
+    out.duration_in_frames = probe.max(1);
+    out.transform.keyframes = window_keyframes(&item.transform.keyframes, start, start + probe);
+    let duration = js_round(SpeedMap::new(&out).local_at(src_frames as f64)).max(1);
+    out.duration_in_frames = duration;
+    out.transform.keyframes = window_keyframes(&item.transform.keyframes, start, start + duration);
+    (out, start)
 }
 
 /// 换成新时长：速度关键帧替换为 `speed`，其余关键帧按新旧时长等比例伸缩

@@ -152,7 +152,7 @@ pub fn structural_checks(doc: &ProjectDoc, tl: &Timeline, issues: &mut Vec<Value
                     // 复合片段的入点 / 时长以父时间轴的帧计，换算到子时间轴帧率再比较
                     let ratio = sub.fps.max(1) as f64 / tl.fps.max(1) as f64;
                     let from = item.src_in_frame as f64 * ratio;
-                    let to = from + item.duration_in_frames as f64 * item.playback_rate.max(0.05) * ratio;
+                    let to = from + opencut_core::clip_ops::src_length(item) * ratio;
                     let has = sub.items.iter().any(|i| !i.disabled && (i.start_frame as f64) < to && ((i.start_frame + i.duration_in_frames) as f64) > from);
                     if !has {
                         issues.push(issue("warn", "COMPOUND_EMPTY", Some(item), item.start_frame, fps, format!("复合片段「{}」在当前范围内没有内容，会显示为空白", label(item))));
