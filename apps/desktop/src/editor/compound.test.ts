@@ -157,8 +157,8 @@ test("breadcrumb path and playhead mapping in and out of a compound", async () =
   assert.deepEqual(compoundPath(doc, "sub1").map((p) => p.id), [tl.id, "sub1"]);
   assert.deepEqual(compoundPath(doc, tl.id).map((p) => p.id), [tl.id]);
   // 外层第 100 帧 = 复合片段内第 10 帧 = 子时间轴第 40 帧
-  assert.equal(frameInsideCompound(c, 100), 40);
-  assert.equal(frameInsideCompound(c, 0), 30, "播放头在片段前面时取入点");
+  assert.equal(frameInsideCompound(doc, c, 100), 40);
+  assert.equal(frameInsideCompound(doc, c, 0), 30, "播放头在片段前面时取入点");
   assert.equal(frameInAncestor(doc, "sub1", tl.id, 40), 100);
   assert.equal(frameInAncestor(doc, "sub1", tl.id, 5000), 209, "超出范围时停在片段末尾");
 });

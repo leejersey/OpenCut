@@ -20,7 +20,7 @@ pub fn partner_ids(tl: &Timeline, item: &TimelineItem) -> Vec<String> {
 
 /// 在片段内 `offset` 帧处切开（同 split_clip），返回右半段
 pub fn split_off(item: &mut TimelineItem, offset: i64, right_id: String) -> TimelineItem {
-    let right_src_in = if matches!(item.kind, ClipKind::Video | ClipKind::Audio) {
+    let right_src_in = if item.kind.has_source_time() {
         item.src_in_frame + js_round(SpeedMap::new(item).src_offset(offset as f64))
     } else {
         item.src_in_frame
@@ -239,7 +239,7 @@ pub fn trim_left(tl: &mut Timeline, item_id: &str, new_start: f64, solo: bool) -
     let mut clamped = want;
     for g in &group {
         let end = g.start_frame + g.duration_in_frames;
-        let min_by_src = if matches!(g.kind, ClipKind::Video | ClipKind::Audio) {
+        let min_by_src = if g.kind.has_source_time() {
             g.start_frame - (g.src_in_frame as f64 / SpeedMap::new(g).rate_at(0.0).max(0.05)).floor() as i64
         } else {
             0
@@ -254,7 +254,7 @@ pub fn trim_left(tl: &mut Timeline, item_id: &str, new_start: f64, solo: bool) -
     let ids: HashSet<String> = group.iter().map(|g| g.id.clone()).collect();
     for g in tl.items.iter_mut().filter(|g| ids.contains(&g.id)) {
         let dur = g.duration_in_frames - delta;
-        if matches!(g.kind, ClipKind::Video | ClipKind::Audio) {
+        if g.kind.has_source_time() {
             g.src_in_frame = js_round(g.src_in_frame as f64 + SpeedMap::new(g).src_offset(delta as f64)).max(0);
         }
         g.transform.shift_keyframes(delta);
@@ -318,7 +318,7 @@ pub fn trim_to_playhead(tl: &mut Timeline, frame: f64, left_side: bool, ripple: 
     if left_side {
         let delta = cut - target.start_frame;
         let dur = target.duration_in_frames - delta;
-        let src_in = if matches!(target.kind, ClipKind::Video | ClipKind::Audio) {
+        let src_in = if target.kind.has_source_time() {
             target.src_in_frame + js_round(SpeedMap::new(&target).src_offset(delta as f64))
         } else {
             target.src_in_frame
@@ -351,4 +351,39 @@ pub fn trim_to_playhead(tl: &mut Timeline, frame: f64, left_side: bool, ripple: 
         }
     }
     Some(target.id)
+}
+
+// ───────────────────────── 帧率换算 ─────────────────────────
+
+/// 切换时间轴帧率：物理时间不变，所有以帧计的量（片段、入点、关键帧、淡入淡出、转场、标记、倒放来源）按比例换算。
+/// 片段按「起点 / 终点」分别取整，首尾相接的片段换算后仍然相接。复合片段的子时间轴保持自己的帧率，展开时再换算
+pub fn convert_fps(tl: &mut Timeline, fps: u32) {
+    let fps = fps.max(1);
+    if tl.fps == fps {
+        return;
+    }
+    let ratio = fps as f64 / tl.fps.max(1) as f64;
+    let scale = |f: i64| js_round(f as f64 * ratio);
+    tl.fps = fps;
+    for i in tl.items.iter_mut() {
+        let end = scale(i.start_frame + i.duration_in_frames);
+        i.start_frame = scale(i.start_frame);
+        i.duration_in_frames = (end - i.start_frame).max(1);
+        i.src_in_frame = scale(i.src_in_frame);
+        i.fade_in_frames = scale(i.fade_in_frames).min(i.duration_in_frames);
+        i.fade_out_frames = scale(i.fade_out_frames).min(i.duration_in_frames);
+        for k in i.transform.keyframes.iter_mut() {
+            k.frame = scale(k.frame);
+        }
+        if let Some(r) = i.reversed_from.as_mut() {
+            r.src_in_frame = scale(r.src_in_frame);
+            r.src_length_frames *= ratio;
+        }
+    }
+    for t in tl.transitions.iter_mut() {
+        t.duration_in_frames = scale(t.duration_in_frames).max(1);
+    }
+    for m in tl.markers.iter_mut() {
+        m.from_frame = scale(m.from_frame);
+    }
 }

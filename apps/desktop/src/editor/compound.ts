@@ -49,13 +49,13 @@ function subTimelines(doc: ProjectDoc, rootId: string | null | undefined, depth 
 }
 
 /** 单个复合片段的展开结果缓存：复合片段本身、它的子时间轴、父轨道状态与画布尺寸都没变时直接复用 */
-const pieceCache = new WeakMap<TimelineItem, { deps: Timeline[]; parent: unknown; w: number; h: number; piece: FlatPiece }>();
+const pieceCache = new WeakMap<TimelineItem, { deps: Timeline[]; parent: unknown; w: number; h: number; fps: number; piece: FlatPiece }>();
 
 function flattenPiece(doc: ProjectDoc, tl: Timeline, c: TimelineItem): FlatPiece {
   const deps = subTimelines(doc, c.sourceAssetId);
   const parent = tl.tracks[c.trackId];
   const hit = pieceCache.get(c);
-  if (hit && hit.parent === parent && hit.w === tl.width && hit.h === tl.height && hit.deps.length === deps.length && hit.deps.every((d, k) => d === deps[k])) {
+  if (hit && hit.parent === parent && hit.w === tl.width && hit.h === tl.height && hit.fps === tl.fps && hit.deps.length === deps.length && hit.deps.every((d, k) => d === deps[k])) {
     return hit.piece;
   }
   // 只把这一个复合片段及其子时间轴交给引擎展开（规则在 Rust opencut-core::compound）
@@ -67,7 +67,7 @@ function flattenPiece(doc: ProjectDoc, tl: Timeline, c: TimelineItem): FlatPiece
     items: flat.items.filter((i) => i.id !== c.id),
     transitions: flat.transitions ?? [],
   };
-  pieceCache.set(c, { deps, parent, w: tl.width, h: tl.height, piece });
+  pieceCache.set(c, { deps, parent, w: tl.width, h: tl.height, fps: tl.fps, piece });
   return piece;
 }
 
@@ -157,9 +157,16 @@ export function compoundPath(doc: ProjectDoc, timelineId: string): Array<{ id: s
 }
 
 /** 进入复合片段编辑：外层播放头 → 子时间轴帧（播放头不在片段上时取最近端点） */
-export function frameInsideCompound(c: TimelineItem, outerFrame: number): number {
+export function frameInsideCompound(doc: ProjectDoc, c: TimelineItem, outerFrame: number): number {
   const local = Math.max(0, Math.min(c.durationInFrames - 1, outerFrame - c.startFrame));
-  return Math.round(c.srcInFrame + local * Math.max(0.05, c.playbackRate));
+  return Math.round((c.srcInFrame + local * Math.max(0.05, c.playbackRate)) * fpsRatio(doc, c));
+}
+
+/** 子时间轴帧率 / 所在时间轴帧率（复合片段的入点与时长以所在时间轴的帧计，两者帧率可以不同） */
+function fpsRatio(doc: ProjectDoc, c: TimelineItem): number {
+  const parent = doc.timelines.find((t) => t.items.some((i) => i.id === c.id));
+  const sub = doc.timelines.find((t) => t.id === c.sourceAssetId);
+  return parent && sub ? Math.max(1, sub.fps) / Math.max(1, parent.fps) : 1;
 }
 
 /** 返回上层：子时间轴帧沿父链映射到目标时间轴（找不到父链时返回 null） */
@@ -170,7 +177,7 @@ export function frameInAncestor(doc: ProjectDoc, fromTimelineId: string, toTimel
     const parent = compoundParent(doc, id);
     if (!parent || depth > MAX_COMPOUND_DEPTH) return null;
     const c = parent.item;
-    const local = Math.max(0, Math.min(c.durationInFrames - 1, (f - c.srcInFrame) / Math.max(0.05, c.playbackRate)));
+    const local = Math.max(0, Math.min(c.durationInFrames - 1, (f / fpsRatio(doc, c) - c.srcInFrame) / Math.max(0.05, c.playbackRate)));
     f = Math.round(c.startFrame + local);
     id = parent.timeline.id;
   }

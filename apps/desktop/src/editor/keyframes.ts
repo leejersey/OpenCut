@@ -94,46 +94,6 @@ export function evalTransform(t: ClipTransform, local: number): ClipTransform {
   return out;
 }
 
-/** 在片段内 `at` 帧拆分：两侧在拆分点补当前值关键帧，保证画面连续 */
-export function splitTransform(t: ClipTransform, at: number): [ClipTransform, ClipTransform] {
-  const keys = t.keyframes ?? [];
-  if (keys.length === 0) return [t, t];
-  const left: TransformKeyframe[] = [];
-  const right: TransformKeyframe[] = [];
-  for (const prop of KEYFRAME_PROPS) {
-    const v = evalProp(keys, prop, at);
-    if (v === null) continue;
-    const own = keys.filter((k) => k.prop === prop);
-    const easing = own.filter((k) => k.frame <= at).sort((a, b) => b.frame - a.frame)[0]?.easing ?? "ease";
-    for (const k of own) {
-      if (k.frame < at) left.push(k);
-      else if (k.frame > at) right.push({ ...k, frame: k.frame - at });
-    }
-    if (prop === "speed") {
-      // 速度曲线：切点所在段按原曲线每 4 帧采样成线性关键帧，保持形状与积分（源内容不重不漏）
-      const prev = own.filter((k) => k.frame < at).reduce((m, k) => Math.max(m, k.frame), -Infinity);
-      const next = own.filter((k) => k.frame > at).reduce((m, k) => Math.min(m, k.frame), Infinity);
-      const lastLeft = left.filter((k) => k.prop === prop).sort((a, b) => b.frame - a.frame)[0];
-      if (lastLeft && lastLeft.easing !== "hold") lastLeft.easing = "linear";
-      if (Number.isFinite(prev)) {
-        for (let f = prev + 4; f < at; f += 4) left.push({ frame: f, prop, value: evalProp(keys, prop, f) ?? v, easing: "linear" });
-      }
-      if (Number.isFinite(next)) {
-        for (let f = at + 4; f < next; f += 4) right.push({ frame: f - at, prop, value: evalProp(keys, prop, f) ?? v, easing: "linear" });
-      }
-      left.push({ frame: at, prop, value: v, easing: "linear" });
-      right.push({ frame: 0, prop, value: v, easing: Number.isFinite(next) ? "linear" : easing });
-      continue;
-    }
-    left.push({ frame: at, prop, value: v, easing });
-    right.push({ frame: 0, prop, value: v, easing });
-  }
-  return [
-    { ...t, keyframes: left },
-    { ...t, keyframes: right },
-  ];
-}
-
 /** 片段开头被裁掉 delta 帧时，关键帧跟随内容平移 */
 export function shiftTransform(t: ClipTransform, delta: number): ClipTransform {
   if (!t.keyframes?.length || delta === 0) return t;

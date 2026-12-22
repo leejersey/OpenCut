@@ -2356,7 +2356,7 @@ export function App() {
           onEnterCompound={(itemId) => {
             const c = timeline.items.find((i) => i.id === itemId);
             if (!c?.sourceAssetId || !doc.timelines.some((t) => t.id === c.sourceAssetId)) return;
-            const inner = frameInsideCompound(c, playheadFrameRef.current);
+            const inner = frameInsideCompound(doc, c, playheadFrameRef.current);
             dispatch({ type: "tl.switch", timelineId: c.sourceAssetId });
             setPlayheadFrame(inner);
           }}

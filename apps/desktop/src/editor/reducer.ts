@@ -27,9 +27,8 @@ import {
   engineTrimRight,
   engineTrimToPlayhead,
 } from "./engine.ts";
-import { srcOffset } from "./speedCurve.ts";
-import { partnersOf, regroupRightHalves, relinkPasted, unlinkItems } from "./linked.ts";
-import { applyZoomPreset, planJumpCutZoom, splitTransform, ZOOM_PRESETS } from "./keyframes.ts";
+import { partnersOf, relinkPasted, unlinkItems } from "./linked.ts";
+import { applyZoomPreset, planJumpCutZoom, ZOOM_PRESETS } from "./keyframes.ts";
 import { findNextAdjacent } from "./transitions.ts";
 
 export type AtomicAction =
@@ -204,6 +203,8 @@ function nextTrackId(tl: Timeline, kind: TrackKind): string {
 export function projectReduce(doc: ProjectDoc, action: AtomicAction): ProjectDoc {
   const next = reduceAction(doc, action);
   if (next === doc || !MUTATING_ACTION_TYPES.has(action.type)) return next;
+  // 切换帧率只是换算单位，内容与先后顺序不变；磁吸按帧比较前后位置，会把已换算过的标记再移动一次
+  if (action.type === "tl.setFps") return next;
   // 主轨磁吸：编辑后主轨首尾相接，其他轨道跟随主轨内容
   const prevTl = getActiveTimeline(doc);
   const nextTl = getActiveTimeline(next);
@@ -461,71 +462,17 @@ function reduceAction(doc: ProjectDoc, action: AtomicAction): ProjectDoc {
           targets = hit ? [hit] : [];
         }
 
-        if (targets.length === 0) return tl;
-        // 关联片段一起分割
-        for (const t of targets.slice()) {
-          for (const p of partnersOf(tl, t)) {
-            if (
-              !targets.some((x) => x.id === p.id) &&
-              !tl.tracks[p.trackId]?.locked &&
-              cutFrame > p.startFrame &&
-              cutFrame < p.startFrame + p.durationInFrames
-            ) {
-              targets.push(p);
-            }
-          }
+        // 每个目标都交给剪辑引擎分割（与剃刀、AI 的 split_clip 同一份实现）；关联片段由引擎一起切，已切过的跳过
+        let next = tl;
+        for (const t of targets) {
+          const cur = next.items.find((i) => i.id === t.id);
+          if (!cur || cutFrame >= cur.startFrame + cur.durationInFrames) continue;
+          next = engineSplit(next, t.id, cutFrame, `clip_${crypto.randomUUID().replace(/-/g, "")}`);
         }
-        const targetIds = new Set(targets.map((t) => t.id));
-        const nextItems: TimelineItem[] = [];
-        const newSelected: string[] = [];
-        const rightIdOf = new Map<string, string>();
-
-        for (const item of tl.items) {
-          if (!targetIds.has(item.id)) {
-            nextItems.push(item);
-            continue;
-          }
-          const offset = cutFrame - item.startFrame;
-          const rightDuration = item.durationInFrames - offset;
-          const rightId = `clip_${crypto.randomUUID().replace(/-/g, "")}`;
-          const rightSrcIn =
-            item.kind === "video" || item.kind === "audio"
-              ? item.srcInFrame + Math.round(srcOffset(item, offset))
-              : item.srcInFrame;
-
-          const [leftTransform, rightTransform] = splitTransform(item.transform, offset);
-          rightIdOf.set(item.id, rightId);
-          nextItems.push(
-            {
-              ...item,
-              transform: leftTransform,
-              durationInFrames: offset,
-              fadeInFrames: Math.min(item.fadeInFrames, offset),
-              fadeOutFrames: 0,
-            },
-            {
-              ...item,
-              transform: rightTransform,
-              id: rightId,
-              startFrame: cutFrame,
-              durationInFrames: rightDuration,
-              srcInFrame: rightSrcIn,
-              fadeInFrames: 0,
-              fadeOutFrames: Math.min(item.fadeOutFrames, rightDuration),
-            }
-          );
-          newSelected.push(rightId);
-        }
-        const leftGroupOf = new Map(targets.map((t) => [t.id, t.linkGroup]));
-        return {
-          ...tl,
-          items: regroupRightHalves(nextItems, rightIdOf, leftGroupOf),
-          transitions: (tl.transitions ?? []).map((t) =>
-            rightIdOf.has(t.outgoingItemId) ? { ...t, outgoingItemId: rightIdOf.get(t.outgoingItemId)! } : t
-          ),
-          selectedIds: newSelected,
-          selectedId: newSelected[0] ?? null,
-        };
+        if (next === tl) return tl;
+        const before = new Set(tl.items.map((i) => i.id));
+        const rights = next.items.filter((i) => !before.has(i.id)).map((i) => i.id);
+        return { ...next, selectedIds: rights, selectedId: rights[0] ?? null };
       });
 
     case "item.trimToPlayheadLeft":
@@ -840,23 +787,8 @@ function reduceAction(doc: ProjectDoc, action: AtomicAction): ProjectDoc {
       const nextFps = Math.max(12, Math.min(120, Math.round(action.fps)));
       return updateActiveTimeline(doc, (tl) => {
         if (tl.fps === nextFps) return tl;
-        const ratio = nextFps / Math.max(1, tl.fps);
-        return {
-          ...tl,
-          fps: nextFps,
-          items: tl.items.map((item) => ({
-            ...item,
-            startFrame: Math.max(0, Math.round(item.startFrame * ratio)),
-            durationInFrames: Math.max(1, Math.round(item.durationInFrames * ratio)),
-            srcInFrame: Math.max(0, Math.round(item.srcInFrame * ratio)),
-            fadeInFrames: Math.max(0, Math.round(item.fadeInFrames * ratio)),
-            fadeOutFrames: Math.max(0, Math.round(item.fadeOutFrames * ratio)),
-          })),
-          markers: tl.markers.map((mk) => ({
-            ...mk,
-            fromFrame: Math.max(0, Math.round(mk.fromFrame * ratio)),
-          })),
-        };
+        // 所有以帧计的量（片段、入点、关键帧、转场、标记…）由剪辑引擎按物理时间换算
+        return { ...engineEdit("convertFps", tl, { fps: nextFps }), fps: nextFps };
       });
     }
   }

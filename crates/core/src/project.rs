@@ -270,6 +270,14 @@ pub enum ClipKind {
     Sequence,
 }
 
+impl ClipKind {
+    /// `src_in_frame` 是否表示「从源的第几帧开始播」：视频 / 音频对应素材，复合片段对应子时间轴。
+    /// 分割、修剪、滚动编辑等移动入点的操作都要按它换算源时间；图片 / 文字 / 纯色没有源时间
+    pub fn has_source_time(&self) -> bool {
+        matches!(self, ClipKind::Video | ClipKind::Audio | ClipKind::Sequence)
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct ClipTransform {
@@ -655,7 +663,7 @@ impl Timeline {
         if delta == 0 {
             return 0;
         }
-        let media = |i: &TimelineItem| matches!(i.kind, ClipKind::Video | ClipKind::Audio);
+        let media = |i: &TimelineItem| i.kind.has_source_time();
         let left_rate = SpeedMap::new(left).rate_at((left.duration_in_frames - 1) as f64).max(0.05);
         let right_rate = SpeedMap::new(right).rate_at(0.0).max(0.05);
         if delta > 0 {
@@ -701,7 +709,7 @@ impl Timeline {
             } else if i.id == right.id {
                 i.start_frame += shift;
                 i.duration_in_frames -= shift;
-                if matches!(i.kind, ClipKind::Video | ClipKind::Audio) {
+                if i.kind.has_source_time() {
                     i.src_in_frame = right_src_in;
                 }
                 i.fade_in_frames = i.fade_in_frames.min(i.duration_in_frames);

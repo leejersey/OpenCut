@@ -199,7 +199,9 @@ fn flatten_inner(doc: &ProjectDoc, tl: &Timeline, depth: usize) -> Timeline {
             if sub.id == tl.id {
                 continue;
             }
-            let inner = flatten_inner(doc, sub, depth + 1);
+            let mut inner = flatten_inner(doc, sub, depth + 1);
+            // 复合片段的入点 / 时长以父时间轴的帧计：子时间轴帧率不同时先换算到父时间轴
+            crate::edit::convert_fps(&mut inner, tl.fps);
             let rate = c.playback_rate.max(0.05);
             let from = c.src_in_frame;
             let to = c.src_in_frame as f64 + c.duration_in_frames as f64 * rate;
@@ -227,7 +229,7 @@ fn flatten_inner(doc: &ProjectDoc, tl: &Timeline, depth: usize) -> Timeline {
                     }
                     let head = start - i.start_frame;
                     let tail_cut = ((i.start_frame + i.duration_in_frames) as f64) > end;
-                    let media = matches!(i.kind, ClipKind::Video | ClipKind::Audio);
+                    let media = i.kind.has_source_time();
                     let (transform, filters, volume) = compose_item(c, i, cl0, head, rate, duration, w, h);
                     let mut v = i.clone();
                     v.id = format!("{}{VIRTUAL_SEP}{}", c.id, i.id);

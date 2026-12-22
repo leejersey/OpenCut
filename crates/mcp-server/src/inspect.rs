@@ -149,8 +149,10 @@ pub fn structural_checks(doc: &ProjectDoc, tl: &Timeline, issues: &mut Vec<Value
             match doc.timelines.iter().find(|t| Some(&t.id) == item.source_asset_id.as_ref()) {
                 None => issues.push(issue("blocker", "COMPOUND_MISSING", Some(item), item.start_frame, fps, format!("复合片段「{}」的内容丢失，会显示为空白", label(item)))),
                 Some(sub) => {
-                    let from = item.src_in_frame as f64;
-                    let to = from + item.duration_in_frames as f64 * item.playback_rate.max(0.05);
+                    // 复合片段的入点 / 时长以父时间轴的帧计，换算到子时间轴帧率再比较
+                    let ratio = sub.fps.max(1) as f64 / tl.fps.max(1) as f64;
+                    let from = item.src_in_frame as f64 * ratio;
+                    let to = from + item.duration_in_frames as f64 * item.playback_rate.max(0.05) * ratio;
                     let has = sub.items.iter().any(|i| !i.disabled && (i.start_frame as f64) < to && ((i.start_frame + i.duration_in_frames) as f64) > from);
                     if !has {
                         issues.push(issue("warn", "COMPOUND_EMPTY", Some(item), item.start_frame, fps, format!("复合片段「{}」在当前范围内没有内容，会显示为空白", label(item))));

@@ -122,6 +122,8 @@ struct EditInput {
     asset_id: String,
     #[serde(default)]
     still_id: String,
+    #[serde(default)]
+    fps: u32,
 }
 
 #[derive(Deserialize)]
@@ -196,7 +198,8 @@ pub fn call_str(op: &str, input: &str) -> String {
     }
     let result: Result<Patch, String> = (|| match op {
         "split" | "remove" | "rippleDelete" | "move" | "trimLeft" | "trimRight" | "trimToPlayhead" | "roll" | "jlCut"
-        | "detachAudio" | "reattachAudio" | "speedCurve" | "freeze" | "reverse" | "unreverse" => {
+        | "detachAudio" | "reattachAudio" | "speedCurve" | "freeze" | "reverse" | "unreverse"
+        | "convertFps" => {
             use opencut_core::edit;
             let inp: EditInput = serde_json::from_str(input).map_err(|e| format!("输入解析失败: {e}"))?;
             let mut tl = inp.timeline.clone();
@@ -211,6 +214,10 @@ pub fn call_str(op: &str, input: &str) -> String {
                 "roll" => json!(tl.roll_cut(&inp.left_id, &inp.right_id, inp.delta, inp.left_src_frames)),
                 // 前端语义：滚不动时什么都不做（不报错）
                 "jlCut" => json!(tl.jl_cut(&inp.item_id, inp.mode == "J", inp.frames, inp.left_src_frames).unwrap_or(0)),
+                "convertFps" => {
+                    edit::convert_fps(&mut tl, inp.fps);
+                    json!(tl.fps)
+                }
                 "detachAudio" => json!(tl.detach_audio(&inp.item_ids)),
                 "speedCurve" => json!(opencut_core::clip_ops::set_speed_curve(&mut tl, &inp.item_id, inp.curve.as_deref())),
                 "freeze" => json!(opencut_core::clip_ops::freeze_frame(
