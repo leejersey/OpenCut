@@ -229,6 +229,8 @@ pub struct GpuCompositor {
     decoder_clock: u64,
     /// 片段画面取不到时的记录（素材缺失 / 解码失败）：预览照常跳过该层，导出据此报错而不是静默缺画面
     decode_failures: Vec<String>,
+    /// 每个文件画面流自身的时长（探测一次后缓存）：判断「文件提前结束」时用它，而不是整个文件的时长
+    video_durations: HashMap<String, Option<f64>>,
     gpu_pool: RefCell<GpuResourcePool>,
     /// 按路径缓存已上传的 3D LUT；解析失败记为 None，不反复重试
     lut_cache: RefCell<HashMap<String, Option<wgpu::TextureView>>>,
@@ -470,6 +472,7 @@ impl GpuCompositor {
             frame_cache: FrameLruCache::new(FRAME_CACHE_CAPACITY),
             decoders: HashMap::new(),
             decode_failures: Vec::new(),
+            video_durations: HashMap::new(),
             decoder_clock: 0,
             gpu_pool: RefCell::new(GpuResourcePool::default()),
             lut_cache: RefCell::new(HashMap::new()),
@@ -1019,11 +1022,15 @@ impl GpuCompositor {
                     // 按片段 ID 建会话：同一素材的画中画 / 多段并存时互不抢占解码位置；
                     // 键里带路径：素材切换到剪辑代理（或删掉代理换回原片）时重建会话
                     let decoder_key = format!("{}@{path_str}@{preview_w}x{preview_h}@{grid_fps}", item.id);
-                    match self.stream_frame(&decoder_key, Path::new(path_str), src_sec, preview_w, preview_h, grid_fps, asset.duration_sec) {
+                    let video_duration = *self
+                        .video_durations
+                        .entry(path_str.to_string())
+                        .or_insert_with(|| opencut_media_io::probe_media_file(Path::new(path_str)).ok().and_then(|p| p.video_duration_sec));
+                    match self.stream_frame(&decoder_key, Path::new(path_str), src_sec, preview_w, preview_h, grid_fps, video_duration) {
                         Ok(f) => f,
                         Err(e) => {
                             // 素材最后一两帧取不到（时长取整误差）不算错误
-                            let near_end = asset.duration_sec.is_some_and(|d| src_sec >= d - 2.0 / grid_fps);
+                            let near_end = video_duration.or(asset.duration_sec).is_some_and(|d| src_sec >= d - 2.0 / grid_fps);
                             if in_clip && !near_end {
                                 self.record_decode_failure(format!(
                                     "视频「{}」在源素材 {:.2}s 处解码失败：{e}",

@@ -48,6 +48,24 @@ pub struct MediaProbeInfo {
     pub has_audio: bool,
     pub video_codec: Option<String>,
     pub audio_codec: Option<String>,
+    /// 画面流 / 声音流各自的时长（两者可以不同，例如声音只录了前一段）；容器没写时为 None
+    #[serde(default)]
+    pub video_duration_sec: Option<f64>,
+    #[serde(default)]
+    pub audio_duration_sec: Option<f64>,
+}
+
+/// 流时长：优先 stream.duration，MKV 等写在 tags.DURATION（"00:28:51.229000000"）
+fn stream_duration(s: &serde_json::Value) -> Option<f64> {
+    if let Some(d) = s["duration"].as_str().and_then(|v| v.parse::<f64>().ok()) {
+        return Some(d);
+    }
+    let tag = s["tags"]["DURATION"].as_str().or(s["tags"]["duration"].as_str())?;
+    let mut parts = tag.split(':').rev();
+    let sec: f64 = parts.next()?.parse().ok()?;
+    let min: f64 = parts.next().and_then(|m| m.parse().ok()).unwrap_or(0.0);
+    let hour: f64 = parts.next().and_then(|h| h.parse().ok()).unwrap_or(0.0);
+    Some(hour * 3600.0 + min * 60.0 + sec)
 }
 
 /// 解析本机 ffmpeg / ffprobe 可执行文件路径（兼容 macOS 打包 .app 受限 PATH）
@@ -125,6 +143,8 @@ pub fn probe_media_file(path: &Path) -> MediaIoResult<MediaProbeInfo> {
         has_audio: false,
         video_codec: None,
         audio_codec: None,
+        video_duration_sec: None,
+        audio_duration_sec: None,
     };
 
     if let Some(streams) = v["streams"].as_array() {
@@ -136,10 +156,12 @@ pub fn probe_media_file(path: &Path) -> MediaIoResult<MediaProbeInfo> {
                     info.height = s["height"].as_u64().map(|n| n as u32);
                     info.video_codec = s["codec_name"].as_str().map(str::to_string);
                     info.fps = parse_rational_fps(s["avg_frame_rate"].as_str());
+                    info.video_duration_sec = stream_duration(s);
                 }
                 Some("audio") if !info.has_audio => {
                     info.has_audio = true;
                     info.audio_codec = s["codec_name"].as_str().map(str::to_string);
+                    info.audio_duration_sec = stream_duration(s);
                 }
                 _ => {}
             }

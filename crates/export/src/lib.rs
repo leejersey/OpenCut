@@ -41,6 +41,8 @@ pub enum ExportError {
     Decode(String),
     #[error("导出文件校验未通过：{0}")]
     Verify(String),
+    #[error("导出路径是工程正在使用的素材「{0}」，为保护原素材已拒绝覆盖，请换一个文件名")]
+    OverwritesSource(String),
 }
 
 pub type ExportResult<T> = Result<T, ExportError>;
@@ -178,12 +180,16 @@ pub fn decode_timeline_audio(
         let path_str = asset.original_file_path.as_deref().unwrap_or(asset.src.as_str());
         let path = Path::new(path_str);
         let mut pieces: Vec<PcmSpan> = Vec::new();
+        let mut audio_stream_duration: Option<Option<f64>> = None;
         for (start, end) in merge_audio_spans(spans) {
             match extract_pcm_f32_range(path, INTERNAL_SAMPLE_RATE, INTERNAL_CHANNELS, start, Some(end - start)) {
                 Ok(pcm) => {
-                    // 文件中途损坏 / 截断时 ffmpeg 会正常结束但声音变短：按素材自身时长核对
+                    // 文件中途损坏 / 截断时 ffmpeg 会正常结束但声音变短：按「声音流自身」的时长核对
+                    // （声音流可以比画面短，例如只录了前一段声音，不能用整个文件的时长判断）
                     let got = pcm.len() as f64 / INTERNAL_CHANNELS as f64 / INTERNAL_SAMPLE_RATE as f64;
-                    if let Some(total) = asset.duration_sec {
+                    let short = asset.duration_sec.is_none_or(|t| got + 0.5 < (end.min(t) - start));
+                    let audio_total = if short { audio_stream_duration.get_or_insert_with(|| probe_media_file(path).ok().and_then(|p| p.audio_duration_sec)).as_ref().copied() } else { None };
+                    if let Some(total) = audio_total {
                         let want = (end.min(total) - start).max(0.0);
                         if got + 0.5 < want {
                             return Err(ExportError::Audio(format!(
@@ -297,6 +303,7 @@ fn prepare_mixed_audio_wav(
     doc: &ProjectDoc,
     total_frames: i64,
     wav_path: &Path,
+    cancel_flag: &AtomicBool,
 ) -> ExportResult<()> {
     let tl = doc
         .timelines
@@ -306,6 +313,9 @@ fn prepare_mixed_audio_wav(
         .ok_or(ExportError::MissingTimeline)?;
 
     let decoded_audio = decode_timeline_audio(doc, tl)?;
+    if cancel_flag.load(Ordering::Relaxed) {
+        return Err(ExportError::Cancelled);
+    }
 
     // 分窗（10 秒）混音并流式写 WAV，混音缓冲内存与时间轴总时长无关
     let spec = AudioEngineSpec::default();
@@ -314,6 +324,9 @@ fn prepare_mixed_audio_wav(
         .map_err(|e| ExportError::Audio(e.to_string()))?;
     let mut window_start = 0_i64;
     while window_start < total_frames {
+        if cancel_flag.load(Ordering::Relaxed) {
+            return Err(ExportError::Cancelled);
+        }
         let count = window_frames.min(total_frames - window_start);
         let mixed = mix_timeline_window(tl, &decoded_audio, window_start, count, &spec);
         writer
@@ -511,6 +524,27 @@ pub fn missing_media(doc: &ProjectDoc) -> Vec<String> {
     out
 }
 
+/// 两个路径是否指向同一个文件（规范化符号链接与 ..；macOS 默认文件系统不区分大小写）
+fn same_file_path(a: &Path, b: &Path) -> bool {
+    let norm = |p: &Path| -> Option<PathBuf> {
+        if let Ok(c) = p.canonicalize() {
+            return Some(c);
+        }
+        // 目标文件还不存在：规范化所在目录再接上文件名
+        Some(p.parent()?.canonicalize().ok()?.join(p.file_name()?))
+    };
+    match (norm(a), norm(b)) {
+        (Some(x), Some(y)) => {
+            if cfg!(target_os = "macos") || cfg!(windows) {
+                x.to_string_lossy().to_lowercase() == y.to_string_lossy().to_lowercase()
+            } else {
+                x == y
+            }
+        }
+        _ => false,
+    }
+}
+
 /// 写到同目录的临时文件，成功后再替换目标：导出失败 / 取消时不会破坏已有的同名文件
 fn partial_path(output: &Path) -> PathBuf {
     let stem = output.file_stem().and_then(|s| s.to_str()).unwrap_or("export");
@@ -563,6 +597,16 @@ where
             std::fs::create_dir_all(parent)?;
         }
     }
+    if cancel_flag.load(Ordering::Relaxed) {
+        return Err(ExportError::Cancelled);
+    }
+    // 绝不覆盖工程正在使用的素材文件
+    if let Some(asset) = doc.assets.iter().find(|a| {
+        let src = a.original_file_path.as_deref().unwrap_or(a.src.as_str());
+        same_file_path(Path::new(src), &req.output_path)
+    }) {
+        return Err(ExportError::OverwritesSource(asset.name.clone()));
+    }
     let missing = missing_media(doc);
     if !missing.is_empty() {
         let more = if missing.len() > 5 { format!(" 等 {} 个", missing.len()) } else { String::new() };
@@ -576,7 +620,10 @@ where
         "opencut_export_mix_{}.wav",
         uuid::Uuid::new_v4().simple()
     ));
-    prepare_mixed_audio_wav(doc, tl_total_frames, &tmp_wav)?;
+    if let Err(e) = prepare_mixed_audio_wav(doc, tl_total_frames, &tmp_wav, cancel_flag) {
+        let _ = std::fs::remove_file(&tmp_wav);
+        return Err(e);
+    }
 
     if req.audio_only {
         // 只导出声音：WAV 直接拷贝，其余编码为 AAC
@@ -597,7 +644,9 @@ where
             }
         };
         let _ = std::fs::remove_file(&tmp_wav);
-        let result = result.and_then(|_| verify_output(&partial, expected_sec, false));
+        let result = result
+            .and_then(|_| if cancel_flag.load(Ordering::Relaxed) { Err(ExportError::Cancelled) } else { Ok(()) })
+            .and_then(|_| verify_output(&partial, expected_sec, false));
         if let Err(e) = result {
             let _ = std::fs::remove_file(&partial);
             return Err(e);
@@ -671,7 +720,8 @@ where
     }
 
     let _ = std::fs::remove_file(&tmp_wav);
-    if let Err(e) = verify_output(&partial, expected_sec, true) {
+    let verified = if cancel_flag.load(Ordering::Relaxed) { Err(ExportError::Cancelled) } else { verify_output(&partial, expected_sec, true) };
+    if let Err(e) = verified {
         let _ = std::fs::remove_file(&partial);
         return Err(e);
     }
@@ -1026,6 +1076,74 @@ mod tests {
         let summary = run_export(&one_clip_doc(&asset, 120), &out).expect("正常导出");
         assert!(summary.file_size_bytes > 5_000);
         assert!(probe_media_file(&out).unwrap().has_video && !partial_path(&out).exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn export_never_overwrites_sources_honors_cancel_and_accepts_short_audio_streams() {
+        let id = uuid::Uuid::new_v4().simple().to_string();
+        let dir = std::env::temp_dir().join(format!("opencut_safety_{id}"));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // 1. 3 秒 WAV 剪成 1 秒，导出到原文件路径（含大小写不同的写法）：拒绝，原素材不变
+        let wav = dir.join("voice.wav");
+        assert!(Command::new("ffmpeg")
+            .args(["-v", "error", "-y", "-f", "lavfi", "-i", "sine=duration=3"])
+            .arg(&wav)
+            .status()
+            .unwrap()
+            .success());
+        let before = std::fs::read(&wav).unwrap();
+        let asset = register_local_media(&wav).unwrap();
+        let mut doc = ProjectDoc::new("保护原素材");
+        doc.assets.push(asset.clone());
+        doc.timelines[0].fps = 30;
+        doc.timelines[0].items.push(serde_json::from_value(serde_json::json!({
+            "id": "a", "kind": "audio", "trackId": "A1", "startFrame": 0, "durationInFrames": 30,
+            "srcInFrame": 0, "playbackRate": 1.0, "sourceAssetId": asset.id, "volume": 1.0,
+            "fadeInFrames": 0, "fadeOutFrames": 0
+        })).unwrap());
+        let cancel = AtomicBool::new(false);
+        let audio_req = |out: PathBuf| ExportRequest { output_path: out, width: None, height: None, use_hardware_encoder: false, fps: None, video_bitrate_kbps: None, audio_only: true };
+        for target in [wav.clone(), dir.join("VOICE.WAV")] {
+            let err = export_project_to_mp4(&doc, &audio_req(target), &cancel, |_| {}).unwrap_err();
+            assert!(matches!(err, ExportError::OverwritesSource(_)), "{err}");
+        }
+        assert_eq!(std::fs::read(&wav).unwrap(), before, "原素材一个字节都不变");
+
+        // 2. 已经取消：仅导出声音也不产出文件
+        let out = dir.join("out.wav");
+        cancel.store(true, Ordering::SeqCst);
+        let err = export_project_to_mp4(&doc, &audio_req(out.clone()), &cancel, |_| {}).unwrap_err();
+        assert!(matches!(err, ExportError::Cancelled), "{err}");
+        assert!(!out.exists() && !partial_path(&out).exists());
+        cancel.store(false, Ordering::SeqCst);
+
+        // 3. 3 秒视频、声音只有前 1 秒（合法素材）：用到 3 秒也能正常导出，不误报损坏
+        let mp4 = dir.join("short_audio.mp4");
+        assert!(Command::new("ffmpeg")
+            .args(["-v", "error", "-y", "-f", "lavfi", "-i", "testsrc2=s=320x180:r=30:d=3", "-f", "lavfi", "-i", "sine=duration=1", "-pix_fmt", "yuv420p", "-c:a", "aac"])
+            .arg(&mp4)
+            .status()
+            .unwrap()
+            .success());
+        let v = register_local_media(&mp4).unwrap();
+        let probe = probe_media_file(&mp4).unwrap();
+        assert!(probe.audio_duration_sec.unwrap_or(9.0) < 1.5, "声音流时长单独记录: {probe:?}");
+        let summary = run_export(&one_clip_doc(&v, 90), &dir.join("成片.mp4")).expect("声音比画面短的合法素材能导出");
+        assert_eq!(summary.total_frames, 90);
+
+        // 4. 画面 2 秒、声音 4 秒（录屏常见）：用满 4 秒导出，后 2 秒停在最后一帧，不误报画面损坏
+        let tail = dir.join("audio_tail.mp4");
+        assert!(Command::new("ffmpeg")
+            .args(["-v", "error", "-y", "-f", "lavfi", "-i", "testsrc2=s=320x180:r=30:d=2", "-f", "lavfi", "-i", "sine=duration=4", "-pix_fmt", "yuv420p", "-c:a", "aac"])
+            .arg(&tail)
+            .status()
+            .unwrap()
+            .success());
+        let t = register_local_media(&tail).unwrap();
+        assert!(t.duration_sec.unwrap_or(0.0) > 3.5, "文件时长按较长的声音流算");
+        run_export(&one_clip_doc(&t, 120), &dir.join("成片2.mp4")).expect("画面比声音短的合法素材能导出");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
