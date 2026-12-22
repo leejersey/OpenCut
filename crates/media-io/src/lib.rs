@@ -89,6 +89,15 @@ pub fn resolve_media_binary(name: &str, env_var: &str) -> PathBuf {
     PathBuf::from(name)
 }
 
+/// 定位原生小助手：环境变量指定 → 与主程序同目录（打包后在 `OpenCut.app/Contents/MacOS/`）
+/// → 仅开发构建使用的编译缓存 `compiled`（发布版不依赖构建机上的路径，缺文件会直接暴露）
+pub fn find_native_helper(name: &str, env_name: &str, compiled: Option<&str>) -> Option<PathBuf> {
+    let from_env = std::env::var_os(env_name).map(PathBuf::from);
+    let beside_exe = std::env::current_exe().ok().and_then(|exe| Some(exe.parent()?.join(name)));
+    let from_cache = compiled.filter(|_| cfg!(debug_assertions)).map(PathBuf::from);
+    [from_env, beside_exe, from_cache].into_iter().flatten().find(|p| p.is_file())
+}
+
 pub fn resolve_ffmpeg_bin() -> PathBuf {
     resolve_media_binary("ffmpeg", "OPENCUT_FFMPEG_BIN")
 }

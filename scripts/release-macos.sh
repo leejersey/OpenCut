@@ -21,6 +21,20 @@ else
   npx --workspace @opencut/desktop tauri build --bundles app
 fi
 
+echo "[release-macos] 检查包内原生助手..."
+APP_BIN_DIR="target/release/bundle/macos/OpenCut.app/Contents/MacOS"
+for helper in opencut-apple-asr opencut-face; do
+  if [[ ! -x "$APP_BIN_DIR/$helper" ]]; then
+    echo "[release-macos] 错误：安装包缺少 $helper" >&2
+    exit 1
+  fi
+done
+"$APP_BIN_DIR/opencut-apple-asr" status >/dev/null
+"$APP_BIN_DIR/opencut-face"
+if [[ -n "${APPLE_SIGNING_IDENTITY:-}" ]]; then
+  codesign --verify --deep --strict "target/release/bundle/macos/OpenCut.app"
+fi
+
 if [[ -n "${APPLE_ID:-}" && -n "${APPLE_TEAM_ID:-}" && -n "${APPLE_APP_SPECIFIC_PASSWORD:-}" ]]; then
   DMG_PATH="$(ls -t target/release/bundle/dmg/*.dmg | head -n 1)"
   echo "[release-macos] 3/3 提交 Apple 公证: $DMG_PATH"

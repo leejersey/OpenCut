@@ -88,7 +88,7 @@
 
 ### 3. 跨平台原生 ASR 与逐字稿驱动 AI 剪辑
 - **按平台最优的本地 + 云端 ASR 架构（顶栏 `⚙ 设置 → ASR 语音转写` 一键配置，持久化在 SQLite）**：
-  - **macOS 默认（Apple `SpeechAnalyzer` + `SpeechTranscriber`，macOS 26+，参考 Editroom）**：构建期自动编译极简原生 Swift 助手（`161 KB`），直驱 Apple 神经网络引擎（ANE）离线转写（约 **20x 实时速**，不抢 GPU）、系统 `AssetInventory` 自动按语种共享离线模型（零手动下载、零额外安装包体积）；音频先经 FFmpeg 解码为 16kHz WAV，**完整兼容 `.mkv` / `.webm` / `.mp4` / `.mov` 等所有容器**，并叠加 16kHz PCM 能量包络收紧词边界；
+  - **macOS 默认（Apple `SpeechAnalyzer` + `SpeechTranscriber`，macOS 26+，参考 Editroom）**：构建期自动编译极简原生 Swift 助手（约 `180 KB`，随 `.app` 一起打包），直驱 Apple 神经网络引擎（ANE）离线转写（约 **20x 实时速**，不抢 GPU）、系统 `AssetInventory` 自动按语种共享离线模型（零手动下载、零额外安装包体积）；音频先经 FFmpeg 解码为 16kHz WAV，**完整兼容 `.mkv` / `.webm` / `.mp4` / `.mov` 等所有容器**，并叠加 16kHz PCM 能量包络收紧词边界；
   - **Windows / 非 macOS**：保留本地 `whisper.cpp` Sidecar 离线转写与设置页一键下载 GGML 模型（官方 / 国内镜像、断点续传、SHA256 校验）；
   - **云端 ASR 模式（全平台可用，macOS <26 推荐）**：兼容所有 OpenAI `/v1/audio/transcriptions` 接口，内置一键预设（**硅基流动 SenseVoiceSmall 国内直连** / **Groq `whisper-large-v3-turbo`** / **OpenAI Whisper** / 自定义 Base URL），超长视频自动按 15 分钟分块转写并合并时间戳偏移；
   - 支持标准 `.srt` 字幕双向导入/导出，重新转写自动替换既有 `C1` 字幕不重叠。
@@ -160,7 +160,7 @@ OpenCut/
 ## 快速开始
 
 ### 环境要求（macOS Apple Silicon）
-- macOS `26+` + Xcode Command Line Tools（`swiftc`，用于构建期自动编译原生 Apple `SpeechAnalyzer` 离线语音助手；macOS <26 可在设置中切换云端 ASR）
+- macOS `26+` + Xcode Command Line Tools（`swiftc`，用于构建期自动编译 Apple `SpeechAnalyzer` 语音助手与 Vision 人脸检测助手，仅构建时需要；macOS <26 可在设置中切换云端 ASR）
 - Rust `1.85+`（Edition 2024）
 - Node.js `20+`
 - `ffmpeg` / `ffprobe`（推荐 `brew install ffmpeg`）

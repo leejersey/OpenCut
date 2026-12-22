@@ -44,32 +44,11 @@ pub struct AppleSpeechRuntime;
 impl AppleSpeechRuntime {
     /// 定位编译期或打包随附的原生 Swift 助手 `opencut-apple-asr`
     pub fn find_helper_binary() -> Option<PathBuf> {
-        if let Ok(env_bin) = std::env::var("OPENCUT_APPLE_ASR_BIN") {
-            let p = PathBuf::from(env_bin);
-            if p.is_file() {
-                return Some(p);
-            }
-        }
-        if let Ok(exe) = std::env::current_exe() {
-            if let Some(dir) = exe.parent() {
-                let sibling = dir.join("opencut-apple-asr");
-                if sibling.is_file() {
-                    return Some(sibling);
-                }
-                // .app/Contents/MacOS/../Resources/opencut-apple-asr
-                let res = dir.join("../Resources/opencut-apple-asr");
-                if res.is_file() {
-                    return Some(res);
-                }
-            }
-        }
-        if let Some(compiled) = option_env!("OPENCUT_APPLE_ASR_BIN") {
-            let p = PathBuf::from(compiled);
-            if p.is_file() {
-                return Some(p);
-            }
-        }
-        None
+        opencut_media_io::find_native_helper(
+            "opencut-apple-asr",
+            "OPENCUT_APPLE_ASR_BIN",
+            option_env!("OPENCUT_APPLE_ASR_BIN"),
+        )
     }
 
     pub fn status() -> LocalAsrStatus {
@@ -85,7 +64,7 @@ impl AppleSpeechRuntime {
                 supported_locales: Vec::new(),
                 installed_locales: Vec::new(),
                 backend_hint: "apple-neural-engine".into(),
-                setup_hint: Some("未找到 opencut-apple-asr 原生语音助手，请重新构建应用".into()),
+                setup_hint: Some("应用内缺少语音识别助手 opencut-apple-asr，请重新安装应用".into()),
             };
         };
 
@@ -136,7 +115,7 @@ impl AppleSpeechRuntime {
 
     pub fn transcribe_blocking(req: &LocalTranscribeRequest) -> InferenceResult<LocalTranscribeResponse> {
         let bin = Self::find_helper_binary().ok_or_else(|| {
-            InferenceError::Unavailable("未找到 opencut-apple-asr 原生语音助手".into())
+            InferenceError::Unavailable("应用内缺少语音识别助手 opencut-apple-asr，请重新安装应用".into())
         })?;
 
         let media_path = PathBuf::from(&req.media_path);

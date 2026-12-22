@@ -3,6 +3,8 @@ name = "opencut-inference"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+# 把编译好的 Swift 助手路径传给桌面端构建脚本（DEP_OPENCUT_APPLE_ASR_HELPER）
+links = "opencut_apple_asr"
 
 [dependencies]
 anyhow.workspace = true
