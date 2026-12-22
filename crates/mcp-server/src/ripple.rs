@@ -132,21 +132,30 @@ pub fn is_caption_item(item: &TimelineItem) -> bool {
     item.track_id == "C1" && item.kind == ClipKind::Text
 }
 
-/// 只清除旧口播区间内的 C1 字幕（随后按新口播重生成），区间外的字幕保留、区间后的整体平移。
-/// 返回被清除的条数。
-pub fn clear_captions_in_span(tl: &mut Timeline, map: &RippleMap) -> usize {
+/// 清除旧口播区间内的自动字幕（`is_auto`，随后按新口播重生成）；人工字幕保留并跟随内容移动，
+/// 只有它对应的那段话被整段剪掉时才删除。区间外的字幕保留、区间后的整体平移。返回被清除的条数。
+pub fn clear_captions_in_span(tl: &mut Timeline, map: &RippleMap, is_auto: impl Fn(&TimelineItem) -> bool) -> usize {
     let (span_start, span_end) = map.old_span();
+    let in_span = |i: &TimelineItem| i.start_frame >= span_start && i.start_frame < span_end;
     let before = tl.items.len();
     tl.items.retain(|i| {
-        !(is_caption_item(i) && i.start_frame >= span_start && i.start_frame < span_end)
+        !(is_caption_item(i)
+            && in_span(i)
+            && (is_auto(i) || map.fully_removed(i.start_frame, (i.start_frame + i.duration_in_frames).min(span_end))))
     });
     let removed = before - tl.items.len();
     let delta = map.tail_delta();
-    if delta != 0 {
-        for item in tl.items.iter_mut() {
-            if is_caption_item(item) && item.start_frame >= span_end {
-                item.start_frame = (item.start_frame + delta).max(0);
+    for item in tl.items.iter_mut().filter(|i| is_caption_item(i)) {
+        if in_span(item) {
+            let start = map.map_frame(item.start_frame).max(0);
+            let end = map.map_frame(item.start_frame + item.duration_in_frames - 1) + 1;
+            // 中间有内容被剪掉时随之缩短；段落调换顺序导致首尾分开时保持原时长
+            if end > start {
+                item.duration_in_frames = item.duration_in_frames.min(end - start).max(6);
             }
+            item.start_frame = start;
+        } else if item.start_frame >= span_end {
+            item.start_frame = (item.start_frame + delta).max(0);
         }
     }
     removed
@@ -179,6 +188,7 @@ mod tests {
             audio_detached: false,
             preserve_pitch: true,
             reversed_from: None,
+            caption_source: None,
         }
     }
 
@@ -236,7 +246,7 @@ mod tests {
             color: None,
         });
 
-        let removed = clear_captions_in_span(&mut tl, &m);
+        let removed = clear_captions_in_span(&mut tl, &m, |_| true);
         assert_eq!(removed, 1);
         let report = ripple_linked_items(&mut tl, &m, |i| !is_caption_item(i));
         assert_eq!(report.moved_markers, 1);

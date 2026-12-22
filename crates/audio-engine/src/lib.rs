@@ -602,6 +602,7 @@ mod tests {
             audio_detached: false,
             preserve_pitch: true,
             reversed_from: None,
+            caption_source: None,
         });
 
         // 源音频前半秒为 0.2，后半秒为 0.8；通过 kept_segments 跳过前半秒直接读 0.8
@@ -734,6 +735,7 @@ mod tests {
             audio_detached: false,
             preserve_pitch: true,
             reversed_from: None,
+            caption_source: None,
         }
     }
 

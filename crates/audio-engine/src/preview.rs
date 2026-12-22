@@ -238,6 +238,7 @@ mod tests {
             audio_detached: false,
             preserve_pitch: true,
             reversed_from: None,
+            caption_source: None,
         }
     }
 

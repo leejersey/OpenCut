@@ -1,5 +1,6 @@
 //! MCP JSON-RPC 2.0 协议分发与 12 个一期核心剪辑/视觉工具实现
 
+use crate::caption_sync::{store_transcript, sync_captions, AutoCaptions, CaptionSeg};
 use crate::clip_ops::{
     change_speed, freeze_frame, main_track_id, reverse_item, ripple_after, set_prop_keyframes, src_length, unreverse_item, SpeedChange,
     SPEED_CURVES,
@@ -175,7 +176,7 @@ pub fn tool_definitions() -> Value {
         },
         {
             "name": "transcribe_asset_local",
-            "description": "使用用户配置的本地 GGML 模型或云端 ASR API 对工程音视频进行语音转写，将带毫秒级时间戳的逐字稿持久化缓存并写入 C1 字幕轨。",
+            "description": "使用用户配置的本地 GGML 模型或云端 ASR API 对工程音视频进行语音转写，逐字稿持久化缓存，并按该素材在时间轴上的位置（入点、倍速、剪辑后的顺序）写入 C1 字幕轨；人工校对过或手动添加的字幕会保留。",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -230,7 +231,7 @@ pub fn tool_definitions() -> Value {
                         }
                     },
                     "padSec": { "type": "number", "description": "保留段前后缓冲余量（秒），默认 0.05" },
-                    "syncCaptions": { "type": "boolean", "description": "是否按缓存 ASR 逐字稿同步重生成与新画面严丝合缝的 C1 字幕（只替换被剪片段范围内的字幕），默认 true" },
+                    "syncCaptions": { "type": "boolean", "description": "是否按缓存 ASR 逐字稿同步重生成与新画面严丝合缝的 C1 字幕（只替换被剪片段范围内的自动字幕，人工校对过的保留并跟随移动），默认 true" },
                     "rippleLinkedTracks": { "type": "boolean", "description": "是否让其他轨道（B-Roll、贴纸、音乐、音效、标记）跟随口播剪辑联动移动，默认 true" },
                     "snapToSilence": { "type": "boolean", "description": "是否按源音频能量把切点吸附到真实静音（修正 ASR 时间戳偏早导致的吞字/切音卡顿），默认 true" }
                 }
@@ -535,12 +536,13 @@ pub fn tool_definitions() -> Value {
         },
         {
             "name": "edit_captions",
-            "description": "批量同步或修改 C1 字幕轨：action=\"sync_from_transcript\" 按当前已剪辑时间轴自动重生成精准对齐的字幕；action=\"update\" 批量修改指定 itemId 的错字/文案；action=\"show\"/\"hide\" 控制字幕显隐。",
+            "description": "批量同步或修改 C1 字幕轨：action=\"sync_from_transcript\" 按当前已剪辑时间轴自动重生成精准对齐的字幕（只替换自动字幕，人工校对过或手动添加的保留）；action=\"update\" 批量修改指定 itemId 的错字/文案；action=\"show\"/\"hide\" 控制字幕显隐。",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "action": { "type": "string", "enum": ["sync_from_transcript", "update", "show", "hide"] },
                     "track": { "type": "string", "description": "sync_from_transcript 时可选指定口播轨道" },
+                    "assetId": { "type": "string", "description": "sync_from_transcript 时可选：只重新生成该素材的字幕" },
                     "updates": {
                         "type": "array",
                         "description": "action=update 时的批量改动列表",
@@ -1274,6 +1276,7 @@ fn dispatch_tool(state: &McpServerState, name: &str, args: &Value) -> Result<Val
                     audio_detached: false,
                     preserve_pitch: true,
                     reversed_from: None,
+                    caption_source: None,
             };
             let created_id = item.id.clone();
             tl.items.push(item.clone());
@@ -1495,8 +1498,7 @@ fn dispatch_tool(state: &McpServerState, name: &str, args: &Value) -> Result<Val
         }
 
         "transcribe_asset_local" => {
-            let mut doc = load_target_doc(state)?;
-            let expected = doc.revision;
+            let doc = load_target_doc(state)?;
             let language = args["language"].as_str().map(str::to_string);
             let force = args["force"].as_bool().unwrap_or(false);
             let write_captions = args["writeCaptions"].as_bool().unwrap_or(true);
@@ -1562,47 +1564,26 @@ fn dispatch_tool(state: &McpServerState, name: &str, args: &Value) -> Result<Val
                 )
                 .map_err(|e| e.to_string())?;
                 if let Ok(json_str) = serde_json::to_string(&fresh) {
-                    let _ = state.store.set_kv(&cache_key, &json_str);
+                    store_transcript(&state.store, &asset.id, &json_str)?;
                 }
                 (fresh, false)
             };
 
             let mut project_rev = doc.revision;
+            let mut captions = Value::Null;
             if write_captions {
-                let tl = doc
-                    .timelines
-                    .iter_mut()
-                    .find(|t| t.id == active_id)
-                    .ok_or_else(|| "未找到活跃时间轴".to_string())?;
-                let fps = tl.fps.max(1);
-                // 替换既有 C1 字幕，避免重复叠加
-                tl.items.retain(|i| !(i.track_id == "C1" && i.kind == ClipKind::Text));
-                for cue in &resp.cues {
-                    tl.items.push(TimelineItem {
-                        id: format!("clip_{}", uuid::Uuid::new_v4().simple()),
-                        kind: ClipKind::Text,
-                        track_id: "C1".into(),
-                        start_frame: cue.start_frame(fps),
-                        duration_in_frames: cue.duration_frames(fps),
-                        src_in_frame: 0,
-                        playback_rate: 1.0,
-                        source_asset_id: None,
-                        text: Some(cue.text.clone()),
-                        transform: ClipTransform::default(),
-                        filters: ClipFilters::default(),
-                        volume: 1.0,
-                        fade_in_frames: 0,
-                        fade_out_frames: 0,
-                        disabled: false,
-                        label: Some(cue.text.chars().take(18).collect()),
-                        link_group: None,
-                        audio_detached: false,
-                        preserve_pitch: true,
-                        reversed_from: None,
-                    });
+                // 识别可能要几分钟，期间工程可能已被修改：重新读取最新工程再写字幕
+                let mut doc = load_target_doc(state)?;
+                let expected = doc.revision;
+                let report = sync_captions(&mut doc, &state.store, Some(&asset.id), None)?;
+                captions = json!({
+                    "written": report.written,
+                    "keptManual": report.kept,
+                    "note": if report.clips == 0 { "该素材还没放到时间轴，只保存了逐字稿，没有写字幕" } else { "字幕已按片段在时间轴上的位置写入，人工校对过的字幕保留" },
+                });
+                if report.written > 0 {
+                    project_rev = save_and_notify(state, doc, expected)?.revision;
                 }
-                let saved = save_and_notify(state, doc, expected)?;
-                project_rev = saved.revision;
             }
 
             let formatted_segments = format_transcript_segments_for_agent(&resp);
@@ -1614,6 +1595,7 @@ fn dispatch_tool(state: &McpServerState, name: &str, args: &Value) -> Result<Val
                 "model": resp.model_path,
                 "segmentCount": formatted_segments.len(),
                 "segments": formatted_segments,
+                "captions": captions,
                 "projectRevision": project_rev,
             })))
         }
@@ -1840,7 +1822,7 @@ fn dispatch_tool(state: &McpServerState, name: &str, args: &Value) -> Result<Val
             let base_label = target_item.label.clone().unwrap_or_else(|| "粗剪片段".into());
 
             // 源时间段 → 新时间轴起点（毫秒），供词级字幕重建；旧帧 → 新帧，供其他轨道联动
-            let mut caption_mapping: Vec<(u64, u64, i64, f64)> = Vec::with_capacity(keep_ranges.len());
+            let mut caption_mapping: Vec<CaptionSeg> = Vec::with_capacity(keep_ranges.len());
             let mut ripple_segs: Vec<RippleSeg> = Vec::with_capacity(keep_ranges.len());
             let mut prev_src_end_frame = i64::MIN;
 
@@ -1877,7 +1859,7 @@ fn dispatch_tool(state: &McpServerState, name: &str, args: &Value) -> Result<Val
                         .clone()
                         .unwrap_or_else(|| format!("{base_label} #{}", idx + 1)),
                 );
-                caption_mapping.push((
+                caption_mapping.push(CaptionSeg::linear(
                     ((src_in as f64) / fps * 1000.0).round() as u64,
                     (((src_in + src_frames) as f64) / fps * 1000.0).round() as u64,
                     cursor_frame,
@@ -1916,7 +1898,8 @@ fn dispatch_tool(state: &McpServerState, name: &str, args: &Value) -> Result<Val
 
             // 只替换被剪片段范围内的字幕；范围外字幕保留，范围后整体前移
             if sync_captions {
-                clear_captions_in_span(tl, &ripple_map);
+                let auto = AutoCaptions::load(&state.store, target_item.source_asset_id.iter());
+                clear_captions_in_span(tl, &ripple_map, |i| auto.is_auto(i));
             }
             let ripple_report = ripple_linked_items(tl, &ripple_map, |i| {
                 if sync_captions && is_caption_item(i) {
@@ -2256,11 +2239,12 @@ fn dispatch_tool(state: &McpServerState, name: &str, args: &Value) -> Result<Val
                 audio_detached: false,
                 preserve_pitch: true,
                 reversed_from: None,
+                caption_source: None,
             });
             let mut mapping = std::collections::HashMap::new();
             mapping.insert(
                 asset.id.clone(),
-                vec![(
+                vec![CaptionSeg::linear(
                     ((src_in as f64) / fps * 1000.0).round() as u64,
                     (((src_in + src_frames) as f64) / fps * 1000.0).round() as u64,
                     0_i64,
@@ -2779,6 +2763,7 @@ fn dispatch_tool(state: &McpServerState, name: &str, args: &Value) -> Result<Val
                     audio_detached: false,
                     preserve_pitch: true,
                     reversed_from: None,
+                    caption_source: None,
                 });
                 cursor += dur;
             }
@@ -3121,7 +3106,14 @@ fn dispatch_tool(state: &McpServerState, name: &str, args: &Value) -> Result<Val
 
             let mut doc = load_target_doc(state)?;
             let expected = doc.revision;
-            let mut res = edit_captions_on_timeline(&mut doc, &state.store, action, updates, track)?;
+            let asset = args["assetId"].as_str().filter(|a| !a.trim().is_empty());
+            let mut res = match asset {
+                Some(aid) if action == "sync_from_transcript" => {
+                    let r = sync_captions(&mut doc, &state.store, Some(aid), None)?;
+                    json!({ "action": action, "assetId": aid, "clipCount": r.clips, "syncedCaptionCount": r.written, "keptManualCaptionCount": r.kept })
+                }
+                _ => edit_captions_on_timeline(&mut doc, &state.store, action, updates, track)?,
+            };
             let saved = save_and_notify(state, doc, expected)?;
             if let Some(obj) = res.as_object_mut() {
                 obj.insert("projectRevision".into(), json!(saved.revision));

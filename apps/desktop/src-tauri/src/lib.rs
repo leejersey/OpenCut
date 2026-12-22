@@ -325,6 +325,7 @@ async fn run_project_tool(
         "read_transcript_view",
         "apply_transcript_deletions",
         "apply_transcript_edits",
+        "edit_captions",
     ];
     if !ALLOWED.contains(&name.as_str()) {
         return Err(format!("不允许从界面调用的工具: {name}"));
@@ -811,7 +812,7 @@ async fn transcribe_media_local(
 
     if let Some(aid) = asset_id.filter(|s| !s.trim().is_empty()) {
         if let Ok(raw) = serde_json::to_string(&resp) {
-            let _ = store.set_kv(&format!("transcript:v2:{aid}"), &raw);
+            opencut_mcp_server::caption_sync::store_transcript(&store, &aid, &raw)?;
         }
     }
     Ok(resp)

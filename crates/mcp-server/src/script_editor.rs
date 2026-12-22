@@ -11,9 +11,10 @@
 //!    并输出跳剪切点帧列表供 `view_timeline_frames` 看图复核。
 
 use crate::cut_snap::{frames_covering, snap_span, EnergyEnvelope, WordBounds, SNAP_PAD_MS};
+use crate::caption_sync::{sync_captions, AutoCaptions, CaptionMapping, CaptionSeg};
 use crate::ripple::{clear_captions_in_span, is_caption_item, ripple_linked_items, RippleMap, RippleSeg};
 use opencut_core::{
-    ClipFilters, ClipKind, ClipTransform, ProjectDoc, Timeline, TimelineItem,
+    CaptionSource, ClipFilters, ClipKind, ClipTransform, ProjectDoc, Timeline, TimelineItem,
 };
 use opencut_inference::{LocalTranscribeResponse, TranscriptWord};
 use opencut_storage::ProjectStore;
@@ -231,7 +232,7 @@ pub(crate) fn load_transcript_words(store: &ProjectStore, asset_id: &str) -> Opt
         .and_then(|raw| serde_json::from_str::<LocalTranscribeResponse>(&raw).ok())
 }
 
-fn flatten_response_words(resp: &LocalTranscribeResponse) -> Vec<TranscriptWord> {
+pub(crate) fn flatten_response_words(resp: &LocalTranscribeResponse) -> Vec<TranscriptWord> {
     let mut out = Vec::new();
     for seg in &resp.segments {
         if seg.words.is_empty() {
@@ -1392,7 +1393,7 @@ fn write_spans_to_timeline(
     let mut cursor_frame = track_origin;
     let mut prev_src_frames: Option<(String, i64, i64)> = None;
     let mut new_clips: Vec<TimelineItem> = Vec::with_capacity(spans.len());
-    let mut mapping_by_asset: HashMap<String, Vec<(u64, u64, i64, f64)>> = HashMap::new();
+    let mut mapping_by_asset = CaptionMapping::new();
 
     for (idx, sp) in spans.iter().enumerate() {
         // 帧对齐：开头向下、结尾向上取整，绝不因帧网格切进发音；
@@ -1425,7 +1426,7 @@ fn write_spans_to_timeline(
         clip.label = Some(format!("{} #{}", sp.label.split(" #").next().unwrap_or("口播"), idx + 1));
 
         let frame_ms = |f: i64| ((f as f64) / fps * 1000.0).round().max(0.0) as u64;
-        mapping_by_asset.entry(sp.asset_id.clone()).or_default().push((
+        mapping_by_asset.entry(sp.asset_id.clone()).or_default().push(CaptionSeg::linear(
             frame_ms(src_in_frame),
             frame_ms(src_in_frame + src_frames),
             cursor_frame,
@@ -1475,7 +1476,8 @@ fn write_spans_to_timeline(
     let ripple_map = RippleMap::new(ripple_segs, (track_origin, old_span_end), cursor_frame);
     let new_ids: std::collections::HashSet<String> = new_clips.iter().map(|c| c.id.clone()).collect();
     if sync_captions {
-        clear_captions_in_span(tl, &ripple_map);
+        let auto = AutoCaptions::load(store, mapping_by_asset.keys());
+        clear_captions_in_span(tl, &ripple_map, |i| auto.is_auto(i));
     }
     if ripple_linked {
         ripple_linked_items(tl, &ripple_map, |i| {
@@ -1500,10 +1502,15 @@ fn write_spans_to_timeline(
 pub(crate) fn rebuild_synced_captions(
     tl: &mut Timeline,
     store: &ProjectStore,
-    mapping_by_asset: &HashMap<String, Vec<(u64, u64, i64, f64)>>,
+    mapping_by_asset: &CaptionMapping,
 ) -> usize {
     let fps = tl.fps.max(1) as f64;
-    let mut mapped_words: Vec<(i64, i64, usize, String)> = Vec::new();
+    // 仍留在字幕轨上的字幕（人工校对 / 手动添加 / 范围外）占用的时间段：不再生成，避免重叠
+    let mut taken: Vec<(i64, i64)> =
+        tl.items.iter().filter(|i| is_caption_item(i)).map(|i| (i.start_frame, i.start_frame + i.duration_in_frames)).collect();
+    taken.sort_unstable();
+    // (起, 止, 切段标识, 词, 素材)
+    let mut mapped_words: Vec<(i64, i64, usize, String, &String)> = Vec::new();
     // 按素材 ID 排序遍历，保证结果与 HashMap 迭代顺序无关
     let mut assets: Vec<&String> = mapping_by_asset.keys().collect();
     assets.sort();
@@ -1514,9 +1521,10 @@ pub(crate) fn rebuild_synced_captions(
             continue;
         };
         let words = flatten_response_words(&resp);
-        for &(ks_ms, ke_ms, dst_start_frame, rate) in segs {
+        for seg in segs {
+            let (ks_ms, ke_ms) = (seg.start_ms, seg.end_ms);
             // 每段在新时间轴上的起点唯一，直接作为切段标识
-            let span_id = dst_start_frame.max(0) as usize;
+            let span_id = seg.dst_frame.max(0) as usize;
             for w in &words {
                 if w.start_ms >= ke_ms || w.end_ms <= ks_ms {
                     continue;
@@ -1531,12 +1539,13 @@ pub(crate) fn rebuild_synced_captions(
                     continue;
                 }
                 let e = e.max(s + 30);
-                let f_s = dst_start_frame
-                    + (((s - ks_ms) as f64 / 1000.0 / rate) * fps).round() as i64;
-                let f_e = (dst_start_frame
-                    + (((e - ks_ms) as f64 / 1000.0 / rate) * fps).round() as i64)
-                    .max(f_s + 1);
-                mapped_words.push((f_s, f_e, span_id, w.text.clone()));
+                let f_s = seg.frame_at(s, fps);
+                let f_e = seg.frame_at(e, fps).max(f_s + 1);
+                let mid = (f_s + f_e) / 2;
+                if taken.iter().any(|(a, b)| mid >= *a && mid < *b) {
+                    continue;
+                }
+                mapped_words.push((f_s, f_e, span_id, w.text.clone(), aid));
             }
         }
     }
@@ -1550,15 +1559,23 @@ pub(crate) fn rebuild_synced_captions(
     // （调用方已用 clear_captions_in_span 只清除受影响区间的旧字幕）
 
     let gap_break_frames = (0.45 * fps).round() as i64;
-    let mut cur: Vec<(i64, i64, usize, String)> = Vec::new();
+    let mut cur: Vec<(i64, i64, usize, String, &String)> = Vec::new();
     let mut count = 0_usize;
 
-    let mut push_cue = |tl: &mut Timeline, cur: &mut Vec<(i64, i64, usize, String)>| {
+    let mut push_cue = |tl: &mut Timeline, cur: &mut Vec<(i64, i64, usize, String, &String)>| {
         if cur.is_empty() {
             return;
         }
-        let start_f = cur.first().unwrap().0;
-        let end_f = cur.last().unwrap().1.max(start_f + 6);
+        let mut start_f = cur.first().unwrap().0;
+        let mut end_f = cur.last().unwrap().1.max(start_f + 6);
+        // 首尾的词只有少半落在保留字幕里时，边缘让给保留的字幕
+        for (a, b) in &taken {
+            if *a <= start_f && *b > start_f && *b < end_f {
+                start_f = *b;
+            } else if *a > start_f && *a < end_f {
+                end_f = *a;
+            }
+        }
         let toks: Vec<&str> = cur.iter().map(|x| x.3.as_str()).collect();
         let text = join_words(&toks);
         if text.trim().is_empty() {
@@ -1570,7 +1587,7 @@ pub(crate) fn rebuild_synced_captions(
             kind: ClipKind::Text,
             track_id: "C1".into(),
             start_frame: start_f,
-            duration_in_frames: (end_f - start_f).max(6),
+            duration_in_frames: (end_f - start_f).max(1),
             src_in_frame: 0,
             playback_rate: 1.0,
             source_asset_id: None,
@@ -1586,6 +1603,7 @@ pub(crate) fn rebuild_synced_captions(
             audio_detached: false,
             preserve_pitch: true,
             reversed_from: None,
+            caption_source: Some(CaptionSource { asset_id: cur[0].4.clone(), text: text.clone() }),
         });
         count += 1;
         cur.clear();
@@ -1602,7 +1620,8 @@ pub(crate) fn rebuild_synced_captions(
                 .unwrap_or(false);
             let crossed_cut = item.2 != prev.2;
             let gap_too_long = item.0 - prev.1 >= gap_break_frames;
-            if crossed_cut || gap_too_long || char_len >= 18 || (ends_punct && char_len >= 10) {
+            let around_kept = taken.iter().any(|(a, _)| *a >= prev.0 && *a < item.1);
+            if crossed_cut || around_kept || item.4 != prev.4 || gap_too_long || char_len >= 18 || (ends_punct && char_len >= 10) {
                 push_cue(tl, &mut cur);
             }
         }
@@ -2349,36 +2368,12 @@ pub fn edit_captions_on_timeline(
                 .find(|t| t.id == active_id)
                 .ok_or_else(|| "未找到活跃时间轴".to_string())?;
             let track_id = resolve_speech_track(doc, tl_ref, store, requested_track)?;
-            let fps = tl_ref.fps.max(1) as f64;
-            let mut mapping_by_asset: HashMap<String, Vec<(u64, u64, i64, f64)>> = HashMap::new();
-            for clip in tl_ref.items.iter().filter(|i| {
-                i.track_id == track_id
-                    && !i.disabled
-                    && matches!(i.kind, ClipKind::Video | ClipKind::Audio)
-                    && i.source_asset_id.is_some()
-            }) {
-                let aid = clip.source_asset_id.clone().unwrap();
-                let rate = clip.playback_rate.max(0.05);
-                let s_ms = ((clip.src_in_frame as f64 / fps) * 1000.0).round() as u64;
-                let e_ms = (((clip.src_in_frame as f64 + clip.duration_in_frames as f64 * rate)
-                    / fps)
-                    * 1000.0)
-                    .round() as u64;
-                mapping_by_asset
-                    .entry(aid)
-                    .or_default()
-                    .push((s_ms, e_ms, clip.start_frame, rate));
-            }
-            let tl = doc
-                .timelines
-                .iter_mut()
-                .find(|t| t.id == active_id)
-                .ok_or_else(|| "未找到活跃时间轴".to_string())?;
-            let count = rebuild_synced_captions(tl, store, &mapping_by_asset);
+            let report = sync_captions(doc, store, None, Some(&track_id))?;
             Ok(json!({
                 "action": "sync_from_transcript",
                 "trackId": track_id,
-                "syncedCaptionCount": count,
+                "syncedCaptionCount": report.written,
+                "keptManualCaptionCount": report.kept,
             }))
         }
         "update" => {
@@ -2821,6 +2816,7 @@ mod tests {
             audio_detached: false,
             preserve_pitch: true,
             reversed_from: None,
+            caption_source: None,
         });
 
         let tr = LocalTranscribeResponse {
@@ -3062,6 +3058,7 @@ mod tests {
             audio_detached: false,
             preserve_pitch: true,
             reversed_from: None,
+            caption_source: None,
         }
     }
 
@@ -3240,6 +3237,7 @@ mod tests {
             audio_detached: false,
             preserve_pitch: true,
             reversed_from: None,
+            caption_source: None,
         };
         let codes_of = |report: &Value| -> Vec<String> {
             report["issues"].as_array().unwrap().iter().filter_map(|i| i["code"].as_str().map(str::to_string)).collect()
@@ -3445,6 +3443,7 @@ mod tests {
             audio_detached: false,
             preserve_pitch: true,
             reversed_from: None,
+            caption_source: None,
         });
         let store = Arc::new(ProjectStore::open_in_memory().unwrap());
         let saved = store.save_project(doc, None).unwrap();
@@ -3588,7 +3587,7 @@ mod tests {
         let store = Arc::new(ProjectStore::open_in_memory().unwrap());
         let mut doc = ProjectDoc::new("访谈");
         doc.assets.push(MediaAsset { id: "a".into(), name: "dialog.wav".into(), kind: MediaKind::Audio, src: wav.to_string_lossy().into(), original_file_path: Some(wav.to_string_lossy().into()), duration_sec: Some(t as f64 / 1000.0), width: None, height: None, fps: None, source_content_hash: None });
-        doc.timelines[0].items.push(TimelineItem { id: "c".into(), kind: ClipKind::Audio, track_id: "A1".into(), start_frame: 0, duration_in_frames: (t as f64 / 1000.0 * 30.0) as i64, src_in_frame: 0, playback_rate: 1.0, source_asset_id: Some("a".into()), text: None, transform: ClipTransform::default(), filters: ClipFilters::default(), volume: 1.0, fade_in_frames: 0, fade_out_frames: 0, disabled: false, label: None, link_group: None, audio_detached: false, preserve_pitch: true, reversed_from: None });
+        doc.timelines[0].items.push(TimelineItem { id: "c".into(), kind: ClipKind::Audio, track_id: "A1".into(), start_frame: 0, duration_in_frames: (t as f64 / 1000.0 * 30.0) as i64, src_in_frame: 0, playback_rate: 1.0, source_asset_id: Some("a".into()), text: None, transform: ClipTransform::default(), filters: ClipFilters::default(), volume: 1.0, fade_in_frames: 0, fade_out_frames: 0, disabled: false, label: None, link_group: None, audio_detached: false, preserve_pitch: true, reversed_from: None, caption_source: None });
         let tr = LocalTranscribeResponse { used_backend: "test".into(), model_path: "mock".into(), segments, cues: vec![] };
         store.set_kv("transcript:v2:a", &serde_json::to_string(&tr).unwrap()).unwrap();
         let saved = store.save_project(doc, None).unwrap();
@@ -3618,7 +3617,7 @@ mod tests {
         let store = Arc::new(ProjectStore::open_in_memory().unwrap());
         let mut doc = ProjectDoc::new("转竖屏");
         doc.assets.push(MediaAsset { id: "v".into(), name: "talk.mp4".into(), kind: MediaKind::Video, src: src.to_string_lossy().into(), original_file_path: Some(src.to_string_lossy().into()), duration_sec: Some(20.0), width: Some(1920), height: Some(1080), fps: Some(30.0), source_content_hash: None });
-        let clip = |cid: &str, start: i64, src_in: i64| TimelineItem { id: cid.into(), kind: ClipKind::Video, track_id: "V1".into(), start_frame: start, duration_in_frames: 300, src_in_frame: src_in, playback_rate: 1.0, source_asset_id: Some("v".into()), text: None, transform: ClipTransform::default(), filters: ClipFilters::default(), volume: 1.0, fade_in_frames: 0, fade_out_frames: 0, disabled: false, label: None, link_group: None, audio_detached: false, preserve_pitch: true, reversed_from: None };
+        let clip = |cid: &str, start: i64, src_in: i64| TimelineItem { id: cid.into(), kind: ClipKind::Video, track_id: "V1".into(), start_frame: start, duration_in_frames: 300, src_in_frame: src_in, playback_rate: 1.0, source_asset_id: Some("v".into()), text: None, transform: ClipTransform::default(), filters: ClipFilters::default(), volume: 1.0, fade_in_frames: 0, fade_out_frames: 0, disabled: false, label: None, link_group: None, audio_detached: false, preserve_pitch: true, reversed_from: None, caption_source: None };
         doc.timelines[0].items.push(clip("a", 0, 0));
         doc.timelines[0].items.push(clip("b", 300, 300));
         doc.timelines[0].transitions.push(opencut_core::TransitionItem { id: "t".into(), r#type: "crossfade".into(), duration_in_frames: 10, outgoing_item_id: "a".into(), incoming_item_id: "b".into(), track_id: "V1".into(), enabled: true });
@@ -3690,6 +3689,7 @@ mod tests {
             audio_detached: false,
             preserve_pitch: true,
             reversed_from: None,
+            caption_source: None,
         });
         let resp = LocalTranscribeResponse {
             used_backend: "test".into(),

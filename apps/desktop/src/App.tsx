@@ -1655,9 +1655,31 @@ export function App() {
         asrSettings.language || "auto",
         asset.id
       );
-      insertCuesAsCaptionTrack(res.cues);
+      // 识别可能要几分钟：期间工程可能已修改或切换，用最新状态写字幕（不能用开始转写时的旧工程）
+      const done = `ASR 转写完成（${res.usedBackend}）`;
+      const current = docRef.current;
+      if (!current.assets.some((a) => a.id === asset.id)) {
+        setStatusMessage(`${done}，逐字稿已保存（工程已切换，没有写字幕）`);
+        return;
+      }
+      if (agentRunningRef.current) {
+        setStatusMessage(`${done}，逐字稿已保存。AI 正在修改工程，暂未写字幕，等它完成后再点一次转写`);
+        return;
+      }
+      await flushSaveRef.current();
+      const raw = await desktopBridge.runProjectTool(current.id, "edit_captions", {
+        action: "sync_from_transcript",
+        assetId: asset.id,
+      });
+      const r = raw
+        ? (JSON.parse(raw) as { clipCount?: number; syncedCaptionCount?: number; keptManualCaptionCount?: number })
+        : {};
       setStatusMessage(
-        `ASR 转写完成（${res.usedBackend}），已缓存逐字稿并写入 ${res.cues.length} 条字幕`
+        !r.clipCount
+          ? `${done}，逐字稿已保存。素材还没放到时间轴，放入后再点一次转写即可生成字幕`
+          : `${done}，已按时间轴位置写入 ${r.syncedCaptionCount ?? 0} 条字幕` +
+              (r.keptManualCaptionCount ? `，保留 ${r.keptManualCaptionCount} 条人工字幕` : "") +
+              "（⌘Z 可撤回）"
       );
     } catch (err) {
       setStatusMessage(`ASR 转写未完成：${String(err)}`);
@@ -1721,6 +1743,8 @@ export function App() {
     try {
       const cues = await desktopBridge.pickAndImportSrt();
       if (cues.length > 0) {
+        const existing = timeline.items.filter((i) => i.trackId === "C1" && i.kind === "text").length;
+        if (existing > 0 && !window.confirm(`导入的 ${cues.length} 条字幕会替换字幕轨上现有的 ${existing} 条（包括人工校对过的），继续吗？`)) return;
         insertCuesAsCaptionTrack(cues);
         setStatusMessage(`已导入 ${cues.length} 条 SRT 字幕至时间轴`);
       }

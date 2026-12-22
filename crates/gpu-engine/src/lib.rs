@@ -139,6 +139,7 @@ mod tests {
             audio_detached: false,
             preserve_pitch: true,
             reversed_from: None,
+            caption_source: None,
         });
         let full = comp.render_timeline_frame(&doc, 20, 64, 64).unwrap().frame;
         let half = comp.render_timeline_frame(&doc, 5, 64, 64).unwrap().frame;
@@ -251,6 +252,7 @@ mod tests {
                 audio_detached: false,
                 preserve_pitch: true,
                 reversed_from: None,
+                caption_source: None,
             });
         }
         tl.transitions.push(TransitionItem {

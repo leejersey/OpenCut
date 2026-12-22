@@ -255,6 +255,7 @@ mod tests {
             audio_detached: false,
             preserve_pitch: true,
             reversed_from: None,
+            caption_source: None,
         });
         let saved = store.save_project(doc.clone(), Some(doc.revision)).unwrap();
         let (tx, _rx) = tokio::sync::broadcast::channel(16);
