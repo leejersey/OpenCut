@@ -367,70 +367,18 @@ impl ClipTransform {
         out
     }
 
-    /// 在片段内第 `at_local` 帧处拆分关键帧：左段保留之前的，右段平移到新的帧 0；
-    /// 两侧在拆分点各补一个当前值关键帧，保证拆分后画面连续
+    /// 在片段内第 `at_local` 帧处拆分关键帧，右段平移到新的帧 0。切点所在的缓动按曲线子段切开，
+    /// 拆分后两侧的数值和变化速度都与原来一致（不会各自重新缓入缓出）
     pub fn split_keyframes(&self, at_local: i64) -> (Vec<TransformKeyframe>, Vec<TransformKeyframe>) {
-        if self.keyframes.is_empty() {
-            return (Vec::new(), Vec::new());
+        let keys = &self.keyframes;
+        // 修剪后可能有关键帧落在片段范围之外，一并保留（再拉长时仍可用）
+        let first = keys.iter().map(|k| k.frame).fold(at_local.min(0), i64::min);
+        let last = keys.iter().map(|k| k.frame).fold(at_local, i64::max);
+        let mut left = window_keyframes(keys, first, at_local);
+        for k in &mut left {
+            k.frame += first;
         }
-        let mut left = Vec::new();
-        let mut right = Vec::new();
-        for prop in KEYFRAME_PROPS {
-            let Some(v) = eval_prop(&self.keyframes, prop, at_local as f32) else {
-                continue;
-            };
-            let easing = self
-                .keyframes
-                .iter()
-                .filter(|k| k.prop == *prop && k.frame <= at_local)
-                .max_by_key(|k| k.frame)
-                .map(|k| k.easing.clone())
-                .unwrap_or_else(default_easing);
-            for k in self.keyframes.iter().filter(|k| k.prop == *prop) {
-                if k.frame < at_local {
-                    left.push(k.clone());
-                } else if k.frame > at_local {
-                    right.push(TransformKeyframe { frame: k.frame - at_local, ..k.clone() });
-                }
-            }
-            if *prop == "speed" {
-                // 速度曲线：切点所在段按原曲线每 4 帧采样成线性关键帧，保持形状与积分（与前端一致）
-                let own: Vec<&TransformKeyframe> = self.keyframes.iter().filter(|k| k.prop == "speed").collect();
-                let prev = own.iter().filter(|k| k.frame < at_local).map(|k| k.frame).max();
-                let next = own.iter().filter(|k| k.frame > at_local).map(|k| k.frame).min();
-                if let Some(last) = left.iter_mut().filter(|k| k.prop == "speed").max_by_key(|k| k.frame) {
-                    if last.easing != "hold" {
-                        last.easing = "linear".into();
-                    }
-                }
-                let sample = |f: i64| eval_prop(&self.keyframes, "speed", f as f32).unwrap_or(v);
-                if let Some(p) = prev {
-                    let mut f = p + 4;
-                    while f < at_local {
-                        left.push(TransformKeyframe { frame: f, prop: "speed".into(), value: sample(f), easing: "linear".into() });
-                        f += 4;
-                    }
-                }
-                if let Some(n) = next {
-                    let mut f = at_local + 4;
-                    while f < n {
-                        right.push(TransformKeyframe { frame: f - at_local, prop: "speed".into(), value: sample(f), easing: "linear".into() });
-                        f += 4;
-                    }
-                }
-                left.push(TransformKeyframe { frame: at_local, prop: "speed".into(), value: v, easing: "linear".into() });
-                right.push(TransformKeyframe {
-                    frame: 0,
-                    prop: "speed".into(),
-                    value: v,
-                    easing: if next.is_some() { "linear".into() } else { easing },
-                });
-                continue;
-            }
-            left.push(TransformKeyframe { frame: at_local, prop: prop.to_string(), value: v, easing: easing.clone() });
-            right.push(TransformKeyframe { frame: 0, prop: prop.to_string(), value: v, easing });
-        }
-        (left, right)
+        (left, window_keyframes(keys, at_local, last))
     }
 
     /// 片段开头被裁掉 `delta` 帧（delta>0）或向左延伸（delta<0）时，关键帧跟随内容平移
@@ -605,7 +553,11 @@ mod tests {
         let r = ClipTransform { keyframes: right, ..t.clone() };
         assert!((l.at(40.0).scale_x - before.scale_x).abs() < 1e-5);
         assert!((r.at(0.0).scale_x - before.scale_x).abs() < 1e-5);
-        assert!((r.at(60.0).scale_x - t.at(100.0).scale_x).abs() < 1e-5);
+        // 逐帧与分割前一致：切点处不会重新缓入缓出
+        for f in 0..=100 {
+            let got = if f < 40 { l.at(f as f32) } else { r.at((f - 40) as f32) };
+            assert!((got.scale_x - t.at(f as f32).scale_x).abs() < 1e-4, "第 {f} 帧");
+        }
     }
 
     #[test]

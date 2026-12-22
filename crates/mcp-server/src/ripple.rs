@@ -3,7 +3,8 @@
 //! B-Roll、贴纸、音效、标记等挂在某句口播上的内容，剪完后跟随那句口播的新位置；
 //! 落在被删区间里的内容吸附到切点；口播区间之后的内容整体前移。
 
-use opencut_core::{ClipKind, Timeline, TimelineItem};
+use opencut_core::{ClipKind, Timeline, TimelineItem, TransitionItem};
+use std::collections::{HashMap, HashSet};
 
 /// 一段保留内容：旧时间轴 `[old_start, old_end)` 平移到 `new_start`（时长不变，允许乱序以支持调换语序）
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -139,6 +140,34 @@ where
         }
     }
     report
+}
+
+/// 片段重建后恢复转场。`origin`：新片段 ID → 它取自哪个旧片段。
+/// 转场两侧的旧片段在新时间轴上仍前后相接时，接到新的切点上；否则删除
+pub fn carry_transitions(tl: &mut Timeline, origin: &HashMap<String, String>) {
+    let replaced: HashSet<&String> = origin.values().collect();
+    let old_id = |i: &TimelineItem| origin.get(&i.id).unwrap_or(&i.id).clone();
+    let ids: HashSet<&String> = tl.items.iter().map(|i| &i.id).collect();
+    let mut kept = Vec::with_capacity(tl.transitions.len());
+    for t in &tl.transitions {
+        if !replaced.contains(&t.outgoing_item_id) && !replaced.contains(&t.incoming_item_id) {
+            if ids.contains(&t.outgoing_item_id) && ids.contains(&t.incoming_item_id) {
+                kept.push(t.clone());
+            }
+            continue;
+        }
+        let pair = tl.items.iter().filter(|a| a.track_id == t.track_id && old_id(a) == t.outgoing_item_id).find_map(|a| {
+            let cut = a.start_frame + a.duration_in_frames;
+            let b = tl.items.iter().find(|b| {
+                b.track_id == t.track_id && b.start_frame == cut && b.id != a.id && old_id(b) == t.incoming_item_id
+            })?;
+            Some((a.id.clone(), b.id.clone()))
+        });
+        if let Some((outgoing_item_id, incoming_item_id)) = pair {
+            kept.push(TransitionItem { outgoing_item_id, incoming_item_id, ..t.clone() });
+        }
+    }
+    tl.transitions = kept;
 }
 
 pub fn is_caption_item(item: &TimelineItem) -> bool {

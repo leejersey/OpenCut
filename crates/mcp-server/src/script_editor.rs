@@ -12,7 +12,7 @@
 
 use crate::cut_snap::{frames_covering, snap_span, EnergyEnvelope, WordBounds, SNAP_PAD_MS};
 use crate::caption_sync::{sync_captions, AutoCaptions, CaptionMapping, CaptionSeg};
-use crate::ripple::{clear_captions_in_span, is_caption_item, ripple_linked_items, RippleMap, RippleSeg};
+use crate::ripple::{carry_transitions, clear_captions_in_span, is_caption_item, ripple_linked_items, RippleMap, RippleSeg};
 use opencut_core::{
     clip_ops, CaptionSource, ClipFilters, ClipKind, ClipTransform, ProjectDoc, SpeedMap, Timeline, TimelineItem,
 };
@@ -1273,7 +1273,10 @@ fn commit_word_sequence_to_timeline(
 
         if let Some(last) = spans.last_mut() {
             let same_asset = last.asset_id == w.asset_id;
-            let mergeable = can_merge(&last.template, &w.template_item);
+            let mergeable = can_merge(&last.template, &w.template_item)
+                && !tl.transitions.iter().any(|t| {
+                    t.outgoing_item_id == last.template.id && t.incoming_item_id == w.template_item.id
+                });
 
             // 源上两字之间夹着别的字（即被删掉的字）时绝不能合并，否则删掉的短词会被整段带回成片
             let consecutive_in_source = bounds
@@ -1408,6 +1411,8 @@ fn write_spans_to_timeline(
     let mut prev_src_frames: Option<(String, i64, i64)> = None;
     let mut new_clips: Vec<TimelineItem> = Vec::with_capacity(spans.len());
     let mut mapping_by_asset = CaptionMapping::new();
+    // 新片段 → 取自哪个旧片段，用于恢复转场
+    let mut origin: HashMap<String, String> = HashMap::with_capacity(spans.len());
 
     for (idx, sp) in spans.iter().enumerate() {
         // 帧对齐：开头向下、结尾向上取整，绝不因帧网格切进发音；
@@ -1439,6 +1444,7 @@ fn write_spans_to_timeline(
         ripple_segs.push(RippleSeg::for_piece(&sp.template, local_start, &clip));
 
         cursor_frame += clip.duration_in_frames;
+        origin.insert(clip.id.clone(), sp.template.id.clone());
         new_clips.push(clip);
     }
 
@@ -1451,12 +1457,6 @@ fn write_spans_to_timeline(
     });
     let first_id = new_clips.first().map(|c| c.id.clone());
     tl.items.extend(new_clips.iter().cloned());
-    // 口播片段已重建（ID 全部更换）：清理引用了旧片段的转场
-    {
-        let ids: std::collections::HashSet<&str> = tl.items.iter().map(|i| i.id.as_str()).collect();
-        tl.transitions
-            .retain(|t| ids.contains(t.outgoing_item_id.as_str()) && ids.contains(t.incoming_item_id.as_str()));
-    }
     tl.selected_id = first_id.clone();
     tl.selected_ids = first_id.into_iter().collect();
 
@@ -1475,6 +1475,7 @@ fn write_spans_to_timeline(
     }
     // 已分离原声的视频：按新的口播片段重建对齐的音频，保证声画同步
     tl.rebuild_linked_audio(track_id, Some(&before));
+    carry_transitions(tl, &origin);
     let synced_captions = if sync_captions {
         rebuild_synced_captions(tl, store, &mapping_by_asset)
     } else {
@@ -3082,6 +3083,37 @@ mod tests {
     }
 
     #[test]
+    fn recut_keeps_transitions_between_clips_that_stay_adjacent() {
+        // 源 0~45 / 45~258 / 258~480 三段，画面相同、源上连续；两个切点各有转场
+        let setup = || {
+            let (mut doc, store) = seed_demo_project_and_store();
+            let tl = &mut doc.timelines[0];
+            let mut mid = opencut_core::edit::split_off(&mut tl.items[0], 45, "mid".into());
+            let last = opencut_core::edit::split_off(&mut mid, 213, "last".into());
+            tl.items.extend([mid, last]);
+            for (id, a, b) in [("t1", "clip_main", "mid"), ("t2", "mid", "last")] {
+                tl.transitions.push(opencut_core::TransitionItem { id: id.into(), r#type: "dip-black".into(), duration_in_frames: 10, outgoing_item_id: a.into(), incoming_item_id: b.into(), track_id: "V1".into(), enabled: true });
+            }
+            (doc, store)
+        };
+        let resolved = |doc: &ProjectDoc| -> Vec<(String, i64, i64)> {
+            doc.timelines[0].resolved_transitions().iter().map(|t| (t.transition.id.clone(), t.outgoing.src_in_frame, t.incoming.src_in_frame)).collect()
+        };
+
+        let (mut doc, store) = setup();
+        cut_words(&mut doc, &store, "念错了", "~~念错了~~");
+        let r = resolved(&doc);
+        assert_eq!(r.iter().map(|t| t.0.as_str()).collect::<Vec<_>>(), ["t1", "t2"]);
+        assert_eq!(r[0].2, 45, "转场仍在原来的切点");
+        assert_eq!(doc.timelines[0].transitions.len(), 2);
+
+        // 中间一段整段删掉：两侧不再是原来的两个片段，转场随之删除
+        let (mut doc, store) = setup();
+        apply_segment_plan(&mut doc, &store, None, None, Some(&["s1".into()]), None, false, true, 60, true, false).unwrap();
+        assert!(doc.timelines[0].transitions.is_empty());
+    }
+
+    #[test]
     fn recut_keeps_detached_audio_in_sync_with_its_volume_animation() {
         let (mut doc, store) = seed_demo_project_and_store();
         let v = &mut doc.timelines[0].items[0];
@@ -3191,6 +3223,9 @@ mod tests {
         let clip = &mut doc.timelines[0].items[0];
         clip.transform = opencut_core::apply_zoom_preset(&clip.transform, "slow-zoom-in", 480, 0.5, (0.5, 0.5)).unwrap();
         let old = speech_clips(&doc);
+        // 口播后面接一张图片，切点有转场
+        doc.timelines[0].items.push(overlay("outro", "V1", ClipKind::Image, 480, 60, None));
+        doc.timelines[0].transitions.push(opencut_core::TransitionItem { id: "t".into(), r#type: "crossfade".into(), duration_in_frames: 10, outgoing_item_id: "clip_main".into(), incoming_item_id: "outro".into(), track_id: "V1".into(), enabled: true });
         let store = Arc::new(store);
         let saved = store.save_project(doc, None).expect("save");
         let (tx, _rx) = tokio::sync::broadcast::channel(4);
@@ -3217,7 +3252,10 @@ mod tests {
 
         let doc = store.load_project(&saved.id).unwrap().unwrap();
         let tl = &doc.timelines[0];
-        assert_animation_follows_content(&old, &speech_clips(&doc));
+        let speech: Vec<TimelineItem> = speech_clips(&doc).into_iter().filter(|c| c.kind == ClipKind::Video).collect();
+        assert_animation_follows_content(&old, &speech);
+        let t = tl.resolved_transitions();
+        assert_eq!((t.len(), t[0].outgoing.id.as_str(), t[0].cut_frame), (1, speech[1].id.as_str(), 480 - 84), "转场跟到后半段的结尾");
         let broll = tl.items.iter().find(|i| i.id == "broll").unwrap();
         assert_eq!(broll.start_frame, 300 - 84, "B-Roll 跟随后半段口播前移");
         let music = tl.items.iter().find(|i| i.id == "music").unwrap();

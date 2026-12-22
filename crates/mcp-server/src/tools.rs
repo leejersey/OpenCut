@@ -1881,10 +1881,9 @@ fn dispatch_tool(state: &McpServerState, name: &str, args: &Value) -> Result<Val
             tl.items.extend(new_clips.iter().cloned());
             // 已分离原声的视频：按新片段重建对齐的音频
             tl.rebuild_linked_audio(&track_id, Some(&before));
-            // 原片段已被拆成新片段：清理引用了它的转场
-            let ids: std::collections::HashSet<&str> = tl.items.iter().map(|i| i.id.as_str()).collect();
-            tl.transitions
-                .retain(|t| ids.contains(t.outgoing_item_id.as_str()) && ids.contains(t.incoming_item_id.as_str()));
+            // 原片段已被拆成新片段：两端的转场接到新的首尾片段上
+            let origin = new_clips.iter().map(|c| (c.id.clone(), target_item.id.clone())).collect();
+            crate::ripple::carry_transitions(tl, &origin);
             tl.selected_id = first_new_id.clone();
             tl.selected_ids = first_new_id.into_iter().collect();
 
