@@ -195,17 +195,77 @@ pub fn mix_timeline_window(
     frame_count: i64,
     spec: &AudioEngineSpec,
 ) -> Vec<f32> {
-    let mut out = mix_timeline_window_raw(timeline, asset_audio, start_frame, frame_count, spec);
-    // 软削波保护
-    for s in &mut out {
-        if *s > 1.0 || *s < -1.0 {
-            *s = s.tanh();
-        }
-    }
+    // 限幅要看到窗口前后一小段声音，才能保证分窗与整段结果一致
+    let margin = limiter_margin_frames(timeline.fps);
+    let spf = spec.sample_rate as f64 / timeline.fps.max(1) as f64;
+    let origin = |f: i64| (f as f64 * spf).round() as i64;
+    let mixed = mix_timeline_window_raw(timeline, asset_audio, start_frame - margin, frame_count + margin * 2, spec);
+    let skip = (origin(start_frame) - origin(start_frame - margin)) as usize;
+    let total = (frame_count.max(0) as f64 * spf).round() as usize;
+    let mut out = limit_peaks(&mixed, spec.sample_rate);
+    out.drain(..(skip * 2).min(out.len()));
+    out.resize(total * 2, 0.0);
     out
 }
 
-/// 同 `mix_timeline_window`，但不做软削波：用于测量混音是否超过 0 dBFS（爆音检测）
+/// 限幅器：峰值前后保持压低的时长。10ms 覆盖 50Hz 以上的半个周期，低音不会被逐周期地忽大忽小
+const LIMIT_HOLD_SEC: f64 = 0.010;
+/// 增益平滑的半宽（必须不大于保持时长，才能保证峰值处已压到位）
+const LIMIT_SMOOTH_SEC: f64 = 0.005;
+
+/// 限幅需要的窗口前后余量（帧）
+pub fn limiter_margin_frames(fps: u32) -> i64 {
+    ((LIMIT_HOLD_SEC + LIMIT_SMOOTH_SEC) * fps.max(1) as f64).ceil() as i64
+}
+
+/// 前瞻限幅：超过 0 dBFS 的地方提前平滑压低音量，不改变波形形状（没有超限的声音原样返回）。
+/// 增益只取决于前后固定范围内的采样（无状态），左右声道用同一增益以保持声像。
+fn limit_peaks(input: &[f32], sample_rate: u32) -> Vec<f32> {
+    if input.iter().all(|s| s.abs() <= 1.0) {
+        return input.to_vec();
+    }
+    let n = input.len() / 2;
+    let hold = (LIMIT_HOLD_SEC * sample_rate as f64) as usize;
+    let half = (LIMIT_SMOOTH_SEC * sample_rate as f64 / 2.0) as usize;
+    // 1) 每个采样需要的压低量（1 - 增益），取前后 hold 范围内的最大值（单调队列）
+    let need = |i: usize| (1.0 - 1.0 / (input[i * 2].abs().max(input[i * 2 + 1].abs()) as f64).max(1.0)).max(0.0);
+    let mut queue: std::collections::VecDeque<(usize, f64)> = std::collections::VecDeque::new();
+    let mut cut = vec![0.0_f64; n];
+    let mut next = 0;
+    for (i, c) in cut.iter_mut().enumerate() {
+        while next < n && next <= i + hold {
+            let v = need(next);
+            while queue.back().is_some_and(|b| b.1 <= v) {
+                queue.pop_back();
+            }
+            queue.push_back((next, v));
+            next += 1;
+        }
+        while queue.front().is_some_and(|f| f.0 + hold < i) {
+            queue.pop_front();
+        }
+        *c = queue.front().map_or(0.0, |f| f.1);
+    }
+    // 2) 两次滑动平均（合起来是三角窗）：增益变化连续、没有折角
+    for _ in 0..2 {
+        let mut sums = Vec::with_capacity(n + 1);
+        sums.push(0.0_f64);
+        for v in &cut {
+            sums.push(sums[sums.len() - 1] + v);
+        }
+        let width = (half * 2 + 1) as f64;
+        for (i, c) in cut.iter_mut().enumerate() {
+            *c = (sums[(i + half + 1).min(n)] - sums[i.saturating_sub(half)]) / width;
+        }
+    }
+    input
+        .iter()
+        .enumerate()
+        .map(|(i, s)| (*s as f64 * (1.0 - cut[i / 2])).clamp(-1.0, 1.0) as f32)
+        .collect()
+}
+
+/// 同 `mix_timeline_window`，但不做限幅：用于测量混音是否超过 0 dBFS（爆音检测）
 pub fn mix_timeline_window_raw(
     timeline: &Timeline,
     asset_audio: &HashMap<String, DecodedAudioSource>,
@@ -877,5 +937,53 @@ mod tests {
         }
         let max_diff = windowed.iter().zip(&full).map(|(a, b)| (a - b).abs()).fold(0.0_f32, f32::max);
         assert!(max_diff < 1e-5, "分窗闪避应与整段一致: {max_diff}");
+    }
+
+    #[test]
+    fn overload_is_limited_without_jumps_and_windowing_is_exact() {
+        let sine = |hz: f64, amp: f64| -> Vec<f32> {
+            (0..48_000 * 2)
+                .flat_map(|i| {
+                    let v = (amp * (std::f64::consts::TAU * hz * i as f64 / 48_000.0).sin()) as f32;
+                    [v, v * 0.5]
+                })
+                .collect()
+        };
+        let spec = AudioEngineSpec::default();
+        for hz in [60.0, 440.0, 1000.0] {
+            let mut map = HashMap::new();
+            map.insert("a".to_string(), DecodedAudioSource { sample_rate: 48_000, channels: 2, interleaved: sine(hz, 0.7), kept_segments: None, src_offset_frames: 0, extra_spans: Vec::new() });
+            let mut tl = Timeline::new_default("tl_l", "主轴");
+            tl.fps = 30;
+            let mut quiet = clip("q", 0, 30, 0);
+            quiet.source_asset_id = Some("a".into());
+            let mut loud = clip("l", 30, 30, 30);
+            loud.source_asset_id = Some("a".into());
+            loud.volume = 1.6; // 峰值 1.12
+            tl.items.push(quiet);
+            tl.items.push(loud);
+
+            let full = mix_timeline_window(&tl, &map, 0, 60, &spec);
+            let raw = mix_timeline_window_raw(&tl, &map, 0, 60, &spec);
+            let peak = full.iter().fold(0.0_f32, |m, v| m.max(v.abs()));
+            assert!(peak <= 1.0 && peak > 0.98, "{hz}Hz 压到满幅以内且不过度压低: {peak}");
+            // 相邻采样的跳变不超过波形本身的斜率（旧的 tanh 会跳 0.23）
+            let step = |b: &[f32]| b.chunks_exact(2).zip(b[2..].chunks_exact(2)).map(|(x, y)| (y[0] - x[0]).abs()).fold(0.0_f32, f32::max);
+            assert!(step(&full) <= step(&raw) + 1e-3, "{hz}Hz 不应有跳变: {} / {}", step(&full), step(&raw));
+            // 没超限的部分原样保留；稳定超限段的波形只是等比缩小（不失真），左右声道比例不变
+            assert_eq!(&full[..90_000], &raw[..90_000]);
+            let (a, b) = (120_000, 170_000);
+            let g = full[a..b].iter().zip(&raw[a..b]).map(|(x, y)| (x * y) as f64).sum::<f64>()
+                / raw[a..b].iter().map(|y| (y * y) as f64).sum::<f64>();
+            let err = full[a..b].iter().zip(&raw[a..b]).map(|(x, y)| (*x as f64 - *y as f64 * g).abs()).fold(0.0, f64::max);
+            assert!(err < 2e-3, "{hz}Hz 失真 {err}");
+
+            let mut windowed = Vec::new();
+            for (s, e) in [(0, 7), (7, 30), (30, 31), (31, 45), (45, 60)] {
+                windowed.extend(mix_timeline_window(&tl, &map, s, e - s, &spec));
+            }
+            let diff = windowed.iter().zip(&full).map(|(x, y)| (x - y).abs()).fold(0.0_f32, f32::max);
+            assert!(windowed.len() == full.len() && diff < 1e-5, "{hz}Hz 分窗与整段一致: {diff}");
+        }
     }
 }

@@ -44,12 +44,14 @@ pub fn reverse_segment(
             continue;
         }
         let part = work.join(format!("part_{:05}.mov", n - 1 - i));
+        // 声音先对齐到本块起点并补足到整块时长再倒放，否则首尾缺声音的块倒放后会错位
+        let audio_filter = format!("{},apad=whole_dur={cd:.6},atrim=end={cd:.6},areverse", crate::aligned_audio_filter(48_000));
         let mut cmd = Command::new(&ffmpeg);
         cmd.args(["-v", "error", "-nostdin", "-y", "-ss", &format!("{cs:.6}"), "-t", &format!("{cd:.6}"), "-i"])
             .arg(src)
             .args(["-map", "0:v:0", "-vf", "reverse,format=yuv420p", "-c:v", "h264_videotoolbox", "-b:v", "20M", "-allow_sw", "1"]);
         if probe.has_audio {
-            cmd.args(["-map", "0:a:0", "-af", "areverse", "-c:a", "pcm_s16le", "-ar", "48000", "-ac", "2"]);
+            cmd.args(["-map", "0:a:0", "-af", &audio_filter, "-c:a", "pcm_s16le", "-ar", "48000", "-ac", "2"]);
         }
         cmd.arg(&part);
         if run(&mut cmd).is_err() {
@@ -60,7 +62,7 @@ pub fn reverse_segment(
                 .args(["-map", "0:v:0", "-vf", "reverse,format=yuv420p"])
                 .args(crate::h264_encoder_args(crate::software_h264_encoder(), "20M", &["-preset", "veryfast", "-crf", "18"]));
             if probe.has_audio {
-                cmd.args(["-map", "0:a:0", "-af", "areverse", "-c:a", "pcm_s16le", "-ar", "48000", "-ac", "2"]);
+                cmd.args(["-map", "0:a:0", "-af", &audio_filter, "-c:a", "pcm_s16le", "-ar", "48000", "-ac", "2"]);
             }
             cmd.arg(&part);
             run(&mut cmd)?;

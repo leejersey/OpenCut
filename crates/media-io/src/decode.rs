@@ -151,6 +151,15 @@ pub fn extract_pcm_f32(path: &Path, sample_rate: u32, channels: u16) -> MediaIoR
     extract_pcm_f32_range(path, sample_rate, channels, 0.0, None)
 }
 
+/// 区间解码的提前量（秒）
+const SEEK_PREROLL_SEC: f64 = 2.0;
+
+/// 让声音按文件时间轴对齐的滤镜：声音比画面晚开始、或中途有缺口时补静音。
+/// 不加的话 ffmpeg 输出裸 PCM 会直接丢掉起始偏移，声音整体提前。
+pub fn aligned_audio_filter(sample_rate: u32) -> String {
+    format!("aresample={sample_rate}:async=1:first_pts=0")
+}
+
 /// 仅解码源素材 `[start_sec, start_sec + duration_sec)` 区间的 PCM（导出时避免整片长素材全量入内存）
 pub fn extract_pcm_f32_range(
     path: &Path,
@@ -160,13 +169,19 @@ pub fn extract_pcm_f32_range(
     duration_sec: Option<f64>,
 ) -> MediaIoResult<Vec<f32>> {
     let file_url = format!("file:{}", path.display());
+    let start_sec = start_sec.max(0.0);
+    // 提前一点开始解码再精确裁掉：画面比声音晚开始的文件，直接 seek 会落到首个画面关键帧而丢掉之前的声音
+    let seek = (start_sec - SEEK_PREROLL_SEC).max(0.0);
+    let from = ((start_sec - seek) * sample_rate as f64).round() as u64;
+    let mut filter = format!("{},atrim=start_sample={from}", aligned_audio_filter(sample_rate));
     let mut cmd = Command::new(resolve_ffmpeg_bin());
     cmd.args(["-v", "error", "-nostdin"]);
-    if start_sec > 0.0005 {
-        cmd.args(["-ss", &format!("{start_sec:.6}")]);
+    if seek > 0.0 {
+        cmd.args(["-ss", &format!("{seek:.6}")]);
     }
     if let Some(d) = duration_sec.filter(|d| *d > 0.0) {
-        cmd.args(["-t", &format!("{d:.6}")]);
+        cmd.args(["-t", &format!("{:.6}", start_sec - seek + d + 0.1)]);
+        filter.push_str(&format!(":end_sample={}", from + (d * sample_rate as f64).round() as u64));
     }
     let output = cmd
         .args([
@@ -175,6 +190,8 @@ pub fn extract_pcm_f32_range(
             "-i",
             &file_url,
             "-vn",
+            "-af",
+            &filter,
             "-acodec",
             "pcm_f32le",
             "-ar",
@@ -220,7 +237,7 @@ pub fn compute_waveform_peaks(path: &Path, buckets: usize) -> MediaIoResult<Vec<
     let file_url = format!("file:{}", path.display());
     let mut child = Command::new(resolve_ffmpeg_bin())
         .args(["-v", "error", "-nostdin", "-protocol_whitelist", "file", "-i", &file_url])
-        .args(["-vn", "-acodec", "pcm_f32le", "-ar", "8000", "-ac", "1", "-f", "f32le", "pipe:1"])
+        .args(["-vn", "-af", &aligned_audio_filter(8_000), "-acodec", "pcm_f32le", "-ar", "8000", "-ac", "1", "-f", "f32le", "pipe:1"])
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null())
@@ -426,7 +443,7 @@ pub fn detect_audio_silences(
         .unwrap_or(0.0);
 
     let file_url = format!("file:{}", path.display());
-    let af = format!("silencedetect=noise={clamped_db:.1}dB:d={clamped_dur:.3}");
+    let af = format!("aresample=async=1:first_pts=0,silencedetect=noise={clamped_db:.1}dB:d={clamped_dur:.3}");
     let output = Command::new(resolve_ffmpeg_bin())
         .args([
             "-v",
@@ -507,5 +524,78 @@ mod waveform_tests {
         let diff: f32 = streamed.iter().zip(&full).map(|(a, b)| (a - b).abs()).fold(0.0, f32::max);
         assert!(diff < 0.15, "与整段解码结果一致（最大差 {diff}）");
         let _ = std::fs::remove_file(&p);
+    }
+}
+
+#[cfg(test)]
+mod align_tests {
+    use super::*;
+
+    const EXPR: &str = "aevalsrc=0.5*sin(2*PI*(200+100*t)*t):s=48000:d=6";
+
+    /// 扫频信号在任意时刻都可核对；`offset` 为声音在文件中的开始时间
+    fn error_at(pcm: &[f32], start: f64, offset: f64) -> f64 {
+        let diff: f64 = pcm
+            .iter()
+            .enumerate()
+            .map(|(i, v)| {
+                let t = start + i as f64 / 48_000.0 - offset;
+                let want = if (0.0..6.0).contains(&t) { 0.5 * (std::f64::consts::TAU * (200.0 + 100.0 * t) * t).sin() } else { 0.0 };
+                (*v as f64 - want).powi(2)
+            })
+            .sum();
+        (diff / pcm.len().max(1) as f64).sqrt()
+    }
+
+    /// 声音实际错位多少毫秒（在 ±3ms 内找最吻合的位置），以及该位置的残余误差
+    fn shift_ms(pcm: &[f32], start: f64, offset: f64) -> (f64, f64) {
+        (-60..=60)
+            .map(|k| k as f64 * 0.05)
+            .map(|ms| (ms, error_at(pcm, start, offset + ms / 1000.0)))
+            .min_by(|a, b| a.1.total_cmp(&b.1))
+            .unwrap()
+    }
+
+    #[test]
+    fn audio_keeps_its_offset_when_streams_start_at_different_times() {
+        let dir = std::env::temp_dir().join(format!("opencut_align_{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let video = "testsrc=s=160x90:r=30:d=6";
+        // (文件, 画面晚开始, 声音晚开始)
+        for (name, v_off, a_off) in [("alate.mp4", "0", "0.7"), ("alate.mkv", "0", "0.7"), ("vlate.mp4", "0.5", "0"), ("same.mp4", "0", "0")] {
+            let p = dir.join(name);
+            let ok = Command::new("ffmpeg")
+                .args(["-v", "error", "-y", "-itsoffset", v_off, "-f", "lavfi", "-i", video, "-itsoffset", a_off, "-f", "lavfi", "-i", EXPR])
+                .args(["-map", "0", "-map", "1", "-c:v", "libx264", "-g", "60", "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "256k", "-ac", "2"])
+                .arg(&p)
+                .status()
+                .unwrap()
+                .success();
+            assert!(ok);
+            let offset: f64 = a_off.parse().unwrap();
+            for start in [0.0, 0.3, 1.0, 2.5, 3.17, 5.0] {
+                let pcm = extract_pcm_f32_range(&p, 48_000, 1, start, Some(1.0)).unwrap();
+                assert_eq!(pcm.len(), 48_000, "{name}@{start} 长度");
+                let (ms, residual) = shift_ms(&pcm, start, offset);
+                // MKV 时间戳只有毫秒精度
+                assert!(ms.abs() <= if name.ends_with("mkv") { 1.0 } else { 0.1 }, "{name}@{start}: 错位 {ms}ms");
+                assert!(residual < 0.05, "{name}@{start}: 残余误差 {residual}（可能丢了一段声音）");
+            }
+            // 整段都在声音开始之前：没有声音，也不报错
+            if offset > 0.0 {
+                let pcm = extract_pcm_f32_range(&p, 48_000, 1, 0.0, Some(0.5)).unwrap();
+                assert!(pcm.iter().all(|v| v.abs() < 1e-3));
+            }
+            // 预览用的规整 PCM、波形与区间解码一致
+            let cache = crate::DerivativeCache::new(dir.join("cache")).unwrap();
+            let pcm = read_conformed_pcm(&cache.build_conformed_pcm(&p).unwrap(), 48_000 * 2, 48_000).unwrap();
+            let mono: Vec<f32> = pcm.chunks_exact(2).map(|c| (c[0] + c[1]) * std::f32::consts::FRAC_1_SQRT_2).collect();
+            let (ms, residual) = shift_ms(&mono, 2.0, offset);
+            assert!(ms.abs() <= 1.0 && residual < 0.05, "{name} 规整 PCM: {ms}ms / {residual}");
+            let probe = probe_media_file(&p).unwrap();
+            assert!((probe.audio_start_sec.unwrap() - offset).abs() < 0.03, "{name} {probe:?}");
+            assert!((probe.audio_end_sec.unwrap() - offset - 6.0).abs() < 0.05, "{name} {probe:?}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

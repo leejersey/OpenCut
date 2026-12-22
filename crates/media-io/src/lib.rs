@@ -15,7 +15,7 @@ pub use proxy::{needs_proxy, ProxyEvent, ProxyQueue, ProxyStatus, ProxyStore};
 pub use relink::{check_paths_exist, file_fingerprint, find_relink_candidates, RelinkMatch, RelinkReport, RelinkTarget};
 pub use stream_decoder::VideoStreamDecoder;
 pub use decode::{
-    compute_energy_envelope, compute_waveform_peaks, decode_frame_rgba, detect_audio_silences, encode_rgba_to_png,
+    aligned_audio_filter, compute_energy_envelope, compute_waveform_peaks, decode_frame_rgba, detect_audio_silences, encode_rgba_to_png,
     extract_pcm_f32, extract_pcm_f32_range, measure_integrated_loudness, parse_ebur128_integrated,
     parse_silencedetect_output, read_conformed_pcm, RgbaFrame, SilenceDetectionReport, TimeRangeSec,
 };
@@ -54,6 +54,11 @@ pub struct MediaProbeInfo {
     pub video_duration_sec: Option<f64>,
     #[serde(default)]
     pub audio_duration_sec: Option<f64>,
+    /// 声音流相对文件开头的起止时间（声音可以比画面晚开始）
+    #[serde(default)]
+    pub audio_start_sec: Option<f64>,
+    #[serde(default)]
+    pub audio_end_sec: Option<f64>,
 }
 
 /// 流时长：优先 stream.duration，MKV 等写在 tags.DURATION（"00:28:51.229000000"）
@@ -192,7 +197,11 @@ pub fn probe_media_file(path: &Path) -> MediaIoResult<MediaProbeInfo> {
         audio_codec: None,
         video_duration_sec: None,
         audio_duration_sec: None,
+        audio_start_sec: None,
+        audio_end_sec: None,
     };
+    let secs = |v: &serde_json::Value| v.as_str().and_then(|s| s.parse::<f64>().ok());
+    let file_start = secs(&v["format"]["start_time"]).unwrap_or(0.0);
 
     if let Some(streams) = v["streams"].as_array() {
         for s in streams {
@@ -209,6 +218,11 @@ pub fn probe_media_file(path: &Path) -> MediaIoResult<MediaProbeInfo> {
                     info.has_audio = true;
                     info.audio_codec = s["codec_name"].as_str().map(str::to_string);
                     info.audio_duration_sec = stream_duration(s);
+                    let start = (secs(&s["start_time"]).unwrap_or(file_start) - file_start).max(0.0);
+                    info.audio_start_sec = Some(start);
+                    // MKV 的 DURATION 标签本身就是结束时间，不再叠加起始偏移
+                    let offset = if s["duration"].is_string() { start } else { 0.0 };
+                    info.audio_end_sec = info.audio_duration_sec.map(|d| d + offset);
                 }
                 _ => {}
             }

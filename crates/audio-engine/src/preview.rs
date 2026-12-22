@@ -63,7 +63,7 @@ impl PreviewAudioMixer {
         } else {
             0
         };
-        let handle_frames = 1 + transition_frames.max(ducking_frames);
+        let handle_frames = 1 + transition_frames.max(ducking_frames) + crate::limiter_margin_frames(tl.fps);
 
         // 汇总窗口内每个素材实际需要的源区间（秒）
         let mut needed: HashMap<&str, Vec<(f64, f64)>> = HashMap::new();

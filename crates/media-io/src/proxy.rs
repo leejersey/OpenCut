@@ -668,6 +668,8 @@ mod tests {
             audio_codec: Some("aac".into()),
             video_duration_sec: None,
             audio_duration_sec: None,
+            audio_start_sec: None,
+            audio_end_sec: None,
         };
         assert!(!needs_proxy(&probe("h264", 1920, 1080, 30.0)));
         assert!(!needs_proxy(&probe("h264", 1080, 1920, 60.0)), "竖屏 1080p");

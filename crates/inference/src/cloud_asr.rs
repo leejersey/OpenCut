@@ -312,6 +312,8 @@ fn extract_full_wav_16k(media_path: &Path, out_wav: &Path) -> InferenceResult<()
             "-i",
             &file_url,
             "-vn",
+            "-af",
+            &opencut_media_io::aligned_audio_filter(16_000),
             "-ac",
             "1",
             "-ar",

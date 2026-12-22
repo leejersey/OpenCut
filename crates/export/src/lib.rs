@@ -183,7 +183,7 @@ pub fn decode_timeline_audio(
         let path_str = asset.original_file_path.as_deref().unwrap_or(asset.src.as_str());
         let path = Path::new(path_str);
         let mut pieces: Vec<PcmSpan> = Vec::new();
-        let mut audio_stream_duration: Option<Option<f64>> = None;
+        let mut audio_range: Option<Option<(f64, f64)>> = None;
         for (start, end) in merge_audio_spans(spans) {
             match extract_pcm_f32_range(path, INTERNAL_SAMPLE_RATE, INTERNAL_CHANNELS, start, Some(end - start)) {
                 Ok(pcm) => {
@@ -191,10 +191,18 @@ pub fn decode_timeline_audio(
                     // （声音流可以比画面短，例如只录了前一段声音，不能用整个文件的时长判断）
                     let got = pcm.len() as f64 / INTERNAL_CHANNELS as f64 / INTERNAL_SAMPLE_RATE as f64;
                     let short = asset.duration_sec.is_none_or(|t| got + 0.5 < (end.min(t) - start));
-                    let audio_total = if short { audio_stream_duration.get_or_insert_with(|| probe_media_file(path).ok().and_then(|p| p.audio_duration_sec)).as_ref().copied() } else { None };
-                    if let Some(total) = audio_total {
+                    let range = if short {
+                        *audio_range.get_or_insert_with(|| {
+                            probe_media_file(path).ok().and_then(|p| Some((p.audio_start_sec.unwrap_or(0.0), p.audio_end_sec?)))
+                        })
+                    } else {
+                        None
+                    };
+                    if let Some((audio_start, total)) = range {
                         let want = (end.min(total) - start).max(0.0);
-                        if got + 0.5 < want {
+                        // 整段都在声音开始之前（声音比画面晚开始）本来就没有声音
+                        let before_audio = got < 0.01 && end - 0.1 <= audio_start;
+                        if got + 0.5 < want && !before_audio {
                             return Err(ExportError::Audio(format!(
                                 "素材「{}」的声音在 {} 之后读不出来（文件可能损坏或不完整）。为避免成片缺声音已停止导出",
                                 asset.name,
@@ -1238,6 +1246,69 @@ mod tests {
             let (p, e) = (pixel(&proxy), pixel(&export(&src, false)));
             assert!(close(p, e, 4), "{name}: 代理 {p:?} 与成片 {e:?} 应一致");
             assert!(!close(e, [0x90, 0x70, 0x60], 8), "{name}: 应做过色调映射 {e:?}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 声音比画面晚 1.2 秒开始的素材：成片里声音仍在 1.2 秒处；只用到声音开始前的片段也能导出
+    #[test]
+    fn late_audio_stays_in_place_after_export() {
+        let dir = std::env::temp_dir().join(format!("opencut_late_{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let src = dir.join("late.mp4");
+        let ok = Command::new("ffmpeg")
+            .args(["-v", "error", "-y", "-f", "lavfi", "-i", "testsrc=s=160x90:r=30:d=4", "-itsoffset", "1.2", "-f", "lavfi", "-i", "sine=frequency=440:duration=2.8"])
+            .args(["-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac"])
+            .arg(&src)
+            .status()
+            .unwrap()
+            .success();
+        assert!(ok);
+        let first_sound = |p: &Path| -> Option<f64> {
+            let pcm = opencut_media_io::extract_pcm_f32(p, 48_000, 1).unwrap();
+            pcm.iter().position(|v| v.abs() > 0.02).map(|i| i as f64 / 48_000.0)
+        };
+        let reversed = dir.join("rev.mp4");
+        opencut_media_io::reverse::reverse_segment(&src, &reversed, 0.0, 4.0, |_| {}).unwrap();
+        // 倒放：原 1.2~4.0 秒有声 → 倒放后 0~2.8 秒有声，之后静音
+        let pcm = opencut_media_io::extract_pcm_f32(&reversed, 48_000, 1).unwrap();
+        let rms = |a: f64, b: f64| {
+            let s = &pcm[((a * 48_000.0) as usize).min(pcm.len())..((b * 48_000.0) as usize).min(pcm.len())];
+            (s.iter().map(|v| v * v).sum::<f32>() / s.len().max(1) as f32).sqrt()
+        };
+        assert!(rms(0.1, 2.7) > 0.05 && rms(2.9, 3.9) < 1e-3, "倒放声音位置: {} {}", rms(0.1, 2.7), rms(2.9, 3.9));
+
+        for (frames, want) in [(90_i64, Some(1.2)), (30, None)] {
+            let asset = register_local_media(&src).unwrap();
+            let mut doc = ProjectDoc::new("晚到的声音");
+            let tl = &mut doc.timelines[0];
+            (tl.width, tl.height, tl.fps) = (160, 90, 30);
+            tl.items.push(
+                serde_json::from_value(serde_json::json!({
+                    "id": "v1", "kind": "video", "trackId": "V1", "startFrame": 0, "durationInFrames": frames,
+                    "srcInFrame": 0, "playbackRate": 1.0, "sourceAssetId": asset.id,
+                    "transform": ClipTransform::default(), "filters": ClipFilters::default(),
+                    "volume": 1.0, "fadeInFrames": 0, "fadeOutFrames": 0, "disabled": false
+                }))
+                .unwrap(),
+            );
+            doc.assets.push(asset);
+            let out = dir.join(format!("out{frames}.mp4"));
+            let req = ExportRequest {
+                output_path: out.clone(),
+                width: None,
+                height: None,
+                use_hardware_encoder: true,
+                fps: None,
+                video_bitrate_kbps: None,
+                audio_only: false,
+            };
+            export_project_to_mp4(&doc, &req, &AtomicBool::new(false), |_| {}).unwrap();
+            match (first_sound(&out), want) {
+                (Some(got), Some(w)) => assert!((got - w).abs() < 0.04, "声音应在 {w}s，实际 {got}s"),
+                (None, None) => {}
+                (got, _) => panic!("{frames} 帧：{got:?} / 期望 {want:?}"),
+            }
         }
         let _ = std::fs::remove_dir_all(&dir);
     }
