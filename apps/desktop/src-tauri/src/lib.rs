@@ -569,6 +569,15 @@ async fn create_snapshot(state: State<'_, AppState>, project_id: String, label: 
     .map_err(|e| e.to_string())?
 }
 
+/// 保存冲突时把编辑器里未保存的修改存成历史版本（不改变工程当前内容）
+#[tauri::command]
+async fn keep_local_copy(state: State<'_, AppState>, doc: ProjectDoc) -> Result<i64, String> {
+    let store = Arc::clone(&state.store);
+    tokio::task::spawn_blocking(move || store.keep_copy(&doc, "工程被别处修改时未保存的本地修改").map_err(|e| e.to_string()))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
 /// 恢复到某个版本（先自动存下当前状态），返回恢复后的工程
 #[tauri::command]
 async fn restore_snapshot(state: State<'_, AppState>, snapshot_id: i64) -> Result<ProjectDoc, String> {
@@ -1098,6 +1107,7 @@ pub fn run() {
             reverse_clip,
             list_snapshots,
             create_snapshot,
+            keep_local_copy,
             restore_snapshot,
             rename_snapshot,
             delete_snapshot,

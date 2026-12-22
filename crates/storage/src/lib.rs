@@ -296,6 +296,12 @@ impl ProjectStore {
         Ok(())
     }
 
+    /// 把一份没能写入工程的内容（保存冲突时编辑器里的本地修改）存成版本，不影响工程当前状态；不会被自动清理
+    pub fn keep_copy(&self, doc: &ProjectDoc, label: &str) -> StorageResult<i64> {
+        let conn = self.conn.lock().expect("storage mutex poisoned");
+        Self::insert_snapshot(&conn, doc, &serde_json::to_string(doc)?, doc.revision, "manual", Some(label))
+    }
+
     /// 把库里当前保存的工程状态存成一个版本（调用方已持锁）；返回版本 ID（工程不存在时 None）
     fn snapshot_stored(conn: &Connection, project_id: &str, reason: &str, label: Option<&str>) -> StorageResult<Option<i64>> {
         let raw: Option<(String, u64)> = conn
@@ -307,6 +313,17 @@ impl ProjectStore {
             .optional()?;
         let Some((doc_json, revision)) = raw else { return Ok(None) };
         let doc: ProjectDoc = serde_json::from_str(&doc_json)?;
+        Self::insert_snapshot(conn, &doc, &doc_json, revision, reason, label).map(Some)
+    }
+
+    fn insert_snapshot(
+        conn: &Connection,
+        doc: &ProjectDoc,
+        doc_json: &str,
+        revision: u64,
+        reason: &str,
+        label: Option<&str>,
+    ) -> StorageResult<i64> {
         let (duration_sec, item_count) = doc
             .timelines
             .iter()
@@ -319,16 +336,16 @@ impl ProjectStore {
         conn.execute(
             "INSERT INTO snapshots (project_id, created_at, revision, reason, label, duration_sec, item_count, doc_json)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-            params![project_id, chrono::Utc::now().to_rfc3339(), revision, reason, label, duration_sec, item_count as i64, doc_json],
+            params![&doc.id, chrono::Utc::now().to_rfc3339(), revision, reason, label, duration_sec, item_count as i64, doc_json],
         )?;
         let id = conn.last_insert_rowid();
         // 只保留最近 MAX_AUTO_SNAPSHOTS 个非手动版本
         conn.execute(
             "DELETE FROM snapshots WHERE project_id = ?1 AND reason != 'manual' AND id NOT IN (
                 SELECT id FROM snapshots WHERE project_id = ?1 AND reason != 'manual' ORDER BY id DESC LIMIT ?2)",
-            params![project_id, MAX_AUTO_SNAPSHOTS as i64],
+            params![&doc.id, MAX_AUTO_SNAPSHOTS as i64],
         )?;
-        Ok(Some(id))
+        Ok(id)
     }
 
     /// 存一个版本（当前保存的状态）。`min_gap_secs` > 0 时，距离上一个同原因版本太近则跳过（返回 None）
@@ -554,5 +571,21 @@ mod tests {
         found.id = "proj_found".into();
         store.insert_into_trash(&found).unwrap();
         assert_eq!(store.list_trash().unwrap()[0].id, "proj_found");
+    }
+
+    #[test]
+    fn unsaved_edits_can_be_kept_as_a_version_without_touching_the_project() {
+        let store = ProjectStore::open_in_memory().unwrap();
+        let doc = store.create_project("磁盘").unwrap();
+        let mut local = doc.clone();
+        local.name = "本地".into();
+        let id = store.keep_copy(&local, "冲突时未保存的修改").unwrap();
+        assert_eq!(store.load_project(&doc.id).unwrap().unwrap().name, "磁盘");
+        assert_eq!(store.load_snapshot(id).unwrap().unwrap().name, "本地");
+        for _ in 0..(MAX_AUTO_SNAPSHOTS + 5) {
+            store.create_snapshot(&doc.id, "tool", None, 0).unwrap();
+        }
+        assert!(store.list_snapshots(&doc.id).unwrap().iter().any(|s| s.id == id), "不会被自动清理");
+        assert_eq!(store.restore_snapshot(id).unwrap().name, "本地");
     }
 }

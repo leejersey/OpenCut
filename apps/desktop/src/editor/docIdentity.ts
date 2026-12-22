@@ -1,4 +1,4 @@
-import type { ProjectDoc } from "./types";
+import type { ProjectDoc } from "./types.ts";
 
 /**
  * 文档为不可变结构：除 revision / updatedAt 外任一顶层字段引用变化即视为内容变化。

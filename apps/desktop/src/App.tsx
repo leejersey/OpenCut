@@ -1,6 +1,6 @@
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
-import { useCallback, useEffect, useMemo, useReducer, useRef, useState, useLayoutEffect } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, useLayoutEffect } from "react";
 import type { DraftProposal } from "./agent/planner";
 import {
   DEFAULT_ASR_SETTINGS,
@@ -36,7 +36,7 @@ import {
 } from "./components/TimelinePanel";
 import { buildClipFromAsset, buildTextClip } from "./editor/commands";
 import { captionStyleOf } from "./editor/captions";
-import { docContentChanged } from "./editor/docIdentity";
+import { ProjectSaver, SaveConflictError } from "./editor/projectSaver";
 import { findNextAdjacent } from "./editor/transitions";
 import { createPlayheadStore, WithPlayhead } from "./editor/playheadStore";
 import { waveformBucketsFor, type WaveformData } from "./editor/timelineView";
@@ -112,16 +112,25 @@ function isUserEditAction(action: AnyAction | HistoryControlAction): boolean {
   );
 }
 
+/** 保存没成功时离开工程 / 退出的确认文字：冲突时修改已存进历史版本，不能说「会丢失」 */
+function leaveWarning(err: unknown, verb: string): string {
+  return err instanceof SaveConflictError
+    ? `${err.message}。\n\n仍要${verb}吗？以后可以在这个工程的「历史版本」里恢复。`
+    : `工程保存失败（${String(err)}），仍要${verb}吗？未保存的修改会丢失。`;
+}
+
 export function App() {
   const appRenderStart = performance.now();
   useLayoutEffect(() => {
     if (playbackDiag.enabled) playbackDiag.measure("App 渲染", performance.now() - appRenderStart);
   });
-  const [history, rawDispatch] = useReducer(
-    historyReduce,
-    undefined,
-    () => createEditorHistory(createLocalProjectDoc("正在加载…"))
-  );
+  const [history, setHistory] = useState(() => createEditorHistory(createLocalProjectDoc("正在加载…")));
+  // 编辑状态以 ref 为准、每次操作立即更新：保存与后台任务读到的总是最新修改，不必等 React 重新渲染
+  const historyRef = useRef(history);
+  const rawDispatch = useCallback((action: AnyAction | HistoryControlAction) => {
+    historyRef.current = historyReduce(historyRef.current, action);
+    setHistory(historyRef.current);
+  }, []);
   // 外部 AI Agent 执行期间时间轴只读：用户改动会与 Agent 的 MCP 写入产生版本冲突并被覆盖
   const agentRunningRef = useRef(false);
   const [agentRunning, setAgentRunning] = useState(false);
@@ -131,7 +140,7 @@ export function App() {
       return;
     }
     rawDispatch(action);
-  }, []);
+  }, [rawDispatch]);
   const handleAgentRunningChange = useCallback((running: boolean) => {
     agentRunningRef.current = running;
     setAgentRunning(running);
@@ -292,8 +301,6 @@ export function App() {
   const [draggingAsset, setDraggingAsset] = useState<DraggingAssetState | null>(null);
   const assetDropPreviewRef = useRef<AssetDropPreview | null>(null);
   const floatingDragRef = useRef<HTMLDivElement | null>(null);
-  const docRef = useRef(history.present);
-  docRef.current = history.present;
 
   const doc = history.present;
   const previewDoc = previewingDraft && pendingProposal ? pendingProposal.resultDoc : doc;
@@ -316,9 +323,6 @@ export function App() {
     [selectedItem, timeline]
   );
 
-  /** 最近一次已落盘（或从磁盘载入）的文档对象；文档不可变，按顶层字段引用比较即可判断是否有未保存改动 */
-  const lastSavedDocRef = useRef<ProjectDoc | null>(null);
-  const lastSavedRevisionRef = useRef<number>(1);
   const requestedWaveformsRef = useRef<Set<string>>(new Set());
 
   // 后台异步为音视频资产生成并缓存 FFmpeg 波形 Peaks
@@ -350,6 +354,59 @@ export function App() {
     setProjects(list);
   }, []);
 
+  // 所有写入都经过保存器串行执行（带 revision CAS）；冲突时本地未保存的修改先存成历史版本再载入磁盘版本
+  const saver = useMemo(
+    () =>
+      new ProjectSaver({
+        getDoc: () => historyRef.current.present,
+        save: async (target, expectedRevision) => {
+          const saveStart = performance.now();
+          const saved = await desktopBridge.saveProject(target, expectedRevision);
+          playbackDiag.measure("自动保存", performance.now() - saveStart);
+          return saved;
+        },
+        load: (id) => desktopBridge.loadProject(id),
+        keepCopy: (target) => desktopBridge.keepLocalCopy(target),
+        onSaved: ({ revision, updatedAt }) => {
+          rawDispatch({ type: "doc.syncRevision", revision, updatedAt });
+          void refreshProjectList().catch(() => {});
+        },
+        onExternal: (latest, keptLocal) => {
+          rawDispatch({ type: "doc.applyExternal", doc: latest });
+          setStatusMessage(
+            keptLocal
+              ? "工程被别处修改，已载入最新版本；你未保存的修改已存进「历史版本」，也可按 ⌘Z 找回"
+              : `已同步 AI 剪辑改动（r${latest.revision}，按 ⌘Z 可一键撤回）`
+          );
+        },
+        onStatus: (status, message) => {
+          setSaveStatus(status);
+          if (message) setStatusMessage(`保存失败: ${message}`);
+        },
+      }),
+    [rawDispatch, refreshProjectList]
+  );
+
+  // 发送给 AI、调用工程级工具、离开工程前：确认最新修改已写入 SQLite（冲突或失败时抛错）
+  const flushSaveNow = useCallback(async (): Promise<ProjectDoc> => {
+    await saver.flush();
+    return historyRef.current.present;
+  }, [saver]);
+
+  // 500ms 防抖自动保存
+  useEffect(() => {
+    if (!ready) return;
+    if (!saver.isDirty()) {
+      setSaveStatus("saved"); // 撤回到已保存的内容时不会再触发写入
+      return;
+    }
+    setSaveStatus("saving");
+    const timer = window.setTimeout(() => {
+      saver.flush().catch(() => {});
+    }, 500);
+    return () => window.clearTimeout(timer);
+  }, [doc, ready, saver]);
+
   // 启动加载最近工程（或创建首支默认工程）
   useEffect(() => {
     let cancelled = false;
@@ -367,11 +424,9 @@ export function App() {
           initial = await desktopBridge.createProject("我的第一个剪辑工程");
         }
         if (cancelled) return;
-        lastSavedRevisionRef.current = initial.revision;
-        lastSavedDocRef.current = initial;
         dispatch({ type: "doc.load", doc: initial });
+        saver.open(initial);
         setReady(true);
-        setSaveStatus("saved");
         desktopBridge
           .getAsrSettings()
           .then((s) => {
@@ -395,67 +450,7 @@ export function App() {
     };
   }, [refreshProjectList]);
 
-  // 写入 SQLite（revision CAS）；版本冲突时载入磁盘最新版本，本地改动压入撤销栈可 ⌘Z 找回
-  const persistDoc = useCallback(
-    async (target: ProjectDoc): Promise<ProjectDoc> => {
-      setSaveStatus("saving");
-      try {
-        const saveStart = performance.now();
-        const saved = await desktopBridge.saveProject(target, lastSavedRevisionRef.current);
-        playbackDiag.measure("自动保存", performance.now() - saveStart);
-        lastSavedRevisionRef.current = saved.revision;
-        // 记录本地对象而非后端回包：doc.syncRevision 只替换 revision/updatedAt，其余字段引用不变
-        lastSavedDocRef.current = target;
-        dispatch({
-          type: "doc.syncRevision",
-          revision: saved.revision,
-          updatedAt: saved.updatedAt,
-        });
-        setSaveStatus("saved");
-        await refreshProjectList();
-        return saved;
-      } catch (err) {
-        const message = String(err);
-        if (message.includes("版本冲突")) {
-          const latest = await desktopBridge.loadProject(target.id).catch(() => null);
-          if (latest) {
-            lastSavedRevisionRef.current = latest.revision;
-            lastSavedDocRef.current = latest;
-            rawDispatch({ type: "doc.applyExternal", doc: latest });
-            setSaveStatus("saved");
-            setStatusMessage("工程已被外部修改，已载入最新版本；你刚才未保存的改动可按 ⌘Z 找回");
-            return latest;
-          }
-        }
-        setSaveStatus("error");
-        setStatusMessage(`保存失败: ${message}`);
-        throw err;
-      }
-    },
-    [dispatch, refreshProjectList]
-  );
-
-  // 发送给外部 AI Agent 前强制将未落盘的防抖改动写入 SQLite，确保 MCP 读到最新时间轴
-  const flushSaveNow = useCallback(async (): Promise<ProjectDoc> => {
-    if (!ready) return doc;
-    if (!docContentChanged(doc, lastSavedDocRef.current)) return doc;
-    return persistDoc(doc);
-  }, [doc, persistDoc, ready]);
-
-  // 500ms 防抖自动持久化到 SQLite（带 revision CAS 校验）
-  useEffect(() => {
-    if (!ready) return;
-    if (!docContentChanged(doc, lastSavedDocRef.current)) return;
-    setSaveStatus("saving");
-    const timer = window.setTimeout(() => {
-      persistDoc(doc).catch(() => {});
-    }, 500);
-    return () => window.clearTimeout(timer);
-  }, [doc, persistDoc, ready]);
-
   // 关闭窗口 / ⌘Q：后端先通知这里把未保存的修改写入，再真正退出
-  const flushSaveRef = useRef(flushSaveNow);
-  flushSaveRef.current = flushSaveNow;
   useEffect(() => {
     if (!isTauriRuntime()) return;
     let unlisten: (() => void) | null = null;
@@ -464,11 +459,11 @@ export function App() {
       try {
         // 保存最多等 10 秒，避免磁盘异常时无法退出
         await Promise.race([
-          flushSaveRef.current(),
+          flushSaveNow(),
           new Promise((_, reject) => window.setTimeout(() => reject(new Error("保存超时")), 10_000)),
         ]);
       } catch (err) {
-        if (!window.confirm(`工程保存失败（${String(err)}），仍要退出吗？未保存的修改会丢失。`)) {
+        if (!window.confirm(leaveWarning(err, "退出"))) {
           await desktopBridge.cancelExit().catch(() => {});
           return;
         }
@@ -520,15 +515,7 @@ export function App() {
     listen<string>("project-updated", async (event) => {
       const changedId = event.payload;
       await refreshProjectList();
-      if (changedId === doc.id) {
-        const latest = await desktopBridge.loadProject(changedId);
-        if (latest && latest.revision > lastSavedRevisionRef.current) {
-          lastSavedRevisionRef.current = latest.revision;
-          lastSavedDocRef.current = latest;
-          dispatch({ type: "doc.applyExternal", doc: latest });
-          setStatusMessage(`已同步 AI 剪辑改动（r${latest.revision}，按 ⌘Z 可一键撤回）`);
-        }
-      }
+      await saver.externalChange(changedId).catch(() => {});
     })
       .then((fn) => {
         unlisten = fn;
@@ -537,7 +524,7 @@ export function App() {
     return () => {
       unlisten?.();
     };
-  }, [doc.id, refreshProjectList]);
+  }, [refreshProjectList, saver]);
 
   // AI 草稿会话变化：把草稿作为待审阅提案展示（预览 / 应用 / 放弃）
   const refreshDraftProposal = useCallback(async (projectId: string) => {
@@ -919,7 +906,7 @@ export function App() {
     };
     const onUp = () => {
       const preview = assetDropPreviewRef.current;
-      const currentDoc = docRef.current;
+      const currentDoc = historyRef.current.present;
       if (preview && preview.compatible) {
         const currentTl = getActiveTimeline(currentDoc);
         const snapAssetFps =
@@ -1487,39 +1474,46 @@ export function App() {
     }
   }, [doc.id, flushSaveNow]);
 
-  /** 切换 / 新建工程前：AI 执行中不允许；先把当前工程未落盘的修改写入（防抖等待中的修改不会丢） */
-  const prepareLeaveProject = async (): Promise<boolean> => {
+  /** 切换 / 新建工程前：AI 执行中不允许；先把当前工程未落盘的修改写入（防抖等待中的修改不会丢）。
+   *  返回 false = 留在当前工程；"saved" = 已全部写入；"abandoned" = 没写进工程，但用户确认仍要离开 */
+  const prepareLeaveProject = async (): Promise<false | "saved" | "abandoned"> => {
     if (agentRunningRef.current) {
       setStatusMessage("AI 正在修改当前工程，请等它完成或点「停止」后再切换工程");
       return false;
     }
     try {
       await flushSaveNow();
-      return true;
+      return "saved";
     } catch (err) {
-      return window.confirm(`当前工程保存失败（${String(err)}），仍要离开吗？未保存的修改会丢失。`);
+      return window.confirm(leaveWarning(err, "离开")) && "abandoned";
     }
   };
 
+  /** 用目标工程替换编辑器内容。准备目标工程期间又改了当前工程时先补存；返回 false = 用户选择留下 */
+  const replaceProject = async (target: ProjectDoc, leave: "saved" | "abandoned"): Promise<boolean> => {
+    if (leave === "saved" && saver.isDirty() && !(await prepareLeaveProject())) return false;
+    setIsPlaying(false);
+    setPlayheadFrame(0);
+    dispatch({ type: "doc.load", doc: target });
+    saver.open(target);
+    return true;
+  };
+
   const handleSwitchProject = async (id: string) => {
-    if (id === doc.id || !(await prepareLeaveProject())) return;
-    await openProjectInEditor(id);
+    if (id === historyRef.current.present.id) return;
+    const leave = await prepareLeaveProject();
+    if (leave) await openProjectInEditor(id, leave);
   };
 
   /** 载入工程到编辑器（调用方负责先处理当前工程的保存） */
-  const openProjectInEditor = async (id: string) => {
+  const openProjectInEditor = async (id: string, leave: "saved" | "abandoned") => {
     const loaded = await desktopBridge.loadProject(id);
-    if (!loaded) return;
-    setIsPlaying(false);
-    setPlayheadFrame(0);
-    lastSavedRevisionRef.current = loaded.revision;
-    lastSavedDocRef.current = loaded;
-    dispatch({ type: "doc.load", doc: loaded });
-    setSaveStatus("saved");
+    if (loaded) await replaceProject(loaded, leave);
   };
 
   const handleCreateProject = async () => {
-    if (!(await prepareLeaveProject())) return;
+    const leave = await prepareLeaveProject();
+    if (!leave) return;
     const names = new Set(projects.map((p) => p.name));
     let suggested = `新剪辑工程 ${projects.length + 1}`;
     for (let n = projects.length + 2; names.has(suggested); n += 1) suggested = `新剪辑工程 ${n}`;
@@ -1529,12 +1523,7 @@ export function App() {
     if (names.has(name) && !window.confirm(`已经有一个叫「${name}」的工程，同名工程在切换和删除时容易认错。仍要使用这个名字吗？`)) return;
     const created = await desktopBridge.createProject(name);
     await refreshProjectList();
-    setIsPlaying(false);
-    setPlayheadFrame(0);
-    lastSavedRevisionRef.current = created.revision;
-    lastSavedDocRef.current = created;
-    dispatch({ type: "doc.load", doc: created });
-    setSaveStatus("saved");
+    await replaceProject(created, leave);
   };
 
   const handleDeleteCurrentProject = async () => {
@@ -1569,12 +1558,12 @@ export function App() {
     const remaining = await desktopBridge.listProjects();
     setProjects(remaining);
     if (remaining[0]) {
-      await openProjectInEditor(remaining[0].id);
+      await openProjectInEditor(remaining[0].id, "abandoned");
       setStatusMessage(`已把「${deletedName}」移到回收站（工程管理 → 回收站可恢复）。现在打开的是「${remaining[0].name}」`);
     } else {
       const created = await desktopBridge.createProject("新剪辑工程");
       await refreshProjectList();
-      await openProjectInEditor(created.id);
+      await openProjectInEditor(created.id, "abandoned");
       setStatusMessage(`已把「${deletedName}」移到回收站（工程管理 → 回收站可恢复）`);
     }
   };
@@ -1657,7 +1646,7 @@ export function App() {
       );
       // 识别可能要几分钟：期间工程可能已修改或切换，用最新状态写字幕（不能用开始转写时的旧工程）
       const done = `ASR 转写完成（${res.usedBackend}）`;
-      const current = docRef.current;
+      const current = historyRef.current.present;
       if (!current.assets.some((a) => a.id === asset.id)) {
         setStatusMessage(`${done}，逐字稿已保存（工程已切换，没有写字幕）`);
         return;
@@ -1666,7 +1655,7 @@ export function App() {
         setStatusMessage(`${done}，逐字稿已保存。AI 正在修改工程，暂未写字幕，等它完成后再点一次转写`);
         return;
       }
-      await flushSaveRef.current();
+      await flushSaveNow();
       const raw = await desktopBridge.runProjectTool(current.id, "edit_captions", {
         action: "sync_from_transcript",
         assetId: asset.id,
@@ -2432,12 +2421,15 @@ export function App() {
             setStatusMessage(label ? `已存版本「${label}」` : "已存一个版本");
           }}
           restore={async (s) => {
-            await flushSaveNow();
-            const restored = await desktopBridge.restoreSnapshot(s.id);
+            const restored = await saver.afterFlush(async () => {
+              const latest = await desktopBridge.restoreSnapshot(s.id);
+              if (latest) {
+                dispatch({ type: "doc.applyExternal", doc: latest });
+                saver.open(latest);
+              }
+              return latest;
+            });
             if (!restored) return;
-            lastSavedRevisionRef.current = restored.revision;
-            lastSavedDocRef.current = restored;
-            dispatch({ type: "doc.applyExternal", doc: restored });
             setShowVersions(false);
             setStatusMessage(`已恢复到「${snapshotTitle(s)}」（${relativeTime(s.createdAt)}），⌘Z 可撤回`);
           }}
@@ -2698,7 +2690,8 @@ export function App() {
           onRestored={async (id) => {
             setShowTrash(false);
             await refreshProjectList();
-            if (await prepareLeaveProject()) await openProjectInEditor(id);
+            const leave = await prepareLeaveProject();
+            if (leave) await openProjectInEditor(id, leave);
             setStatusMessage("已从回收站恢复工程");
           }}
         />

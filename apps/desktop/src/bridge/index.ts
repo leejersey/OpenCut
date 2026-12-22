@@ -646,6 +646,12 @@ export const desktopBridge = {
     return invoke<number | null>("create_snapshot", { projectId, label: label ?? null });
   },
 
+  /** 保存冲突时把未保存的本地修改存成历史版本 */
+  async keepLocalCopy(doc: ProjectDoc): Promise<void> {
+    if (!isTauriRuntime()) return;
+    await invoke("keep_local_copy", { doc });
+  },
+
   async restoreSnapshot(snapshotId: number): Promise<ProjectDoc | null> {
     if (!isTauriRuntime()) return null;
     return invoke<ProjectDoc>("restore_snapshot", { snapshotId });
