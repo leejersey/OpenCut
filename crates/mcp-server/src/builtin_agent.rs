@@ -271,7 +271,6 @@ pub fn run_builtin_agent_turn(
     progress: &ProgressFn,
 ) -> Result<ExternalAgentTurnResponse, String> {
     CANCEL.store(false, Ordering::SeqCst);
-    *state.active_project_id.lock().expect("active lock") = Some(req.project_id.clone());
     // 新一轮对话：改动记录从零开始（改完看图验收只看本轮改动）
     crate::inspect::clear_changes(&req.project_id);
     let mut settings = load_settings(state);
@@ -577,7 +576,7 @@ mod tests {
             skills_dir: std::env::temp_dir(),
             bound_port: Arc::new(Mutex::new(0)),
             active_project_id: Arc::new(Mutex::new(None)),
-            pinned_project_id: Arc::new(std::sync::Mutex::new(None)),
+            caller: Default::default(),
             change_tx: tx,
         };
         (state, doc.id)

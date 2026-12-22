@@ -332,7 +332,8 @@ async fn run_project_tool(
     }
     let mcp = state.mcp.clone();
     tokio::task::spawn_blocking(move || {
-        *mcp.active_project_id.lock().map_err(|_| "工程锁异常".to_string())? = Some(project_id);
+        // 只对指定工程操作，不改变其他调用方的目标
+        let mcp = mcp.for_project(&project_id);
         let res = opencut_mcp_server::tools::handle_tool_call(&mcp, &name, &args);
         let text = res["content"][0]["text"].as_str().unwrap_or_default().to_string();
         if res.get("isError").and_then(|v| v.as_bool()).unwrap_or(false) {
@@ -350,7 +351,8 @@ async fn run_project_tool(
 async fn refine_timeline_cuts(state: State<'_, AppState>, project_id: String) -> Result<String, String> {
     let mcp = state.mcp.clone();
     tokio::task::spawn_blocking(move || {
-        *mcp.active_project_id.lock().map_err(|_| "工程锁异常".to_string())? = Some(project_id);
+        // 只对指定工程操作，不改变其他调用方的目标
+        let mcp = mcp.for_project(&project_id);
         let res = opencut_mcp_server::tools::handle_tool_call(&mcp, "refine_cuts", &serde_json::json!({}));
         let text = res["content"][0]["text"].as_str().unwrap_or_default().to_string();
         if res.get("isError").and_then(|v| v.as_bool()).unwrap_or(false) {
@@ -1009,7 +1011,7 @@ pub fn run() {
         skills_dir: paths.skills_dir.clone(),
         bound_port: Arc::new(Mutex::new(DEFAULT_MCP_PORT)),
         active_project_id: Arc::new(Mutex::new(None)),
-        pinned_project_id: Arc::new(std::sync::Mutex::new(None)),
+        caller: Default::default(),
         change_tx: change_tx.clone(),
     };
     let mcp_for_bg = mcp_state.clone();

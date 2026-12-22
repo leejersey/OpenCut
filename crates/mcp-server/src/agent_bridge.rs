@@ -969,12 +969,16 @@ pub async fn run_external_agent_turn_with_progress(
 ) -> Result<ExternalAgentTurnResponse, String> {
     let project_id = req.project_id.clone();
     let prompt = req.prompt.clone();
-    // 本轮全部工具调用固定操作这个工程（用户在界面切换工程也不会改到别的工程），本函数返回时解除
-    let _pin = crate::guard::pin_project(state, &project_id);
+    // 本轮全部工具调用固定操作这个工程，与界面和其他 MCP 客户端互不影响；本函数返回时凭证失效。
+    // Antigravity 不支持按次传请求头，按「本轮期间新建的会话」识别
+    let turn = state.begin_turn(&project_id, req.agent_id != "antigravity");
+    let state = &turn.state;
+    // 上一轮留下的草稿由本轮接手继续
+    crate::edit_session::adopt(&project_id, &turn.id);
     // 需要用户确认的审批模式：本轮修改全部进入草稿，跑完后由用户在界面应用 / 放弃
     let manual = crate::edit_session::approval_mode(&state.store) == "manual";
     if manual {
-        crate::edit_session::begin(&state.store, &project_id, "manual")?;
+        crate::edit_session::begin(&state.store, &project_id, "manual", &turn.id)?;
     }
     let res = if req.agent_id == "builtin" {
         let st = state.clone();
@@ -984,7 +988,7 @@ pub async fn run_external_agent_turn_with_progress(
         .await
         .map_err(|e| format!("内置 Agent 任务异常: {e}"))?
     } else {
-        run_external_agent_turn_inner(state, req, running_pid).await
+        run_external_agent_turn_inner(state, req, running_pid, &turn.id).await
     };
     let res = if manual {
         let pending = crate::edit_session::view(&state.store, &project_id)
@@ -1012,9 +1016,8 @@ async fn run_external_agent_turn_inner(
     state: &McpServerState,
     req: ExternalAgentTurnRequest,
     running_pid: std::sync::Arc<std::sync::Mutex<Option<u32>>>,
+    turn_id: &str,
 ) -> Result<ExternalAgentTurnResponse, String> {
-    // 锁定 MCP 目标工程为当前打开的工程
-    *state.active_project_id.lock().expect("active lock") = Some(req.project_id.clone());
     // 新一轮对话：改动记录从零开始（改完看图验收只看本轮改动）
     crate::inspect::clear_changes(&req.project_id);
 
@@ -1049,6 +1052,7 @@ async fn run_external_agent_turn_inner(
 
     match req.agent_id.as_str() {
         "antigravity" => {
+            full_prompt = format!("开始前先调用 `target_project`（projectId={}）确认目标工程。\n{full_prompt}", req.project_id);
             let bin = resolve_cli_binary("agy")
                 .ok_or_else(|| "未检测到本机 Antigravity (`agy`) CLI".to_string())?;
             let agy_models = load_agy_models_dynamic(Some(&bin), &home_dir(), false).await;
@@ -1135,6 +1139,9 @@ async fn run_external_agent_turn_inner(
                         "mcp_servers.opencut.http_headers.Authorization=\"Bearer {}\"",
                         info.token
                     ),
+                    "-c",
+                    // 本轮专属凭证：工具调用只作用于本轮的工程，本轮结束即失效
+                    &format!("mcp_servers.opencut.http_headers.{}=\"{turn_id}\"", crate::caller::TURN_HEADER),
                     "-c",
                     "mcp_servers.opencut.enabled=true",
                     "-c",

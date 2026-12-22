@@ -23,6 +23,8 @@ pub struct DraftSession {
     pub base_revision: u64,
     /// manual | auto
     pub mode: String,
+    /// 草稿归属的调用方（见 `caller`）：其他调用方不能写入 / 提交 / 放弃
+    pub owner: String,
     pub doc: ProjectDoc,
     /// 会话内执行过的修改类工具
     pub tool_calls: Vec<String>,
@@ -50,13 +52,37 @@ pub fn set_approval_mode(store: &ProjectStore, mode: &str) -> Result<(), String>
     store.set_kv(APPROVAL_MODE_KEY, mode).map_err(|e| e.to_string())
 }
 
-/// 开启会话；已有会话时直接返回现有会话（不覆盖未确认的草稿）
-pub fn begin(store: &ProjectStore, project_id: &str, mode: &str) -> Result<DraftSession, String> {
+fn foreign_draft_error() -> String {
+    "该工程有其他 AI 会话的草稿等待处理，请先在 OpenCut 的 AI 面板中「应用」或「放弃」，再修改这个工程".into()
+}
+
+/// 自己的草稿会话；工程上有别人的草稿时报错
+pub fn own(project_id: &str, owner: &str) -> Result<Option<DraftSession>, String> {
+    match get(project_id) {
+        Some(s) if s.owner != owner => Err(foreign_draft_error()),
+        other => Ok(other),
+    }
+}
+
+/// 新一轮 Agent 接手该工程上还没处理的草稿，在它的基础上继续修改
+pub fn adopt(project_id: &str, owner: &str) {
+    if let Ok(mut map) = drafts().lock() {
+        if let Some(s) = map.get_mut(project_id) {
+            s.owner = owner.to_string();
+        }
+    }
+}
+
+/// 开启会话；自己已有会话时直接返回（不覆盖未确认的草稿）
+pub fn begin(store: &ProjectStore, project_id: &str, mode: &str, owner: &str) -> Result<DraftSession, String> {
     if !matches!(mode, "auto" | "manual") {
         return Err(format!("会话模式只能是 auto 或 manual: {mode}"));
     }
     let mut map = drafts().lock().map_err(|_| "草稿锁异常".to_string())?;
     if let Some(existing) = map.get(project_id) {
+        if existing.owner != owner {
+            return Err(foreign_draft_error());
+        }
         return Ok(existing.clone());
     }
     let doc = store
@@ -67,6 +93,7 @@ pub fn begin(store: &ProjectStore, project_id: &str, mode: &str) -> Result<Draft
         project_id: project_id.to_string(),
         base_revision: doc.revision,
         mode: mode.to_string(),
+        owner: owner.to_string(),
         doc,
         tool_calls: Vec::new(),
     };
@@ -78,19 +105,20 @@ pub fn get(project_id: &str) -> Option<DraftSession> {
     drafts().lock().ok()?.get(project_id).cloned()
 }
 
-/// 会话存在时把工具修改后的文档写入草稿（返回 false 表示没有会话，应正常落盘）
-pub fn update_doc(project_id: &str, doc: ProjectDoc, tool: &str) -> bool {
-    let Ok(mut map) = drafts().lock() else {
-        return false;
-    };
+/// 自己的会话存在时把工具修改后的文档写入草稿（返回 false 表示没有会话，应正常落盘；别人的草稿报错）
+pub fn update_doc(project_id: &str, owner: &str, doc: ProjectDoc, tool: &str) -> Result<bool, String> {
+    let mut map = drafts().lock().map_err(|_| "草稿锁异常".to_string())?;
     let Some(session) = map.get_mut(project_id) else {
-        return false;
+        return Ok(false);
     };
+    if session.owner != owner {
+        return Err(foreign_draft_error());
+    }
     session.doc = doc;
     if !tool.is_empty() {
         session.tool_calls.push(tool.to_string());
     }
-    true
+    Ok(true)
 }
 
 pub fn discard(project_id: &str) -> bool {
@@ -266,7 +294,7 @@ mod tests {
             skills_dir: std::env::temp_dir(),
             bound_port: Arc::new(std::sync::Mutex::new(0)),
             active_project_id: Arc::new(std::sync::Mutex::new(Some(saved.id.clone()))),
-            pinned_project_id: Arc::new(std::sync::Mutex::new(None)),
+            caller: Default::default(),
             change_tx: tx,
         };
         (state, saved.id)
@@ -302,7 +330,7 @@ mod tests {
     #[test]
     fn commit_refuses_to_overwrite_concurrent_edits_and_discard_restores() {
         let (state, pid) = state_with_clip();
-        begin(&state.store, &pid, "auto").unwrap();
+        begin(&state.store, &pid, "auto", "ui").unwrap();
         handle_tool_call(&state, "split_clip", &json!({ "itemId": "c1", "splitFrame": 100 }));
         // 用户在草稿期间直接改了真实工程
         let mut real = state.store.load_project(&pid).unwrap().unwrap();
@@ -314,7 +342,7 @@ mod tests {
         assert_eq!(state.store.load_project(&pid).unwrap().unwrap().timelines[0].items.len(), 1);
 
         // auto 模式下 Agent 可以自行提交
-        begin(&state.store, &pid, "auto").unwrap();
+        begin(&state.store, &pid, "auto", "ui").unwrap();
         handle_tool_call(&state, "split_clip", &json!({ "itemId": "c1", "splitFrame": 100 }));
         let res = handle_tool_call(&state, "commit_edit_session", &json!({}));
         assert!(res.get("isError").is_none(), "{res}");

@@ -1,11 +1,9 @@
 //! 工程安全护栏：所有工具写入前统一校验（不依赖每个工具各自检查）。
 //!
-//! - 锁定轨道：修改前后同一时间轴上锁定轨道的内容必须完全一致（不允许改动、删除、移入或新增片段）；
-//! - Agent 本轮目标工程：Agent 执行期间工具只操作本轮开始时的工程，界面切换工程不影响。
+//! 锁定轨道：修改前后同一时间轴上锁定轨道的内容必须完全一致（不允许改动、删除、移入或新增片段）。
+//! 目标工程的隔离见 `caller`。
 
-use crate::McpServerState;
 use opencut_core::{ProjectDoc, TimelineItem};
-use std::sync::{Arc, Mutex};
 
 /// 修改是否动到了锁定轨道；返回给 Agent 的说明
 pub fn locked_track_violation(before: &ProjectDoc, after: &ProjectDoc) -> Option<String> {
@@ -28,39 +26,11 @@ pub fn locked_track_violation(before: &ProjectDoc, after: &ProjectDoc) -> Option
     None
 }
 
-/// 当前固定的目标工程（Agent 执行期间）
-pub fn pinned_project(state: &McpServerState) -> Option<String> {
-    state.pinned_project_id.lock().expect("pinned project").clone()
-}
-
-/// Agent 在本轮内主动切换 / 新建工程时，固定目标随之更新
-pub fn repin_if_pinned(state: &McpServerState, id: &str) {
-    let mut g = state.pinned_project_id.lock().expect("pinned project");
-    if g.is_some() {
-        *g = Some(id.to_string());
-    }
-}
-
-/// 本轮 Agent 执行期间固定目标工程；返回的守卫释放时解除固定
-#[must_use]
-pub fn pin_project(state: &McpServerState, id: &str) -> PinGuard {
-    *state.pinned_project_id.lock().expect("pinned project") = Some(id.to_string());
-    PinGuard { slot: Arc::clone(&state.pinned_project_id) }
-}
-
-pub struct PinGuard {
-    slot: Arc<Mutex<Option<String>>>,
-}
-
-impl Drop for PinGuard {
-    fn drop(&mut self) {
-        *self.slot.lock().expect("pinned project") = None;
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::McpServerState;
+    use std::sync::{Arc, Mutex};
 
     fn clip(id: &str, track: &str, start: i64) -> TimelineItem {
         serde_json::from_value(serde_json::json!({ "id": id, "kind": "video", "trackId": track, "startFrame": start, "durationInFrames": 30 })).unwrap()
@@ -101,35 +71,10 @@ mod tests {
             skills_dir: std::env::temp_dir(),
             bound_port: Arc::new(Mutex::new(0)),
             active_project_id: Arc::new(Mutex::new(Some(a.id.clone()))),
-            pinned_project_id: Arc::new(Mutex::new(None)),
+            caller: Default::default(),
             change_tx: tx,
         };
         (state, a.id, b.id)
-    }
-
-    fn duration(state: &McpServerState, project: &str, id: &str) -> i64 {
-        let doc = state.store.load_project(project).unwrap().unwrap();
-        doc.timelines[0].items.iter().find(|i| i.id == id).map(|i| i.duration_in_frames).unwrap_or(-1)
-    }
-
-    /// 复现：A 工程开了手动审批草稿，Agent 执行中用户在界面切到 B → 修改仍进 A 的草稿，B 不受影响
-    #[test]
-    fn agent_turn_stays_on_its_project_when_ui_switches() {
-        let (state, a, b) = state_with_two_projects();
-        let call = |name: &str, args: serde_json::Value| crate::tools::handle_tool_call(&state, name, &args);
-        let _pin = pin_project(&state, &a);
-        assert!(call("begin_edit_session", serde_json::json!({ "mode": "manual" })).get("isError").is_none());
-        // 界面切换工程（桌面端 load_project 会改写 active_project_id）
-        *state.active_project_id.lock().unwrap() = Some(b.clone());
-        let res = call("update_clip", serde_json::json!({ "itemId": "c2", "durationInFrames": 10 }));
-        assert!(res.get("isError").is_none(), "{res}");
-        assert_eq!(duration(&state, &b, "c2"), 30, "B 工程没有被改");
-        assert_eq!(duration(&state, &a, "c2"), 30, "A 的真实工程也没改（在草稿里）");
-        let draft = crate::edit_session::get(&a).expect("A 有草稿");
-        assert_eq!(draft.doc.timelines[0].items.iter().find(|i| i.id == "c2").unwrap().duration_in_frames, 10);
-        crate::edit_session::discard(&a);
-        drop(_pin);
-        assert_eq!(pinned_project(&state), None, "本轮结束解除固定");
     }
 
     /// 复现：通过 MCP 分割 / 修改 / 删除锁定轨道上的片段 → 全部拒绝

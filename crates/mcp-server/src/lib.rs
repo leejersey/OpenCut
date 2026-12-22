@@ -7,6 +7,7 @@ pub mod activity;
 pub mod agent_bridge;
 pub mod auth;
 pub mod builtin_agent;
+pub mod caller;
 pub mod caption_sync;
 pub mod clip_ops;
 pub mod cut_snap;
@@ -53,9 +54,10 @@ pub struct McpServerState {
     pub token: String,
     pub skills_dir: PathBuf,
     pub bound_port: Arc<Mutex<u16>>,
+    /// 界面当前打开的工程（只由界面修改）
     pub active_project_id: Arc<Mutex<Option<String>>>,
-    /// Agent 执行期间固定的目标工程：本轮全部工具调用只操作该工程，界面切换工程不影响（见 `guard::pin_project`）
-    pub pinned_project_id: Arc<Mutex<Option<String>>>,
+    /// 当前调用方及其目标工程（见 `caller`）
+    pub caller: caller::CallerContext,
     pub change_tx: broadcast::Sender<String>,
 }
 
@@ -153,15 +155,10 @@ async fn mcp_post_handler(
         );
     }
 
-    let session_id = headers
-        .get("mcp-session-id")
-        .and_then(|v| v.to_str().ok())
-        .map(str::to_string)
-        .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
-
+    let caller = state.for_request(&headers, req.method == "initialize");
     let mut resp_headers = HeaderMap::new();
-    if let Ok(val) = HeaderValue::from_str(&session_id) {
-        resp_headers.insert("mcp-session-id", val);
+    if let Some(val) = caller.as_ref().ok().and_then(|(_, sid)| sid.as_deref()).and_then(|sid| HeaderValue::from_str(sid).ok()) {
+        resp_headers.insert(caller::SESSION_HEADER, val);
     }
 
     // 通知类消息无需响应体（返回 202）
@@ -185,7 +182,10 @@ async fn mcp_post_handler(
         "tools/call" => {
             let tool_name = req.params["name"].as_str().unwrap_or("");
             let args = req.params.get("arguments").cloned().unwrap_or_else(|| json!({}));
-            tools::handle_tool_call(&state, tool_name, &args)
+            match &caller {
+                Ok((caller_state, _)) => tools::handle_tool_call(caller_state, tool_name, &args),
+                Err(msg) => json!({ "isError": true, "content": [{ "type": "text", "text": msg }] }),
+            }
         }
         other => {
             return (
@@ -412,7 +412,7 @@ mod tests {
             skills_dir: std::env::temp_dir().join("opencut_test_skills_none"),
             bound_port: Arc::new(Mutex::new(5199)),
             active_project_id: Arc::new(Mutex::new(None)),
-            pinned_project_id: Arc::new(std::sync::Mutex::new(None)),
+            caller: Default::default(),
             change_tx: tx,
         };
         let app = build_router(state);

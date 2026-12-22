@@ -86,7 +86,7 @@ fn run_case(case: &Value) -> Result<(), String> {
         skills_dir: std::env::temp_dir(),
         bound_port: Arc::new(Mutex::new(0)),
         active_project_id: Arc::new(Mutex::new(Some(saved.id.clone()))),
-        pinned_project_id: Arc::new(Mutex::new(None)),
+        caller: Default::default(),
         change_tx: tx,
     };
     let tool = case["tool"]["name"].as_str().unwrap();

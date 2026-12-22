@@ -743,32 +743,10 @@ fn format_transcript_segments_for_agent(resp: &LocalTranscribeResponse) -> Vec<V
     out
 }
 
-fn resolve_target_project_id(state: &McpServerState) -> Result<String, String> {
-    // Agent 执行期间只操作本轮开始时的工程（界面切换工程不影响）
-    if let Some(id) = crate::guard::pinned_project(state) {
-        return Ok(id);
-    }
-    if let Some(id) = state
-        .active_project_id
-        .lock()
-        .expect("active_project_id lock")
-        .clone()
-    {
-        return Ok(id);
-    }
-    if let Ok(Some(last)) = state.store.get_kv("lastProjectId") {
-        return Ok(last);
-    }
-    let list = state.store.list_projects().map_err(|e| e.to_string())?;
-    list.first()
-        .map(|p| p.id.clone())
-        .ok_or_else(|| "当前没有可用工程，请先调用 create_project 创建工程".to_string())
-}
-
 fn load_target_doc(state: &McpServerState) -> Result<ProjectDoc, String> {
-    let id = resolve_target_project_id(state)?;
-    // 草稿会话期间读写都针对草稿副本
-    if let Some(session) = crate::edit_session::get(&id) {
+    let id = state.target_project_id()?;
+    // 自己的草稿会话期间读写都针对草稿副本；别人的草稿对其他调用方不可见
+    if let Some(session) = crate::edit_session::get(&id).filter(|s| s.owner == state.caller.owner()) {
         return Ok(session.doc);
     }
     state
@@ -781,7 +759,8 @@ fn load_target_doc(state: &McpServerState) -> Result<ProjectDoc, String> {
 fn save_and_notify(state: &McpServerState, mut doc: ProjectDoc, expected_rev: u64) -> Result<ProjectDoc, String> {
     let project_id = doc.id.clone();
     let tool = CURRENT_TOOL.with(|t| t.borrow().clone());
-    let before = crate::edit_session::get(&project_id)
+    let owner = state.caller.owner();
+    let before = crate::edit_session::own(&project_id, &owner)?
         .map(|s| s.doc)
         .or_else(|| state.store.load_project(&project_id).ok().flatten());
     // 与手动剪辑同一规则：编辑后对活跃时间轴应用主轨磁吸（主轨首尾相接，其他轨道跟随主轨内容）
@@ -800,7 +779,7 @@ fn save_and_notify(state: &McpServerState, mut doc: ProjectDoc, expected_rev: u6
         }
     }
     record_touched(before.as_ref(), &doc, &tool);
-    if crate::edit_session::update_doc(&project_id, doc.clone(), &tool) {
+    if crate::edit_session::update_doc(&project_id, &owner, doc.clone(), &tool)? {
         // 草稿不落盘，只通知界面刷新草稿审阅卡片
         let _ = state.change_tx.send(format!("draft:{project_id}"));
         return Ok(doc);
@@ -1111,28 +1090,34 @@ thread_local! {
 
 pub fn handle_tool_call(state: &McpServerState, name: &str, args: &Value) -> Value {
     CURRENT_TOOL.with(|t| *t.borrow_mut() = name.to_string());
-    // 执行过程实时上报给 AI 面板（所有 Agent 的工具调用都经过这里）
+    // 执行过程实时上报给 AI 面板（只报本轮 Agent 的调用，其他 MCP 客户端的操作不混进来）
+    let report = state.caller.is_agent_turn();
     let call_id = crate::activity::next_call_id();
-    crate::activity::tool_start(call_id, name, args);
+    if report {
+        crate::activity::tool_start(call_id, name, args);
+    }
     let started = std::time::Instant::now();
     let res = match dispatch_tool(state, name, args) {
         Ok(res) => res,
         Err(err) => error_result(err),
     };
-    crate::activity::tool_end(call_id, name, &res, started.elapsed().as_millis());
+    if report {
+        crate::activity::tool_end(call_id, name, &res, started.elapsed().as_millis());
+    }
     res
 }
 
 fn dispatch_tool(state: &McpServerState, name: &str, args: &Value) -> Result<Value, String> {
     match name {
         "opencut_status" => {
-            let active = resolve_target_project_id(state).ok();
+            let active = state.target_project_id().ok();
             let port = *state.bound_port.lock().expect("port lock");
             Ok(text_result(json!({
                 "service": "opencut-mcp-server",
                 "version": env!("CARGO_PKG_VERSION"),
                 "port": port,
                 "activeProjectId": active,
+                "uiProjectId": *state.active_project_id.lock().expect("active lock"),
             })))
         }
 
@@ -1147,9 +1132,8 @@ fn dispatch_tool(state: &McpServerState, name: &str, args: &Value) -> Result<Val
                 .store
                 .create_project(project_name)
                 .map_err(|e| e.to_string())?;
-            *state.active_project_id.lock().expect("active lock") = Some(doc.id.clone());
-            crate::guard::repin_if_pinned(state, &doc.id);
-            let _ = state.store.set_kv("lastProjectId", &doc.id);
+            // 只切换调用方自己的目标，不影响界面与其他调用方
+            state.caller.set_target(&doc.id);
             let _ = state.change_tx.send(doc.id.clone());
             Ok(text_result(json!({ "created": doc })))
         }
@@ -1166,8 +1150,7 @@ fn dispatch_tool(state: &McpServerState, name: &str, args: &Value) -> Result<Val
             if !exists {
                 return Err(format!("工程不存在: {id}"));
             }
-            *state.active_project_id.lock().expect("active lock") = Some(id.to_string());
-            crate::guard::repin_if_pinned(state, id);
+            state.caller.set_target(id);
             Ok(text_result(json!({ "activeProjectId": id })))
         }
 
@@ -2404,9 +2387,9 @@ fn dispatch_tool(state: &McpServerState, name: &str, args: &Value) -> Result<Val
         }
 
         "begin_edit_session" => {
-            let id = resolve_target_project_id(state)?;
+            let id = state.target_project_id()?;
             let mode = args["mode"].as_str().unwrap_or("manual");
-            let session = crate::edit_session::begin(&state.store, &id, mode)?;
+            let session = crate::edit_session::begin(&state.store, &id, mode, &state.caller.owner())?;
             Ok(text_result(json!({
                 "active": true,
                 "mode": session.mode,
@@ -2416,14 +2399,15 @@ fn dispatch_tool(state: &McpServerState, name: &str, args: &Value) -> Result<Val
         }
 
         "review_edit_session" => {
-            let id = resolve_target_project_id(state)?;
+            let id = state.target_project_id()?;
+            crate::edit_session::own(&id, &state.caller.owner())?;
             let view = crate::edit_session::view(&state.store, &id).ok_or_else(|| "当前没有草稿会话".to_string())?;
             Ok(text_result(json!({ "mode": view["mode"], "toolCalls": view["toolCalls"], "summary": view["summary"] })))
         }
 
         "commit_edit_session" => {
-            let id = resolve_target_project_id(state)?;
-            let session = crate::edit_session::get(&id).ok_or_else(|| "当前没有草稿会话".to_string())?;
+            let id = state.target_project_id()?;
+            let session = crate::edit_session::own(&id, &state.caller.owner())?.ok_or_else(|| "当前没有草稿会话".to_string())?;
             if session.mode != "auto" {
                 return Err("当前为需要用户确认的草稿（manual），请告诉用户在 OpenCut 的 AI 面板中点击「应用」".into());
             }
@@ -2433,7 +2417,8 @@ fn dispatch_tool(state: &McpServerState, name: &str, args: &Value) -> Result<Val
         }
 
         "discard_edit_session" => {
-            let id = resolve_target_project_id(state)?;
+            let id = state.target_project_id()?;
+            crate::edit_session::own(&id, &state.caller.owner())?;
             let discarded = crate::edit_session::discard(&id);
             let _ = state.change_tx.send(format!("draft:{id}"));
             Ok(text_result(json!({ "discarded": discarded })))

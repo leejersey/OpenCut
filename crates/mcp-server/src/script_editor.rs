@@ -3116,7 +3116,7 @@ mod tests {
             skills_dir: std::env::temp_dir(),
             bound_port: Arc::new(Mutex::new(0)),
             active_project_id: Arc::new(Mutex::new(Some(saved.id.clone()))),
-            pinned_project_id: Arc::new(std::sync::Mutex::new(None)),
+            caller: Default::default(),
             change_tx: tx,
         };
 
@@ -3295,7 +3295,7 @@ mod tests {
             skills_dir: std::env::temp_dir(),
             bound_port: Arc::new(Mutex::new(0)),
             active_project_id: Arc::new(Mutex::new(Some(saved.id.clone()))),
-            pinned_project_id: Arc::new(std::sync::Mutex::new(None)),
+            caller: Default::default(),
             change_tx: tx,
         };
         let call = |name: &str, args: Value| handle_tool_call(&state, name, &args);
@@ -3357,7 +3357,7 @@ mod tests {
             skills_dir: std::env::temp_dir(),
             bound_port: Arc::new(Mutex::new(0)),
             active_project_id: Arc::new(Mutex::new(Some(saved.id.clone()))),
-            pinned_project_id: Arc::new(std::sync::Mutex::new(None)),
+            caller: Default::default(),
             change_tx: tx,
         };
         let call = |name: &str, args: Value| handle_tool_call(&state, name, &args);
@@ -3455,7 +3455,7 @@ mod tests {
             skills_dir: std::env::temp_dir(),
             bound_port: Arc::new(Mutex::new(0)),
             active_project_id: Arc::new(Mutex::new(Some(saved.id.clone()))),
-            pinned_project_id: Arc::new(std::sync::Mutex::new(None)),
+            caller: Default::default(),
             change_tx: tx,
         };
         let call = |name: &str, args: Value| handle_tool_call(&state, name, &args);
@@ -3501,7 +3501,7 @@ mod tests {
             skills_dir: std::env::temp_dir(),
             bound_port: Arc::new(Mutex::new(0)),
             active_project_id: Arc::new(Mutex::new(Some(saved.id.clone()))),
-            pinned_project_id: Arc::new(std::sync::Mutex::new(None)),
+            caller: Default::default(),
             change_tx: tx,
         };
         let res = handle_tool_call(&state, "set_caption_style", &serde_json::json!({ "preset": "big-center", "color": "#FFD400", "background": null }));
@@ -3529,7 +3529,7 @@ mod tests {
             skills_dir: std::env::temp_dir(),
             bound_port: Arc::new(Mutex::new(0)),
             active_project_id: Arc::new(Mutex::new(Some(saved.id.clone()))),
-            pinned_project_id: Arc::new(std::sync::Mutex::new(None)),
+            caller: Default::default(),
             change_tx: tx,
         };
         let res = handle_tool_call(&state, "find_highlights", &serde_json::json!({ "minSec": 2, "maxSec": 6, "count": 2 }));
@@ -3592,7 +3592,7 @@ mod tests {
         store.set_kv("transcript:v2:a", &serde_json::to_string(&tr).unwrap()).unwrap();
         let saved = store.save_project(doc, None).unwrap();
         let (tx, _rx) = tokio::sync::broadcast::channel(4);
-        let state = McpServerState { store: Arc::clone(&store), compositor: Arc::new(Mutex::new(None)), token: "t".into(), skills_dir: std::env::temp_dir(), bound_port: Arc::new(Mutex::new(0)), active_project_id: Arc::new(Mutex::new(Some(saved.id.clone()))), pinned_project_id: Arc::new(Mutex::new(None)), change_tx: tx };
+        let state = McpServerState { store: Arc::clone(&store), compositor: Arc::new(Mutex::new(None)), token: "t".into(), skills_dir: std::env::temp_dir(), bound_port: Arc::new(Mutex::new(0)), active_project_id: Arc::new(Mutex::new(Some(saved.id.clone()))), caller: Default::default(), change_tx: tx };
 
         let res = handle_tool_call(&state, "diarize_speakers", &serde_json::json!({ "numSpeakers": 2 }));
         assert!(res.get("isError").is_none(), "{res}");
@@ -3628,7 +3628,7 @@ mod tests {
         store.set_kv(&format!("facetrack:v1:v:{}:{}", meta.len(), mtime), &serde_json::to_string(&track).unwrap()).unwrap();
         let saved = store.save_project(doc, None).unwrap();
         let (tx, _rx) = tokio::sync::broadcast::channel(4);
-        let state = McpServerState { store: Arc::clone(&store), compositor: Arc::new(Mutex::new(None)), token: "t".into(), skills_dir: std::env::temp_dir(), bound_port: Arc::new(Mutex::new(0)), active_project_id: Arc::new(Mutex::new(Some(saved.id.clone()))), pinned_project_id: Arc::new(Mutex::new(None)), change_tx: tx };
+        let state = McpServerState { store: Arc::clone(&store), compositor: Arc::new(Mutex::new(None)), token: "t".into(), skills_dir: std::env::temp_dir(), bound_port: Arc::new(Mutex::new(0)), active_project_id: Arc::new(Mutex::new(Some(saved.id.clone()))), caller: Default::default(), change_tx: tx };
 
         let res = handle_tool_call(&state, "reframe_timeline", &serde_json::json!({ "aspect": "9:16" }));
         assert!(res.get("isError").is_none(), "{res}");
