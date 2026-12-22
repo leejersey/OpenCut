@@ -154,10 +154,7 @@ impl VideoStreamDecoder {
         self.restarts += 1;
         let start_sec = (index as f64) / self.grid_fps;
         let (w, h) = (self.width, self.height);
-        let vf = format!(
-            "fps={fps},scale={w}:{h}:force_original_aspect_ratio=decrease,pad={w}:{h}:(ow-iw)/2:(oh-ih)/2:color=black@0,format=rgba",
-            fps = self.grid_fps
-        );
+        let vf = format!("fps={},{}", self.grid_fps, crate::color::rgba_fit_filter(&self.path, w, h)?);
         let file_url = format!("file:{}", self.path.display());
 
         let mut cmd = Command::new(resolve_ffmpeg_bin());

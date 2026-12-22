@@ -1,6 +1,7 @@
 //! 媒体 I/O 层（FFmpeg 探针、帧解码、PCM 提取、波形与缩略图 LRU 衍生缓存）
 
 pub mod cache;
+pub mod color;
 pub mod decode;
 pub mod face_detect;
 pub mod proxy;

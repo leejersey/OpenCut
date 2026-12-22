@@ -159,6 +159,16 @@ pub enum HdrTransfer {
     Hlg,
 }
 
+impl HdrTransfer {
+    pub fn from_ffmpeg_name(name: &str) -> Option<Self> {
+        match name {
+            "smpte2084" => Some(Self::Pq),
+            "arib-std-b67" => Some(Self::Hlg),
+            _ => None,
+        }
+    }
+}
+
 /// 读取视频流的传递函数，PQ（smpte2084）/ HLG（arib-std-b67）视为 HDR
 pub fn hdr_transfer(path: &Path) -> Option<HdrTransfer> {
     let out = Command::new(crate::resolve_ffprobe_bin())
@@ -166,11 +176,7 @@ pub fn hdr_transfer(path: &Path) -> Option<HdrTransfer> {
         .arg(path)
         .output()
         .ok()?;
-    match String::from_utf8_lossy(&out.stdout).trim().trim_end_matches(',') {
-        "smpte2084" => Some(HdrTransfer::Pq),
-        "arib-std-b67" => Some(HdrTransfer::Hlg),
-        _ => None,
-    }
+    HdrTransfer::from_ffmpeg_name(String::from_utf8_lossy(&out.stdout).trim().trim_end_matches(','))
 }
 
 /// HDR（BT.2020 PQ / HLG）→ SDR（BT.709）的色调映射：输入 / 输出均为 0~1 的 R'G'B'
@@ -238,7 +244,8 @@ pub fn ensure_hdr_lut(dir: &Path, kind: HdrTransfer) -> std::io::Result<PathBuf>
             }
         }
     }
-    let tmp = path.with_extension("tmp");
+    // 多个解码会话可能同时生成：临时文件各用各的，最后原子改名
+    let tmp = path.with_extension(format!("{}.tmp", uuid::Uuid::new_v4().simple()));
     std::fs::write(&tmp, out)?;
     std::fs::rename(&tmp, &path)?;
     Ok(path)
@@ -260,9 +267,9 @@ fn run_ffmpeg(
     let scale = match hdr_lut {
         // HDR：按 BT.2020 转成 RGB → 套色调映射 LUT → 转回 BT.709 YUV（代理在 SDR 预览里色彩正常）
         Some(lut) => {
-            let escaped = lut.to_string_lossy().replace('\\', "\\\\").replace(':', "\\:").replace('\'', "\\'");
+            let lut = crate::color::lut3d_filter(lut);
             format!(
-                "{dims}:in_color_matrix=bt2020:in_range=tv,format=gbrp16le,lut3d=file='{escaped}':interp=tetrahedral,scale=out_color_matrix=bt709:out_range=tv,format=yuv420p,setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709:range=tv"
+                "{dims}:in_color_matrix=bt2020:in_range=tv,format=gbrp16le,{lut},scale=out_color_matrix=bt709:out_range=tv,format=yuv420p,setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709:range=tv"
             )
         }
         None => format!("{dims},format=yuv420p"),

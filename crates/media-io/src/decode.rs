@@ -38,9 +38,7 @@ pub fn decode_frame_rgba(
     let w = target_w.max(2);
     let h = target_h.max(2);
     let clamped_time = time_sec.max(0.0);
-    let vf = format!(
-        "scale={w}:{h}:force_original_aspect_ratio=decrease,pad={w}:{h}:(ow-iw)/2:(oh-ih)/2:color=black@0,format=rgba"
-    );
+    let vf = crate::color::rgba_fit_filter(path, w, h)?;
     let file_url = format!("file:{}", path.display());
 
     let mut cmd = Command::new(resolve_ffmpeg_bin());

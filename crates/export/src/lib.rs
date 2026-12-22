@@ -10,6 +10,7 @@ use opencut_audio_engine::{
 };
 use opencut_core::ProjectDoc;
 use opencut_gpu_engine::GpuCompositor;
+use opencut_media_io::color::{BT709_TAG_ARGS, RGB_TO_BT709_FILTER};
 use opencut_media_io::{
     extract_pcm_f32_range, h264_encoder_args, probe_media_file, resolve_ffmpeg_bin, software_h264_encoder,
 };
@@ -378,8 +379,8 @@ where
         "pipe:0".into(),
         "-i".into(),
         wav_path.to_string_lossy().to_string(),
-        "-pix_fmt".into(),
-        "yuv420p".into(),
+        "-vf".into(),
+        RGB_TO_BT709_FILTER.into(),
     ];
 
     let kbps = format!("{bitrate_kbps}k");
@@ -389,6 +390,8 @@ where
         &kbps,
         &["-preset", "medium", "-b:v", &kbps, "-maxrate", &maxrate, "-bufsize", &bufsize],
     ));
+
+    args.extend(BT709_TAG_ARGS.map(String::from));
 
     args.extend([
         "-c:a".into(),
@@ -1148,6 +1151,94 @@ mod tests {
         let t = register_local_media(&tail).unwrap();
         assert!(t.duration_sec.unwrap_or(0.0) > 3.5, "文件时长按较长的声音流算");
         run_export(&one_clip_doc(&t, 120), &dir.join("成片2.mp4")).expect("画面比声音短的合法素材能导出");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 纯色素材导出后，按播放器的方式（BT.709）读回应与原色一致；HDR 素材应与代理一致
+    #[test]
+    fn exported_colors_match_source_and_hdr_matches_proxy() {
+        let dir = std::env::temp_dir().join(format!("opencut_color_{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let pixel = |p: &Path| -> [i32; 3] {
+            let o = Command::new("ffmpeg")
+                .args(["-v", "error", "-i"])
+                .arg(p)
+                .args(["-frames:v", "1", "-vf", "scale=in_color_matrix=bt709,format=rgb24,crop=2:2", "-f", "rawvideo", "-"])
+                .output()
+                .unwrap();
+            [o.stdout[0] as i32, o.stdout[1] as i32, o.stdout[2] as i32]
+        };
+        let close = |a: [i32; 3], b: [i32; 3], tol: i32| a.iter().zip(&b).all(|(x, y)| (x - y).abs() <= tol);
+        let synth = |name: &str, color: &str, vf: &str, extra: &[&str]| -> PathBuf {
+            let p = dir.join(name);
+            let ok = Command::new("ffmpeg")
+                .args(["-v", "error", "-y", "-f", "lavfi", "-i", &format!("color=c={color}:s=1280x720:r=30:d=0.5,format=rgb24"), "-vf", vf])
+                .args(extra)
+                .arg(&p)
+                .status()
+                .unwrap()
+                .success();
+            assert!(ok, "{name}");
+            p
+        };
+        let export = |src: &Path, software: bool| -> PathBuf {
+            let asset = register_local_media(src).unwrap();
+            let mut doc = ProjectDoc::new("色彩");
+            let tl = &mut doc.timelines[0];
+            (tl.width, tl.height, tl.fps) = (1280, 720, 30);
+            tl.items.push(
+                serde_json::from_value(serde_json::json!({
+                    "id": "v1", "kind": "video", "trackId": "V1", "startFrame": 0, "durationInFrames": 10,
+                    "srcInFrame": 0, "playbackRate": 1.0, "sourceAssetId": asset.id,
+                    "transform": ClipTransform::default(), "filters": ClipFilters::default(),
+                    "volume": 1.0, "fadeInFrames": 0, "fadeOutFrames": 0, "disabled": false
+                }))
+                .unwrap(),
+            );
+            doc.assets.push(asset);
+            let out = src.with_extension(if software { "sw.out.mp4" } else { "out.mp4" });
+            let req = ExportRequest {
+                output_path: out.clone(),
+                width: None,
+                height: None,
+                use_hardware_encoder: !software,
+                fps: None,
+                video_bitrate_kbps: None,
+                audio_only: false,
+            };
+            export_project_to_mp4(&doc, &req, &AtomicBool::new(false), |_| {}).unwrap();
+            out
+        };
+
+        let want = [198, 58, 37];
+        let tag709 = "scale=out_color_matrix=bt709:out_range=tv,format=yuv420p,setparams=colorspace=bt709:color_primaries=bt709:color_trc=bt709:range=tv";
+        let untagged = "scale=out_color_matrix=bt709:out_range=tv,format=yuv420p,setparams=colorspace=unknown:color_primaries=unknown:color_trc=unknown:range=unknown";
+        let x264 = ["-c:v", "libx264", "-qp", "4"];
+        for (name, vf) in [("tagged.mp4", tag709), ("untagged.mp4", untagged)] {
+            let src = synth(name, "0xC63A25", vf, &x264);
+            for software in [false, true] {
+                let out = export(&src, software);
+                let got = pixel(&out);
+                assert!(close(got, want, 4), "{name} software={software}: {got:?}");
+                let tags = Command::new(opencut_media_io::resolve_ffprobe_bin())
+                    .args(["-v", "error", "-select_streams", "v:0", "-of", "csv=p=0"])
+                    .args(["-show_entries", "stream=color_range,color_space,color_transfer,color_primaries"])
+                    .arg(&out)
+                    .output()
+                    .unwrap();
+                assert_eq!(String::from_utf8_lossy(&tags.stdout).trim(), "tv,bt709,bt709,bt709", "成片应写明色彩标记");
+            }
+        }
+
+        for (name, trc) in [("hlg.mp4", "arib-std-b67"), ("pq.mp4", "smpte2084")] {
+            let vf = format!("scale=out_color_matrix=bt2020:out_range=tv,format=yuv420p,setparams=colorspace=bt2020nc:color_primaries=bt2020:color_trc={trc}:range=tv");
+            let src = synth(name, "0x907060", &vf, &x264);
+            let store = opencut_media_io::ProxyStore::new(dir.join("proxies")).unwrap();
+            let proxy = store.build(&src, &AtomicBool::new(false), |_| {}).unwrap();
+            let (p, e) = (pixel(&proxy), pixel(&export(&src, false)));
+            assert!(close(p, e, 4), "{name}: 代理 {p:?} 与成片 {e:?} 应一致");
+            assert!(!close(e, [0x90, 0x70, 0x60], 8), "{name}: 应做过色调映射 {e:?}");
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -92,7 +92,7 @@ impl DerivativeCache {
         width: u32,
         height: u32,
     ) -> MediaIoResult<PathBuf> {
-        let key = self.cache_key(path, &format!("thumb_v2_{width}x{height}_{:.1}", time_sec));
+        let key = self.cache_key(path, &format!("thumb_v3_{width}x{height}_{:.1}", time_sec));
         let file = self.root_dir.join(format!("{key}.png"));
         if file.exists() {
             return Ok(file);
