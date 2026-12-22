@@ -1717,7 +1717,8 @@ export const TimelinePanel = memo(function TimelinePanel({
                     }
 
                     const left = effectiveStart * pxPerFrame;
-                    const width = Math.max(10, effectiveDur * pxPerFrame);
+                    const width = Math.max(2, effectiveDur * pxPerFrame);
+                    const isCompactClip = width < 18;
                     const isSelected = selectedSet.has(item.id);
                     const fadeInW = Math.min(width * 0.48, effectiveFadeIn * pxPerFrame);
                     const fadeOutW = Math.min(width * 0.48, effectiveFadeOut * pxPerFrame);
@@ -1729,9 +1730,11 @@ export const TimelinePanel = memo(function TimelinePanel({
                     return (
                       <div
                         key={item.id}
-                        className={`clip-block ${item.kind} ${isSelected ? "selected" : ""} ${
-                          item.disabled ? "disabled-clip" : ""
-                        } ${isDraggingThis ? "dragging-clip" : ""}`}
+                        className={`clip-block ${item.kind} ${isCompactClip ? "compact-clip" : ""} ${
+                          isSelected ? "selected" : ""
+                        } ${item.disabled ? "disabled-clip" : ""} ${
+                          isDraggingThis ? "dragging-clip" : ""
+                        }`}
                         style={{
                           left: `${left}px`,
                           width: `${width}px`,
@@ -1761,11 +1764,13 @@ export const TimelinePanel = memo(function TimelinePanel({
                           setContextMenu({ kind: "clip", x: e.clientX, y: e.clientY, item });
                         }}
                       >
-                        <div
-                          className="trim-handle left"
-                          onPointerDown={(e) => startClipDrag(e, item, "trim-left")}
-                          title="拖动修剪左侧入点（⌥ 拖动：与左边相邻片段一起滚动切点，可做 J/L 剪辑）"
-                        />
+                        {!isCompactClip && (
+                          <div
+                            className="trim-handle left"
+                            onPointerDown={(e) => startClipDrag(e, item, "trim-left")}
+                            title="拖动修剪左侧入点（⌥ 拖动：与左边相邻片段一起滚动切点，可做 J/L 剪辑）"
+                          />
+                        )}
 
                         {fadeInW > 1 && (
                           <div className="fade-ramp left" style={{ width: `${fadeInW}px` }} />
@@ -1866,19 +1871,23 @@ export const TimelinePanel = memo(function TimelinePanel({
                           />
                         ) : null}
 
-                        <span className="clip-label">
-                          {item.disabled ? "[停用] " : ""}
-                          {item.linkGroup ? "🔗 " : ""}
-                          {item.audioDetached ? "🔇 " : ""}
-                          {item.label ?? item.text ?? item.kind}
-                        </span>
+                        {!isCompactClip && (
+                          <span className="clip-label">
+                            {item.disabled ? "[停用] " : ""}
+                            {item.linkGroup ? "🔗 " : ""}
+                            {item.audioDetached ? "🔇 " : ""}
+                            {item.label ?? item.text ?? item.kind}
+                          </span>
+                        )}
                         {width >= 58 && <span className="clip-dur-badge mono">{durText}</span>}
 
-                        <div
-                          className="trim-handle right"
-                          onPointerDown={(e) => startClipDrag(e, item, "trim-right")}
-                          title="拖动修剪右侧出点（⌥ 拖动：与右边相邻片段一起滚动切点，可做 J/L 剪辑）"
-                        />
+                        {!isCompactClip && (
+                          <div
+                            className="trim-handle right"
+                            onPointerDown={(e) => startClipDrag(e, item, "trim-right")}
+                            title="拖动修剪右侧出点（⌥ 拖动：与右边相邻片段一起滚动切点，可做 J/L 剪辑）"
+                          />
+                        )}
                       </div>
                     );
                   })}

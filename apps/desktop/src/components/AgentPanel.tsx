@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
 import { BuiltinAgentSettingsPanel } from "./BuiltinAgentSettings";
+import { IconBookOpen, IconClose } from "./Icons";
 import { runLocalIntentTurn, type DraftProposal } from "../agent/planner";
 import {
   desktopBridge,
@@ -33,7 +34,6 @@ interface AgentPanelProps {
   onApproveProposal: (proposal: DraftProposal) => void;
   onDiscardProposal: () => void;
   onBeforeExternalTurn?: () => Promise<ProjectDoc>;
-  onOpenMcpModal: () => void;
   /** 外部 Agent 开始 / 结束执行，用于让时间轴在执行期间只读 */
   onRunningChange?: (running: boolean) => void;
 }
@@ -47,6 +47,7 @@ interface SavedAgentSelection {
 const AGENT_SEL_STORAGE_KEY = "opencut:agent-selection:v2";
 
 const QUICK_PROMPTS = [
+  "分析完整故事并出删减方案（保主线删冗余，确认后再剪）",
   "口播自动粗剪（去气口/去口误/同步字幕并自查）",
   "成片审片自查（检查黑缝、切点画面与字幕）",
   "同步并校对 C1 字幕",
@@ -111,7 +112,6 @@ export function AgentPanel({
   onApproveProposal,
   onDiscardProposal,
   onBeforeExternalTurn,
-  onOpenMcpModal,
   onRunningChange,
 }: AgentPanelProps) {
   const [messages, setMessages] = useState<ChatMessage[]>([
@@ -126,6 +126,7 @@ export function AgentPanel({
   const [elapsedSec, setElapsedSec] = useState(0);
   const [cancelling, setCancelling] = useState(false);
   const [builtinSettingsOpen, setBuiltinSettingsOpen] = useState(false);
+  const [skillPopoverOpen, setSkillPopoverOpen] = useState(false);
   const [approvalMode, setApprovalMode] = useState<"auto" | "manual">("auto");
   useEffect(() => {
     desktopBridge.getAgentApprovalMode().then(setApprovalMode).catch(() => {});
@@ -297,15 +298,16 @@ export function AgentPanel({
   }, [running]);
 
   useEffect(() => {
-    if (!popoverOpen) return;
+    if (!popoverOpen && !skillPopoverOpen) return;
     const onPointerDown = (e: PointerEvent) => {
       if (pickerAnchorRef.current && !pickerAnchorRef.current.contains(e.target as Node)) {
         setPopoverOpen(false);
+        setSkillPopoverOpen(false);
       }
     };
     window.addEventListener("pointerdown", onPointerDown);
     return () => window.removeEventListener("pointerdown", onPointerDown);
-  }, [popoverOpen]);
+  }, [popoverOpen, skillPopoverOpen]);
 
   const handleSelectAgent = async (provider: AgentProviderInfo) => {
     // 内置 Agent 未设置 API Key 时打开设置
@@ -435,25 +437,6 @@ export function AgentPanel({
 
   return (
     <div className="agent-panel">
-      <div className="agent-toolbar">
-        <select
-          className="skill-select"
-          value={activeSkill?.slug ?? ""}
-          onChange={(e) => handleLoadSkill(e.target.value)}
-          title="按需加载剪辑技能 (SKILL.md)"
-        >
-          <option value="">技能：默认通用</option>
-          {skills.map((s) => (
-            <option key={s.slug} value={s.slug}>
-              {s.title} ({s.source})
-            </option>
-          ))}
-        </select>
-        <button className="btn-xs" onClick={onOpenMcpModal} title="查看本地 MCP 连接详情">
-          MCP
-        </button>
-      </div>
-
       {connectNotice && (
         <div className="agent-connect-toast" onClick={() => setConnectNotice(null)}>
           <span className="status-dot green" />
@@ -743,6 +726,54 @@ export function AgentPanel({
           </div>
         )}
 
+        {skillPopoverOpen && (
+          <div className="skill-popover-card" role="menu" aria-label="选择剪辑技能">
+            <div className="agent-card-header">
+              <span>剪辑技能</span>
+              <span className="skill-popover-count">{skills.length} 个可用</span>
+            </div>
+            <div className="skill-popover-list">
+              <button
+                type="button"
+                className={`skill-menu-row ${!activeSkill ? "selected" : ""}`}
+                onClick={() => {
+                  void handleLoadSkill("");
+                  setSkillPopoverOpen(false);
+                }}
+              >
+                <div className="skill-menu-main">
+                  <span className="skill-menu-title">默认通用（自动匹配）</span>
+                  <span className="skill-menu-desc">由 Agent 按你的指令自动选用最合适的剪辑技能</span>
+                </div>
+                {!activeSkill && <span className="amber-dot" />}
+              </button>
+              {skills.map((s) => {
+                const isSelected = activeSkill?.slug === s.slug;
+                return (
+                  <button
+                    key={s.slug}
+                    type="button"
+                    className={`skill-menu-row ${isSelected ? "selected" : ""}`}
+                    onClick={() => {
+                      void handleLoadSkill(s.slug);
+                      setSkillPopoverOpen(false);
+                    }}
+                  >
+                    <div className="skill-menu-main">
+                      <span className="skill-menu-title">
+                        {s.title}
+                        {s.source === "custom" && <span className="skill-source-tag">自定义</span>}
+                      </span>
+                      {s.description && <span className="skill-menu-desc">{s.description}</span>}
+                    </div>
+                    {isSelected && <span className="amber-dot" />}
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+        )}
+
         <form
           className="composer-box"
           onSubmit={(e) => {
@@ -750,6 +781,21 @@ export function AgentPanel({
             handleSubmit();
           }}
         >
+          {activeSkill && (
+            <div className="composer-active-skill">
+              <IconBookOpen size={12} />
+              <span className="composer-active-skill-name">{activeSkill.title}</span>
+              <button
+                type="button"
+                className="composer-active-skill-clear"
+                onClick={() => void handleLoadSkill("")}
+                title="取消锁定技能，恢复默认通用"
+                aria-label="取消技能"
+              >
+                <IconClose size={11} />
+              </button>
+            </div>
+          )}
           <textarea
             className="composer-textarea"
             rows={2}
@@ -769,6 +815,7 @@ export function AgentPanel({
               type="button"
               className={`agent-pill-trigger ${popoverOpen ? "open" : ""}`}
               onClick={() => {
+                setSkillPopoverOpen(false);
                 setPopoverOpen((v) => !v);
                 setActiveSubmenu("model");
               }}
@@ -782,26 +829,43 @@ export function AgentPanel({
               <span className="pill-caret">{popoverOpen ? "⌄" : "⌃"}</span>
             </button>
 
-            {running ? (
+            <div className="composer-right-actions">
               <button
-                className="composer-send-btn stop"
                 type="button"
-                disabled={cancelling}
-                onClick={handleCancelRunning}
-                title="停止当前 AI 剪辑任务"
+                className={`composer-icon-btn ${skillPopoverOpen ? "open" : ""} ${activeSkill ? "active" : ""}`}
+                onClick={() => {
+                  setPopoverOpen(false);
+                  setSkillPopoverOpen((v) => !v);
+                }}
+                title={activeSkill ? `当前技能：${activeSkill.title}（点击切换）` : "选择剪辑技能（默认通用）"}
+                aria-label="选择剪辑技能"
+                aria-expanded={skillPopoverOpen}
               >
-                ■
+                <IconBookOpen size={16} />
+                {activeSkill && <span className="composer-icon-dot" aria-hidden="true" />}
               </button>
-            ) : (
-              <button
-                className="composer-send-btn"
-                type="submit"
-                disabled={!input.trim()}
-                title="发送给当前选中的 Agent"
-              >
-                ↑
-              </button>
-            )}
+
+              {running ? (
+                <button
+                  className="composer-send-btn stop"
+                  type="button"
+                  disabled={cancelling}
+                  onClick={handleCancelRunning}
+                  title="停止当前 AI 剪辑任务"
+                >
+                  ■
+                </button>
+              ) : (
+                <button
+                  className="composer-send-btn"
+                  type="submit"
+                  disabled={!input.trim()}
+                  title="发送给当前选中的 Agent"
+                >
+                  ↑
+                </button>
+              )}
+            </div>
           </div>
         </form>
       </div>

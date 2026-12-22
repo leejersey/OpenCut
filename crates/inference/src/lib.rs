@@ -1,23 +1,42 @@
 //! 本地模型推理调度器与 `ModelRuntime` Trait
 //!
-//! 一期 Phase 3 落地 `WhisperAsrRuntime`（Sidecar + Silero VAD + `-nlp` + Metal/CPU 回退）；
-//! 二期 Epic B 沿同一 Trait 扩展抠像（RMBG/SAM2）、降噪（DeepFilterNet/Demucs）与离线翻译。
+//! - macOS：采用 Apple 原生 `SpeechAnalyzer` / `SpeechTranscriber`（ANE 硬件加速，系统内置零下载）；
+//! - Windows / 其他平台：沿用 `WhisperAsrRuntime`（Sidecar + Silero VAD + GGML 模型下载）。
 
-pub mod diarize;
-pub mod model_download;
+#[cfg(target_os = "macos")]
+pub mod apple_speech;
+pub mod asr_types;
 pub mod cloud_asr;
+pub mod diarize;
+#[cfg(not(target_os = "macos"))]
+pub mod model_download;
+#[cfg(not(target_os = "macos"))]
 pub mod whisper;
 pub mod word_segments;
 
+#[cfg(target_os = "macos")]
+pub use apple_speech::AppleSpeechRuntime;
+pub use asr_types::{LocalAsrStatus, LocalTranscribeRequest, LocalTranscribeResponse};
 pub use cloud_asr::{
     parse_cloud_asr_json, transcribe_with_settings, AsrSettings, CloudAsrRuntime,
 };
-pub use whisper::{
-    LocalAsrStatus, LocalTranscribeRequest, LocalTranscribeResponse, WhisperAsrRuntime,
-};
+#[cfg(not(target_os = "macos"))]
+pub use whisper::WhisperAsrRuntime;
 pub use word_segments::{
     whisper_json_to_words, words_to_segments_and_cues, TranscriptSegment, TranscriptWord,
 };
+
+/// 查询当前平台的本地离线 ASR 就绪状态（macOS: Apple SpeechAnalyzer；Windows/Linux: Whisper）
+pub fn local_asr_status() -> LocalAsrStatus {
+    #[cfg(target_os = "macos")]
+    {
+        AppleSpeechRuntime::status()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        WhisperAsrRuntime::status()
+    }
+}
 
 use async_trait::async_trait;
 use opencut_pal::HardwareProfile;

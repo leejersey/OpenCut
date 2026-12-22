@@ -865,11 +865,11 @@ pub fn cancel_running_agent(running_pid: &std::sync::Arc<std::sync::Mutex<Option
 
 /// AI 剪辑规范（外部 CLI 与内置 Agent 共用；内置 Agent 放在 system 中，每轮不变以命中提示缓存）
 pub(crate) const AGENT_RULES: &str = "【核心 AI 剪辑规范（对齐 OpenChatCut）】\n\
-        1. 口播粗剪 / 去气口 / 删口误重拍 / 去口癖 / 挑高光 / 调语序：必须依赖 ASR 逐字稿与文档式剪辑！\n\
-           - 先调 `read_script`（若提示未转写则先调 `transcribe_asset_local`）；\n\
-           - 批量去固定语气词（呃/额/um/uh）和压长气口先调 `clean_script`（`silence: \"compress:300\"` 为分档压缩，保留句内短、句间长的节奏；不要用 `max:` 统一封顶），清理后必须重新 `read_script` 拿到最新 `timeline.md`；\n\
-           - 下刀规则：只在停顿处下刀、优先整句整短语删除；不删与前后字连读的词；重拍只留最后完整的一遍，不拼接两遍；保留新句前的换气；\n\
-           - 语义删口误、去重拍、提炼高光或调语序，直接在 `timeline.md` 中用 `~~删词/删行~~` 或调整 `[sN]` 行顺序，再调用 `apply_script` 原子重建多段并自动同步 C1 字幕（严禁手算浮点秒数乱切，严禁编造/改写原台词）。\n\
+        1. 口播粗剪 / 内容提炼重剪 / 去气口 / 删口误重拍 / 挑高光 / 调语序：必须依赖 ASR 逐字稿与文档式剪辑！\n\
+           - **先分清任务类型**：\n\
+             (a) **完整故事精剪 / 长视频、连麦、直播内容分析与删冗余**（或用户要求先分析怎么剪）：优先加载 `content-edit-guide` 技能，先调 `read_script({\"includeTimecodes\": true})` 从头到尾通读全文，**坚持保完整故事线（起承转合不割裂、绝不剪成局部高光碎片）的减法原则**，只识别真正不重要的冷场/跑题/重复车轱辘/失败重拍；用 `apply_script({\"preview\": true, \"dropSegments\": [...]})` 算准预计时长，向用户输出覆盖全片的《完整故事删减方案》并**暂停等待确认**；确认后用 `apply_script({\"dropSegments\": [...]})` 做减法落刀（仅用户要求调序/前置 Hook 时才用 `keepSegments`），再调 `clean_script` 清气口与真实波形空白，最后按需细修口误。\n\
+             (b) **保真去气口 / 删口误重拍**（有脚本录制好的口播）：先 `read_script`（未转写先 `transcribe_asset_local`），再用 `clean_script`（`silence: \"compress:300\"` 分档压缩，不要用 `max:` 统一封顶）清理固定语气词与长空白，重读 `read_script` 后用 `apply_script` 删口误重拍。\n\
+           - 下刀规则：大段删留/重组优先用 `apply_script` 的 `keepSegments` / `dropSegments`（无需全文回写 `timelineMd`）；局部词级精修只在停顿处下刀、不删与前后字连读的词、重拍只留最后完整一遍、保留新句前换气、严禁编造或改写原台词。\n\
         2. 字幕校对/同步用 `read_captions` / `edit_captions`；定位口播锚点贴 B-Roll 或文字卡用 `find_transcript`。\n\
         3. 【改完必自查再汇报】完成修改后按顺序自查，最多 3 轮，问题清零（或只剩需要用户决定的）再汇报：\n\
            ① `validate_timeline`：blocker 必须修，warn 应修，info 视情况；\n\

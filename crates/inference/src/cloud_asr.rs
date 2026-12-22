@@ -6,7 +6,7 @@
 //! - OpenAI (`https://api.openai.com/v1`, `whisper-1` / `gpt-4o-transcribe`)
 //! - 任意自定义兼容中转服务
 
-use crate::whisper::{LocalTranscribeRequest, LocalTranscribeResponse, WhisperAsrRuntime};
+use crate::asr_types::{LocalTranscribeRequest, LocalTranscribeResponse};
 use crate::word_segments::{words_to_segments_and_cues, TranscriptSegment, TranscriptWord};
 use crate::{InferenceError, InferenceResult};
 use opencut_core::CaptionCue;
@@ -730,7 +730,7 @@ impl CloudAsrRuntime {
     }
 }
 
-/// 根据用户选择的 ASR 设置统一执行转写（本地 GGML 模型 或 云端 ASR 模型）
+/// 根据用户选择的 ASR 设置统一执行转写（macOS 默认 Apple SpeechAnalyzer / Windows 本地 Whisper 或云端 ASR）
 pub fn transcribe_with_settings(
     req: &LocalTranscribeRequest,
     settings: &AsrSettings,
@@ -745,7 +745,12 @@ pub fn transcribe_with_settings(
         if local_req.language.is_none() && !settings.language.trim().is_empty() {
             local_req.language = Some(settings.language.clone());
         }
-        WhisperAsrRuntime::transcribe_blocking(&local_req).map_err(|err| match err {
+        #[cfg(target_os = "macos")]
+        let local_res = crate::apple_speech::AppleSpeechRuntime::transcribe_blocking(&local_req);
+        #[cfg(not(target_os = "macos"))]
+        let local_res = crate::whisper::WhisperAsrRuntime::transcribe_blocking(&local_req);
+
+        local_res.map_err(|err| match err {
             InferenceError::Unavailable(msg) => InferenceError::Unavailable(format!(
                 "{msg}。你也可以在顶部「⚙ 设置 → ASR 语音转写」中切换到云端 ASR（如硅基流动 / Groq / OpenAI），填入 API Key 立即使用。"
             )),

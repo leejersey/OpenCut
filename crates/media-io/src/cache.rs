@@ -68,7 +68,23 @@ impl DerivativeCache {
         Ok(peaks)
     }
 
-    /// 获取或生成缓存的缩略图 PNG 路径
+    /// 判断解码帧是否近乎纯黑（用于跳过视频片头黑场）
+    fn is_frame_mostly_black(frame: &crate::RgbaFrame) -> bool {
+        let mut luma_sum: u64 = 0;
+        let mut opaque_count: u64 = 0;
+        // 抽样步进 4 像素，320x180 仅遍历 ~1.4 万像素，耗时 < 0.1ms
+        for px in frame.data.chunks_exact(4).step_by(4) {
+            if px[3] < 16 {
+                continue;
+            }
+            let luma = (px[0] as u64 * 299 + px[1] as u64 * 587 + px[2] as u64 * 114) / 1000;
+            luma_sum += luma;
+            opaque_count += 1;
+        }
+        opaque_count > 0 && (luma_sum / opaque_count) < 14
+    }
+
+    /// 获取或生成缓存的缩略图 PNG 路径（自动兼容短视频并跳过片头纯黑帧）
     pub fn get_or_build_thumbnail(
         &self,
         path: &Path,
@@ -76,12 +92,29 @@ impl DerivativeCache {
         width: u32,
         height: u32,
     ) -> MediaIoResult<PathBuf> {
-        let key = self.cache_key(path, &format!("thumb_{width}x{height}_{:.1}", time_sec));
+        let key = self.cache_key(path, &format!("thumb_v2_{width}x{height}_{:.1}", time_sec));
         let file = self.root_dir.join(format!("{key}.png"));
         if file.exists() {
             return Ok(file);
         }
-        let frame = decode_frame_rgba(path, time_sec, width, height)?;
+        let mut frame = match decode_frame_rgba(path, time_sec, width, height) {
+            Ok(f) => f,
+            Err(_) if time_sec > 0.0 => decode_frame_rgba(path, 0.0, width, height)?,
+            Err(e) => return Err(e),
+        };
+        if Self::is_frame_mostly_black(&frame) {
+            for probe_t in [1.5_f64, 5.0_f64] {
+                if (probe_t - time_sec).abs() < 0.2 {
+                    continue;
+                }
+                if let Ok(candidate) = decode_frame_rgba(path, probe_t, width, height) {
+                    if !Self::is_frame_mostly_black(&candidate) {
+                        frame = candidate;
+                        break;
+                    }
+                }
+            }
+        }
         let png_bytes = encode_rgba_to_png(&frame)?;
         let tmp = self.root_dir.join(format!("{key}.png.tmp"));
         std::fs::write(&tmp, png_bytes)?;

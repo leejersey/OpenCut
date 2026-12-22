@@ -70,8 +70,16 @@ export const MediaPool = memo(function MediaPool({
     localStorage.getItem("opencut.mediaView") === "list" ? "list" : "grid"
   );
   const [thumbs, setThumbs] = useState<Record<string, string>>({});
-  const requestedThumbsRef = useRef<Set<string>>(new Set());
+  const requestedThumbsRef = useRef<Map<string, string>>(new Map());
+  const mountedRef = useRef(true);
   const [openMenuId, setOpenMenuId] = useState<string | null>(null);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   useEffect(() => {
     try {
@@ -92,28 +100,30 @@ export const MediaPool = memo(function MediaPool({
     return () => window.removeEventListener("pointerdown", onDown);
   }, [openMenuId]);
 
-  // 异步懒加载视频封面缩略图（不阻塞主线程）
+  // 异步懒加载视频封面微缩图（不因 assets/offlineAssetIds 刷新或 StrictMode 重跑而丢弃在途响应）
   useEffect(() => {
     if (!isTauriRuntime()) return;
-    let alive = true;
     for (const asset of assets) {
       if (asset.kind !== "video" || offlineAssetIds.has(asset.id)) continue;
-      if (requestedThumbsRef.current.has(asset.id)) continue;
       const rawPath = asset.originalFilePath || asset.src;
       if (!rawPath || rawPath.startsWith("http://") || rawPath.startsWith("https://")) continue;
-      requestedThumbsRef.current.add(asset.id);
+      if (requestedThumbsRef.current.get(asset.id) === rawPath) continue;
+      requestedThumbsRef.current.set(asset.id, rawPath);
+      const assetId = asset.id;
       desktopBridge
         .getAssetThumbnail(rawPath)
         .then((thumbPath) => {
-          if (!alive || !thumbPath) return;
+          if (!mountedRef.current || !thumbPath) {
+            requestedThumbsRef.current.delete(assetId);
+            return;
+          }
           const url = thumbPath.startsWith("data:") ? thumbPath : convertFileSrc(thumbPath);
-          setThumbs((prev) => ({ ...prev, [asset.id]: url }));
+          setThumbs((prev) => ({ ...prev, [assetId]: url }));
         })
-        .catch(() => {});
+        .catch(() => {
+          requestedThumbsRef.current.delete(assetId);
+        });
     }
-    return () => {
-      alive = false;
-    };
   }, [assets, offlineAssetIds]);
 
   const handleAssetPointerDown = (e: React.PointerEvent, asset: MediaAsset) => {
@@ -306,7 +316,20 @@ export const MediaPool = memo(function MediaPool({
                 >
                   <div className="asset-thumb-box">
                     {thumbUrl ? (
-                      <img src={thumbUrl} alt={asset.name} className="asset-thumb-img" draggable={false} />
+                      <img
+                        src={thumbUrl}
+                        alt={asset.name}
+                        className="asset-thumb-img"
+                        draggable={false}
+                        onError={() => {
+                          setThumbs((prev) => {
+                            if (!(asset.id in prev)) return prev;
+                            const next = { ...prev };
+                            delete next[asset.id];
+                            return next;
+                          });
+                        }}
+                      />
                     ) : (
                       <div className={`asset-thumb-placeholder ${asset.kind}`}>
                         {asset.kind === "audio" ? (
@@ -379,6 +402,10 @@ export const MediaPool = memo(function MediaPool({
               const isOffline = offlineAssetIds.has(asset.id);
               const status = proxyStatuses[assetSourcePath(asset)];
               const badge = proxyBadge(status);
+              const thumbUrl =
+                asset.kind === "image"
+                  ? resolvePlayableMediaUrl(asset)
+                  : thumbs[asset.id] || null;
               return (
                 <li
                   key={asset.id}
@@ -387,15 +414,21 @@ export const MediaPool = memo(function MediaPool({
                   onDoubleClick={() => onAddToTimeline(asset)}
                   title="按住拖入下方任意轨道与时间点，或双击追加到轨道"
                 >
-                  <span className={`asset-row-icon ${asset.kind}`}>
-                    {asset.kind === "audio" ? (
-                      <IconMusic size={14} />
-                    ) : asset.kind === "image" ? (
-                      <IconImage size={14} />
-                    ) : (
-                      <IconFilm size={14} />
-                    )}
-                  </span>
+                  {thumbUrl ? (
+                    <span className="asset-row-thumb">
+                      <img src={thumbUrl} alt={asset.name} draggable={false} />
+                    </span>
+                  ) : (
+                    <span className={`asset-row-icon ${asset.kind}`}>
+                      {asset.kind === "audio" ? (
+                        <IconMusic size={14} />
+                      ) : asset.kind === "image" ? (
+                        <IconImage size={14} />
+                      ) : (
+                        <IconFilm size={14} />
+                      )}
+                    </span>
+                  )}
                   <div className="asset-row-info">
                     <strong className="asset-name" title={asset.originalFilePath ?? asset.name}>
                       {asset.name}

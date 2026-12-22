@@ -48,12 +48,15 @@ export interface ModelDownloadProgress {
 }
 
 export interface LocalAsrStatus {
+  engine?: "apple-speech" | "whisper";
   ready: boolean;
   whisperBin: string | null;
   modelPath: string | null;
   vadModelPath: string | null;
   modelsDir: string;
   availableModels: string[];
+  supportedLocales?: string[];
+  installedLocales?: string[];
   backendHint: string;
   setupHint: string | null;
 }

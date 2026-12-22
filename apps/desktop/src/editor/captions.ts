@@ -75,6 +75,7 @@ export function captionCss(style: CaptionStyle, canvasHeightPx: number): Record<
     bottom: "auto",
     transform: "translateY(-50%)",
     maxWidth: `${(style.maxWidth * 100).toFixed(1)}%`,
+    fontFamily: '"PingFang SC", "Hiragino Sans GB", "Heiti SC", "Microsoft YaHei", -apple-system, BlinkMacSystemFont, sans-serif',
     fontSize: `${fontPx.toFixed(1)}px`,
     lineHeight: 1.32,
     fontWeight: style.bold ? 700 : 400,

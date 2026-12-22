@@ -2,7 +2,7 @@
   <img src="./apps/desktop/public/opencut-icon.png" alt="OpenCut Logo" width="112" height="112" />
   <h1>OpenCut</h1>
   <p><strong>本地优先、Agent 原生的多轨 AI 视频剪辑桌面软件</strong></p>
-  <p>基于 Tauri 2 + Rust <code>wgpu</code> GPU 合成器 + React 19 构建（参考 <a href="https://github.com/0xsline/OpenChatCut">OpenChatCut</a>）</p>
+  <p>基于 Tauri 2 + Rust <code>wgpu</code> GPU 合成器 + React 19 构建（参考 <a href="https://github.com/0xsline/OpenChatCut">OpenChatCut</a>，macOS 原生 ASR 参考 <a href="https://github.com/robbietilton/Editroom">Editroom</a>）</p>
 
   <p>
     <img src="https://img.shields.io/badge/Tauri-2.x-FFC131?style=flat-square&logo=tauri&logoColor=111" alt="Tauri 2" />
@@ -13,7 +13,7 @@
     <img src="https://img.shields.io/badge/FFmpeg-VideoToolbox%20%2F%20x264-007808?style=flat-square&logo=ffmpeg&logoColor=fff" alt="FFmpeg" />
     <img src="https://img.shields.io/badge/SQLite-WAL%20%2B%20CAS-003B57?style=flat-square&logo=sqlite&logoColor=fff" alt="SQLite" />
     <img src="https://img.shields.io/badge/Protocol-MCP%20Streamable%20HTTP-F97316?style=flat-square" alt="MCP" />
-    <img src="https://img.shields.io/badge/ASR-whisper.cpp%20%2F%20Cloud-10B981?style=flat-square" alt="ASR" />
+    <img src="https://img.shields.io/badge/ASR-Apple%20SpeechAnalyzer%20%2F%20Whisper%20%2F%20Cloud-10B981?style=flat-square" alt="ASR" />
     <img src="https://img.shields.io/badge/License-AGPL--3.0-blue?style=flat-square" alt="AGPL-3.0" />
   </p>
 </div>
@@ -25,19 +25,21 @@
 | 层级 | 核心技术 | 职责说明 |
 | :--- | :--- | :--- |
 | **桌面宿主** | Tauri 2 + Rust (Edition 2024) | 轻量原生桌面壳、文件零拷贝访问、异步命令调度与平台抽象 (`crates/pal`) |
-| **前端界面** | React 19 + TypeScript + Vite | 多轨时间轴状态机、120fps 局部 GPU 拖拽、剪映 24 组快捷键与 Agent 交互面板 |
+| **前端界面与共享内核** | React 19 + TypeScript + Vite + Rust→WASM (`opencut-edit-wasm`) | 极简纯黑冰川冷银 Pro 工作台（左侧贯通全高 AI 剪辑 + 右侧独立素材/监视器/检查器/时间轴）、与 AI 共用的 Rust 剪辑引擎、120fps 局部 GPU 拖拽与剪映 24 组快捷键 |
 | **实时预览** | Apple VideoToolbox + HTTP 206 流 + Web Audio API | 1080p/4K 60fps 硬件直出多层合成、非原生容器代理热切与多轨采样级混音 |
-| **GPU 合成与导出** | Rust `wgpu` (Metal) + `cosmic-text` + FFmpeg | 多轨 2D 仿射变换、调色、`.cube` 3D LUT、双输入转场、字幕光栅化与硬编 MP4 导出 |
-| **音频混音** | `opencut-audio-engine` (48kHz / f32 / Stereo) | 多轨混音、淡入淡出包络、跳剪等功率交叉淡化、自动闪避、EBU R128 响度标准化、倍速重采样 |
-| **ASR 语音识别** | 本地 `whisper.cpp` (Metal + Silero VAD) / 云端 OpenAI 兼容 API | 支持本地离线与云端（硅基流动 SenseVoice / Groq / OpenAI）双引擎转写与逐字稿持久化；设置里一键下载语音模型（官方 / 国内镜像、断点续传、SHA256 校验） |
-| **AI Agent & MCP** | 内置 Agent（Anthropic / OpenAI 兼容 API Key）+ 内嵌 `axum` MCP Server + Codex / Antigravity (`agy`) | Streamable HTTP (`5199` + Bearer Token)、51 个剪辑/视觉/ASR 工具、草稿会话审批与 `⌘Z` 撤回 |
-| **工程存储** | `rusqlite` (SQLite bundled + WAL + CAS 乐观锁) | 多工程单一事实源、自动保存、ASR 逐字稿与配置持久化 |
+| **GPU 合成与导出** | Rust `wgpu` (Metal) + `cosmic-text` + FFmpeg | 多轨 2D 仿射变换、调色、`.cube` 3D LUT、双输入转场、跨平台统一黑体字重映射字幕光栅化与硬编 MP4 原子校验导出 |
+| **音频混音** | `opencut-audio-engine` (48kHz / f32 / Stereo) | 多轨混音、淡入淡出包络、跳剪等功率交叉淡化、自动闪避、EBU R128 响度标准化、WSOLA 保调变速 |
+| **ASR 语音识别** | macOS 原生 Apple `SpeechAnalyzer` (ANE) / Windows `whisper.cpp` / 云端 OpenAI 兼容 API | **macOS 26+** 默认走系统内置神经网络引擎离线识别（~20x 实时速、零下载零体积、经 FFmpeg 兼容 `.mkv`/`.webm` 等全格式）；**Windows** 保留本地 Whisper 与一键模型下载；全平台支持硅基流动 / Groq / OpenAI 云端转写 |
+| **AI Agent & MCP** | 内置 Agent（Anthropic / OpenAI 兼容 API Key）+ 内嵌 `axum` MCP Server + Codex / Antigravity (`agy`) | Streamable HTTP (`5199` + Bearer Token)、51 个剪辑/视觉/ASR 工具、实时步骤面板、完整故事精剪工作流、草稿审批与 `⌘Z` 撤回 |
+| **工程存储与安全** | `rusqlite` (SQLite bundled + WAL + CAS 乐观锁) | 多工程单一事实源、自动保存、历史版本快照、30 天工程回收站、ASR 逐字稿与配置持久化 |
 
 ---
 
 ## 核心特性
 
-### 1. 丝滑专业多轨剪辑（剪映专业版快捷键 + 120fps 局部 GPU 拖拽）
+### 1. 丝滑专业多轨剪辑（极简纯黑 Pro 工作台 + Rust→WASM 共享内核 + 剪映快捷键）
+- **极简纯黑 Pro 左右布局工作台**：纯碳黑 + 冰川冷银视觉体系、统一线性 SVG 图标；**最左侧贯通全高「AI 剪辑」核心区**（标题栏直达 MCP 配置，输入框右下角内嵌书本图标弹出技能选择器、支持双栏级联切换 Agent/模型）；**右侧为剪辑工作台**（上方独立「素材库」｜「视频监视器」｜「属性 / 逐字稿 / 字幕」3-Tab 检查器，下方全宽多轨时间轴），全部区域分隔条自由拖拽调宽/调高并持久化；素材库支持 **2 列封面微缩图画廊** 与 **带微缩图的紧凑列表** 双视图（后端缓存直出并自动跳过片头黑场）。
+- **手动与 AI 共用同一套 Rust 剪辑引擎**：分割、删除、波纹删除、主轨磁吸、关联音频、移动/修剪/滚动切点、曲线变速、定格、倒放与复合片段全部沉淀在 `crates/core`，并编译为 `opencut-edit-wasm` 供前端直接调用，手动剪辑与 AI 工具行为 100% 一致。
 - **主轨磁吸 + 其他轨道跟随**（工具栏「主轨磁吸」开关，默认开启）：
   - 主轨（最底层视频轨）片段始终首尾相接，删除 / 修剪 / 调整顺序后自动收拢空隙；
   - B-Roll、字幕、音效、标记按源内容跟随——删掉前一段，压在后一段上的画中画会跟着一起前移；铺满全片的背景音乐起点不动、随视频变短；
@@ -58,8 +60,8 @@
 - **画面与片段操作**：四边画面裁剪（预览 / 导出一致）、定格帧（截原片原分辨率静帧，插入 3 秒并顺延）、片段倒放（画面与声音，可取消倒放）。
 - **复合片段**：多个片段打包成一个整体移动、加效果（右键打包 / 解包），双击进入内部编辑、面包屑返回；外层的位置缩放、关键帧动画、调色、音量与倍速作用于整个复合片段，支持多层嵌套。
 - **音频电平表**：预览栏显示时间轴混音的左右声道电平、峰值保持与削波提示（不受预览音量影响）。
-- **历史版本**：每 5 分钟、AI / 工具修改工程前、恢复旧版本前自动存版本，也可手动存并命名；顶栏「历史版本」一键恢复，恢复后可 ⌘Z 撤回。
-- **导出预设**：高清 1080p / 4K / 原始尺寸 / 720p 快速 / 仅音频 M4A·WAV，可自定义帧率、码率并存为我的预设；分辨率按长边保持工程画面比例（竖屏工程导出竖屏）。
+- **历史版本与工程回收站**：每 5 分钟、AI / 工具修改工程前、恢复旧版本前自动存版本，也可手动存并命名，顶栏「历史版本」一键恢复且可 `⌘Z` 撤回；删除工程进入 **30 天软删除回收站**，随时可恢复或彻底清空，杜绝误删。
+- **导出预设与可靠性保障**：高清 1080p / 4K / 原始尺寸 / 720p 快速 / 仅音频 M4A·WAV，可自定义帧率、码率并存为我的预设；分辨率按长边保持工程画面比例（竖屏工程导出竖屏）；导出前自动检查离线素材，解码异常精确定位片段，采用临时文件原子落盘并做导出后校验。
 - **长时间轴也流畅**：时间轴只渲染可见范围，播放头在独立合成层上移动，播放时不重绘时间轴；波形按片段入点 / 出点精确显示（每秒 25 个峰值，流式计算不占内存）；最小缩放 0.5 px/s，数小时的时间轴也能整屏查看。
 - **自由拖拽与高性能交互**：
   - 素材池零拷贝探针入池（支持系统拖放 / 文件弹窗），直接按住拖入时间轴任意轨道与帧位（实时虚线落点预览、磁性吸附、越界自动新建轨道）；
@@ -82,31 +84,34 @@
   - 预览声音由 Rust 混音器按时间轴窗口实时混出（与导出同一套混音逻辑），Web Audio 播放并作为画面同步的主时钟，跳剪点声音无缝、无爆音；
   - 支持视频原声 + 多音频轨叠加、淡入淡出包络、轨道静音、片段停用、分离音频、倍速播放与主音量控制。
 - **硬件编码导出闭环（`crates/export` + `crates/gpu-engine` + `crates/audio-engine`）**：
-  - Rust `wgpu`（Metal）逐帧多轨合成（2D 变换、调色、`.cube` 3D LUT、双输入转场、`cosmic-text` 中英文混排光栅化）+ 48kHz/f32/Stereo 多轨混音 + macOS `h264_videotoolbox`（失败或超 4K 自动回退 `libx264`）输出 MP4。
+  - Rust `wgpu`（Metal）逐帧多轨合成（2D 变换、调色、`.cube` 3D LUT、双输入转场、`cosmic-text` 锁定简体无衬线黑体并按实际安装字重映射，杜绝 macOS 粗体回退导致的宋体/黑体混拼，与 DOM 预览像素级统一）+ 48kHz/f32/Stereo 多轨混音 + macOS `h264_videotoolbox`（失败或超 4K 自动回退 `libx264`）输出 MP4。
 
-### 3. 本地 + 云端双引擎 ASR 与逐字稿驱动 AI 粗剪
-- **双引擎 ASR 自由切换（顶栏 `⚙ 设置 → ASR 语音转写` 一键配置，持久化在 SQLite）**：
-  - **本地离线模式**：`whisper.cpp` Sidecar（macOS Metal GPU + Silero VAD + `-nlp` 防静音崩溃 + CPU 自动回退 + 中英混排词级时间戳聚合）；
-  - **云端 ASR 模式**：兼容所有 OpenAI `/v1/audio/transcriptions` 接口，内置一键预设（**硅基流动 SenseVoiceSmall 国内直连** / **Groq `whisper-large-v3-turbo`** / **OpenAI Whisper** / 自定义 Base URL），超长视频自动按 15 分钟分块转写并合并时间戳偏移；
-  - 支持标准 `.srt` 字幕双向导入/导出。
-- **逐字稿持久化 + 语义粗剪闭环**：
-  - 转写结果自动缓存至本地 SQLite（按素材持久化，转写一次永久复用），供 AI Agent 直接通过 `read_transcript` 读取带段号、起止秒与停顿间隙 `gapBeforeSec` 的完整文稿；
-  - AI 分析主流程、口误、重拍与冗余停顿后，调用 `apply_transcript_cuts` 一步完成主轨波纹粗剪并自动重排同步 `C1` 字幕轨。
+### 3. 跨平台原生 ASR 与逐字稿驱动 AI 剪辑
+- **按平台最优的本地 + 云端 ASR 架构（顶栏 `⚙ 设置 → ASR 语音转写` 一键配置，持久化在 SQLite）**：
+  - **macOS 默认（Apple `SpeechAnalyzer` + `SpeechTranscriber`，macOS 26+，参考 Editroom）**：构建期自动编译极简原生 Swift 助手（`161 KB`），直驱 Apple 神经网络引擎（ANE）离线转写（约 **20x 实时速**，不抢 GPU）、系统 `AssetInventory` 自动按语种共享离线模型（零手动下载、零额外安装包体积）；音频先经 FFmpeg 解码为 16kHz WAV，**完整兼容 `.mkv` / `.webm` / `.mp4` / `.mov` 等所有容器**，并叠加 16kHz PCM 能量包络收紧词边界；
+  - **Windows / 非 macOS**：保留本地 `whisper.cpp` Sidecar 离线转写与设置页一键下载 GGML 模型（官方 / 国内镜像、断点续传、SHA256 校验）；
+  - **云端 ASR 模式（全平台可用，macOS <26 推荐）**：兼容所有 OpenAI `/v1/audio/transcriptions` 接口，内置一键预设（**硅基流动 SenseVoiceSmall 国内直连** / **Groq `whisper-large-v3-turbo`** / **OpenAI Whisper** / 自定义 Base URL），超长视频自动按 15 分钟分块转写并合并时间戳偏移；
+  - 支持标准 `.srt` 字幕双向导入/导出，重新转写自动替换既有 `C1` 字幕不重叠。
+- **逐字稿持久化 + 真实波形静音双保险**：
+  - 转写结果自动按素材缓存在本地 SQLite，转写一次永久复用；
+  - `clean_script` 不仅压缩 ASR 词间停顿，还会直接扫描源音频 16kHz PCM 能量包络（`EnergyEnvelope`），精准切掉被 ASR 时间戳吞噬的片段内部死寂空白，彻底告别「剪完仍残留大段静音」。
 
-### 4. AI 剪辑质量与包装
-- **口播剪得自然**：切点吸附真实静音（不吞字头字尾）、停顿分档压缩、跳剪等功率交叉淡化、删词不回流；`refine_cuts` 一键修复已剪好的切点，`validate_timeline` 按问题码质检切点声音（吞字 / 连读 / 粘连 / 节奏）。
-- **逐字稿驱动编辑**：`read_script` / `apply_script` / `clean_script` 按文字删改即剪辑，口癖与长停顿机械清理，字幕跟随重建。
+### 4. AI 导演式剪辑、质量自查与包装
+- **双模式口播剪辑（技能按场景分工）**：
+  - **完整故事精剪（`content-edit-guide`，适合直播连麦 / 访谈 / 长口播）**：AI 先通过 `read_script({ includeTimecodes: true })` 从头到尾通读全文，**坚持保完整故事线（起承转合不割裂、绝不剪成局部高光碎片）的减法原则**，先输出覆盖 `00:00` 到结尾的《完整故事脉络 + 冗余删减方案》并算出预计时长，**等你确认或微调后再动手**；确认后用 `apply_script` 轻量段落级大剪（`dropSegments` 减法剔除冗余 / `keepSegments` 顺序保留或金句前置，无需全文回写 `timelineMd`），再接 `clean_script` 清气口与真实波形空白；
+  - **保真去气口粗剪（`talking-head-guide`，适合有稿精录口播）**：分档压缩停顿（保留句内短、句间长的自然节奏）、切点吸附真实静音不吞字、跳剪等功率交叉淡化、删词不回流、字幕跟随重建；`refine_cuts` 一键修复已剪切点。
+- **改完必自查（确定性规则 + 视觉抽检）**：`validate_timeline` 扫描结构/画面/声音（吞字 `CUT_IN_SPEECH`、连读 `CUT_IN_CONNECTED_SPEECH`、粘连、片段内真实死寂空白 `LONG_SILENCE_IN_CLIP`、混音爆音），机械问题由 `fix_timeline_issues` 一键修平，切点与改动处经 `view_timeline_frames` 拼图验收。
 - **包装**：5 种转场 + 逐片段 `.cube` LUT；关键帧 + 推拉缩放预设 + 跳剪自动推近；字幕样式预设 + 自动避开人脸；自动闪避 / EBU R128 响度标准化 / 背景音乐铺设；横屏转竖屏（裁切窗口跟随人脸）。
 - **说话人识别与高光**：本地 MFCC 聚类区分说话人；按强调词、问句、信息密度、语气能量等可解释打分挑选高光片段，一键生成高光时间轴。
-- **草稿与审批**：Agent 的修改先进入草稿会话，可预览对比后再批准写入或丢弃。
+- **草稿与审批**：Agent 的修改可先进入草稿会话，预览对比后再批准写入或丢弃。
 
-### 5. 内置 Agent + 原生对接 Codex & Antigravity（自动链接 MCP + 隔离极速调度）
+### 5. 内置 Agent + 原生对接 Codex & Antigravity（安全沙箱 + 实时执行过程）
 - **内置 Agent**：在设置中填入 Anthropic 或任意 OpenAI 兼容服务的 API Key（存入系统钥匙串）即可直接对话剪辑，不依赖外部 CLI；
-- **双栏级联 Agent 选择器**：自动探测本机 **Codex (`codex`)** 与 **Antigravity (`agy`)**，动态读取本机最新可用模型与各模型推理强度（如 Codex `GPT-6.3-Astra` / `GPT-6.2-Sol`、Antigravity `Gemini 4 Neon` 等），支持一键自动注入并校验本地 MCP 配置；
-- **隔离极速执行**：
-  - Codex 调用采用 `--ignore-user-config --ignore-rules --ephemeral --dangerously-bypass-approvals-and-sandbox` 隔离模式，跳过用户全局其他无关 MCP 与代码仓扫描，仅精准直连 OpenCut 本地 MCP；
-  - 发送指令前强制将未落盘编辑写入 SQLite；执行中展示实时耗时状态条与 **■ 停止** 按钮；
-  - 外部 AI 通过 MCP 修改时间轴后实时广播 `project-updated` 刷新桌面端，并**自动压入 `⌘Z` 撤销栈**，不满意可一键撤回。
+- **双栏级联 Agent 选择器**：自动探测本机 **Codex (`codex`)** 与 **Antigravity (`agy`)**，动态读取本机最新可用模型与各模型推理强度（如 Codex `GPT-6.2-Sol`、Antigravity `Gemini 4 Neon` 等），支持一键自动注入并校验本地 MCP 配置；
+- **安全隔离与实时过程可视化**：
+  - Codex 运行在只读沙箱中且**仅自动放行 OpenCut 本地 MCP 工具**，隔离用户全局无关 MCP 与代码仓扫描；
+  - **工程安全护栏**：Agent 执行轮次绑定发起时的目标工程（切换工程不串写）、全链路锁定轨道保护、切工程与退出前自动刷盘；
+  - 面板实时展示工具调用步骤、阶段思考摘要与单步耗时（完成后自动折叠），执行中可随时 **■ 停止**；外部 AI 改动通过 `project-updated` 实时同步并**自动压入 `⌘Z` 撤销栈**。
 - **内嵌 `axum` MCP Server（51 个工具）**：
   - 端口亲和 `5199` + `0600` Bearer Token 鉴权，同步提供 `occ mcp` stdio ↔ HTTP 桥接。
 
@@ -135,16 +140,17 @@ OpenCut/
 │   └── cli/                  # occ CLI（occ mcp / occ mcp-config / occ doctor）
 ├── crates/
 │   ├── pal/                  # 平台抽象层（macOS 完整实现 + Windows Trait 预留）
-│   ├── core/                 # ProjectDoc V3 数据模型、SRT 双向编解码、二期扩展 Trait
-│   ├── storage/              # rusqlite (bundled + WAL + CAS 乐观锁) 工程与 KV 存储
+│   ├── core/                 # ProjectDoc V3 数据模型、共享剪辑/磁吸/复合片段核心、SRT 编解码
+│   ├── edit-wasm/            # crates/core 剪辑内核的 WebAssembly 绑定（供前端与 AI 共享规则）
+│   ├── storage/              # rusqlite (bundled + WAL + CAS 乐观锁) 工程、历史版本、回收站与 KV 存储
 │   ├── media-io/             # FFmpeg 探针、帧解码、波形/缩略图/音视频代理 LRU 缓存
-│   ├── audio-engine/         # 48kHz / f32 / Stereo 帧级多轨混音与 KeptSegment 切片
+│   ├── audio-engine/         # 48kHz / f32 / Stereo 帧级多轨混音、WSOLA 保调变速与 KeptSegment 切片
 │   ├── gpu-engine/           # Rust wgpu (Metal) 多轨合成、调色、3D LUT 与字幕光栅化
-│   ├── inference/            # 本地 whisper.cpp 与云端 OpenAI 兼容双引擎 ASR 运行时
-│   ├── mcp-server/           # 内嵌 axum MCP + HTTP 206 流式媒体服务 + Codex/agy 调度桥
-│   └── export/               # 离线 GPU 逐帧渲染 + VideoToolbox / libx264 MP4 导出
+│   ├── inference/            # macOS 原生 Apple SpeechAnalyzer (Swift/ANE) + Windows whisper.cpp + 云端 ASR
+│   ├── mcp-server/           # 内嵌 axum MCP + HTTP 206 流式媒体服务 + 内置/外部 Agent 调度桥与技能库
+│   └── export/               # 离线 GPU 逐帧渲染 + VideoToolbox / libx264 MP4 原子校验导出
 ├── scripts/
-│   ├── sync-whisper-cli.mjs  # macOS Apple Silicon 一键编译 Metal 版 whisper-cli
+│   ├── sync-whisper-cli.mjs  # Windows / 非 macOS 可选 whisper-cli 构建脚本
 │   └── release-macos.sh      # macOS .app 打包脚本
 └── TODO.md                   # 二期演进路线图与待办
 ```
@@ -154,6 +160,7 @@ OpenCut/
 ## 快速开始
 
 ### 环境要求（macOS Apple Silicon）
+- macOS `26+` + Xcode Command Line Tools（`swiftc`，用于构建期自动编译原生 Apple `SpeechAnalyzer` 离线语音助手；macOS <26 可在设置中切换云端 ASR）
 - Rust `1.85+`（Edition 2024）
 - Node.js `20+`
 - `ffmpeg` / `ffprobe`（推荐 `brew install ffmpeg`）
@@ -184,9 +191,8 @@ cargo run -p opencut-cli -- doctor
 cargo run -p opencut-cli -- mcp-config
 cargo run -p opencut-cli -- mcp
 
-# 5. （可选）一键编译 macOS Metal 版 whisper-cli 供本地离线转写使用
-#    模型在应用「设置 → ASR 语音转写」里一键下载（也可手动把 GGML 模型放入 ~/.opencut/models/）
-node scripts/sync-whisper-cli.mjs
+# 5. （仅 Windows / 非 macOS 可选）编译本地 whisper-cli；macOS 26+ 默认使用系统内置 Apple SpeechAnalyzer，无需此步骤
+# node scripts/sync-whisper-cli.mjs
 
 # 6. 打包 macOS 桌面应用 (OpenCut.app)
 bash scripts/release-macos.sh

@@ -5,8 +5,8 @@ use opencut_core::{format_srt, parse_srt, CaptionCue, MediaAsset, ProjectDoc, Pr
 use opencut_export::{export_project_to_mp4, ExportRequest, ExportSummary};
 use opencut_gpu_engine::{probe_gpu_adapter, GpuAdapterSummary, GpuCompositor};
 use opencut_inference::{
-    transcribe_with_settings, AsrSettings, InferenceScheduler, LocalAsrStatus,
-    LocalTranscribeRequest, LocalTranscribeResponse, WhisperAsrRuntime,
+    local_asr_status, transcribe_with_settings, AsrSettings, InferenceScheduler, LocalAsrStatus,
+    LocalTranscribeRequest, LocalTranscribeResponse,
 };
 use opencut_mcp_server::{
     auto_connect_agent as auto_connect_agent_impl, bind_affinity_listener, build_router,
@@ -380,12 +380,16 @@ async fn get_asset_waveform(
 
 #[tauri::command]
 async fn get_asset_thumbnail(state: State<'_, AppState>, path: String) -> Result<String, String> {
+    use base64::Engine;
     let cache = Arc::clone(&state.cache);
     tokio::task::spawn_blocking(move || {
         let out = cache
             .get_or_build_thumbnail(&PathBuf::from(path), 0.2, 320, 180)
             .map_err(|e| e.to_string())?;
-        Ok(out.to_string_lossy().to_string())
+        // 直接返回 data URL（320x180 PNG 仅数十 KB），彻底规避 WebView assetProtocol 对隐藏目录 `.opencut` 的权限拦截
+        let bytes = std::fs::read(&out).map_err(|e| format!("读取缩略图缓存失败: {e}"))?;
+        let encoded = base64::engine::general_purpose::STANDARD.encode(&bytes);
+        Ok(format!("data:image/png;base64,{encoded}"))
     })
     .await
     .map_err(|e| format!("生成缩略图任务异常: {e}"))?
@@ -680,59 +684,84 @@ fn set_preview_use_proxies(state: State<'_, AppState>, enabled: bool) {
 
 #[tauri::command]
 fn get_local_asr_status() -> LocalAsrStatus {
-    WhisperAsrRuntime::status()
+    local_asr_status()
 }
 
-/// 一键下载的推荐语音模型（含是否已下载）
+/// 一键下载的推荐语音模型（macOS 使用系统内置 Apple SpeechAnalyzer，无需下载 GGML；Windows 保留 Whisper 模型下载）
 #[tauri::command]
 fn list_asr_models() -> Vec<serde_json::Value> {
-    let dir = PathBuf::from(WhisperAsrRuntime::status().models_dir);
-    opencut_inference::model_download::CATALOG
-        .iter()
-        .map(|m| {
-            let path = dir.join(m.file);
-            let partial = std::fs::metadata(dir.join(format!("{}.part", m.file))).map(|x| x.len()).unwrap_or(0);
-            let mut v = serde_json::to_value(m).unwrap_or_default();
-            v["downloaded"] = serde_json::json!(path.is_file());
-            v["path"] = serde_json::json!(path.to_string_lossy());
-            v["partialBytes"] = serde_json::json!(partial);
-            v
-        })
-        .collect()
+    #[cfg(target_os = "macos")]
+    {
+        Vec::new()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let dir = PathBuf::from(local_asr_status().models_dir);
+        opencut_inference::model_download::CATALOG
+            .iter()
+            .map(|m| {
+                let path = dir.join(m.file);
+                let partial = std::fs::metadata(dir.join(format!("{}.part", m.file)))
+                    .map(|x| x.len())
+                    .unwrap_or(0);
+                let mut v = serde_json::to_value(m).unwrap_or_default();
+                v["downloaded"] = serde_json::json!(path.is_file());
+                v["path"] = serde_json::json!(path.to_string_lossy());
+                v["partialBytes"] = serde_json::json!(partial);
+                v
+            })
+            .collect()
+    }
 }
 
+#[cfg(not(target_os = "macos"))]
 static MODEL_DOWNLOADS: std::sync::LazyLock<Mutex<std::collections::HashMap<String, Arc<AtomicBool>>>> =
     std::sync::LazyLock::new(|| Mutex::new(std::collections::HashMap::new()));
 
 /// 下载模型（source: hf | mirror），进度通过 `model-download-progress` 事件推送；返回模型路径
 #[tauri::command]
-async fn download_asr_model(app: tauri::AppHandle, id: String, source: String) -> Result<String, String> {
-    let spec = opencut_inference::model_download::find_spec(&id).ok_or_else(|| format!("未知模型 {id}"))?;
-    let cancel = Arc::new(AtomicBool::new(false));
+async fn download_asr_model(
+    #[allow(unused_variables)] app: tauri::AppHandle,
+    #[allow(unused_variables)] id: String,
+    #[allow(unused_variables)] source: String,
+) -> Result<String, String> {
+    #[cfg(target_os = "macos")]
     {
-        let mut map = MODEL_DOWNLOADS.lock().expect("downloads lock");
-        if map.contains_key(&id) {
-            return Err("该模型正在下载".into());
-        }
-        map.insert(id.clone(), Arc::clone(&cancel));
+        Err("macOS 使用系统内置 Apple SpeechAnalyzer，无需手动下载 Whisper 模型".into())
     }
-    let dir = PathBuf::from(WhisperAsrRuntime::status().models_dir);
-    let id2 = id.clone();
-    let res = tauri::async_runtime::spawn_blocking(move || {
-        opencut_inference::model_download::download_model(spec, &source, &dir, &cancel, |p| {
-            let _ = app.emit("model-download-progress", p);
+    #[cfg(not(target_os = "macos"))]
+    {
+        let spec = opencut_inference::model_download::find_spec(&id)
+            .ok_or_else(|| format!("未知模型 {id}"))?;
+        let cancel = Arc::new(AtomicBool::new(false));
+        {
+            let mut map = MODEL_DOWNLOADS.lock().expect("downloads lock");
+            if map.contains_key(&id) {
+                return Err("该模型正在下载".into());
+            }
+            map.insert(id.clone(), Arc::clone(&cancel));
+        }
+        let dir = PathBuf::from(local_asr_status().models_dir);
+        let id2 = id.clone();
+        let res = tauri::async_runtime::spawn_blocking(move || {
+            opencut_inference::model_download::download_model(spec, &source, &dir, &cancel, |p| {
+                let _ = app.emit("model-download-progress", p);
+            })
         })
-    })
-    .await
-    .map_err(|e| format!("下载任务异常: {e}"));
-    MODEL_DOWNLOADS.lock().expect("downloads lock").remove(&id2);
-    Ok(res??.to_string_lossy().into_owned())
+        .await
+        .map_err(|e| format!("下载任务异常: {e}"));
+        MODEL_DOWNLOADS.lock().expect("downloads lock").remove(&id2);
+        Ok(res??.to_string_lossy().into_owned())
+    }
 }
 
 #[tauri::command]
-fn cancel_asr_model_download(id: String) {
-    if let Some(flag) = MODEL_DOWNLOADS.lock().expect("downloads lock").get(&id) {
-        flag.store(true, Ordering::SeqCst);
+fn cancel_asr_model_download(#[allow(unused_variables)] id: String) {
+    #[cfg(not(target_os = "macos"))]
+    {
+        if let Some(flag) = MODEL_DOWNLOADS.lock().expect("downloads lock").get(&id) {
+            flag.store(true, Ordering::SeqCst);
+        }
     }
 }
 

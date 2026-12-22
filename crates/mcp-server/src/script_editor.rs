@@ -106,6 +106,54 @@ fn djb2_stamp(body: &str) -> String {
     format!("{h:08x}")
 }
 
+fn format_mm_ss(sec: f64) -> String {
+    let total = sec.max(0.0).round() as u64;
+    let h = total / 3600;
+    let m = (total % 3600) / 60;
+    let s = total % 60;
+    if h > 0 {
+        format!("{h}:{m:02}:{s:02}")
+    } else {
+        format!("{m:02}:{s:02}")
+    }
+}
+
+/// 将 `BuiltScript` 渲染为带每段起止时间码（`[s12 01:15-01:28] ...`）的 Markdown，方便大模型做长视频内容结构与时长分析
+pub fn render_timed_script_markdown(built: &BuiltScript) -> String {
+    let mut header = format!(
+        "# Timeline\n<!-- script-stamp:{} -->\n<!-- script-track:{} -->\n",
+        built.stamp, built.track_id
+    );
+    if built.show_silence {
+        header.push_str("<!-- script-silence:true -->\n");
+    }
+    header.push_str("<!-- script:body -->\n\n");
+
+    let mut body_lines = Vec::new();
+    body_lines.push(format!("## {}", built.track_id));
+    let mut last_source = String::new();
+    for row in &built.rows {
+        if row.source_name != last_source {
+            body_lines.push(format!("### {}", row.source_name));
+            last_source = row.source_name.clone();
+        }
+        if built.show_silence && row.pause_before_ms >= 250 {
+            body_lines.push(format!(
+                "[silence={}s]",
+                format_sec_compact(row.pause_before_ms)
+            ));
+        }
+        body_lines.push(format!(
+            "[s{} {}-{}] {}",
+            row.sn,
+            format_mm_ss(row.start_sec),
+            format_mm_ss(row.end_sec),
+            row.text
+        ));
+    }
+    format!("{header}{}\n", body_lines.join("\n"))
+}
+
 fn format_sec_compact(ms: u64) -> String {
     let s = (ms as f64) / 1000.0;
     let formatted = format!("{s:.2}");
@@ -401,7 +449,7 @@ pub fn apply_transcript_edits(
         .find(|t| t.id == active_id)
         .ok_or_else(|| "未找到活跃时间轴".to_string())?;
     let (clip_count, new_duration_sec, synced) =
-        commit_word_sequence_to_timeline(tl, store, &built.track_id, &kept, 60, true, true, Some(&snap_sources))?;
+        commit_word_sequence_to_timeline(tl, store, &built.track_id, &kept, 60, true, true, Some(&snap_sources), None)?;
     Ok(json!({
         "applied": true,
         "trackId": built.track_id,
@@ -850,8 +898,9 @@ fn parse_script_markdown(
             let Some((num_str, rest)) = after_s.split_once(']') else {
                 return Err(format!("timeline.md 第 {line_no} 行: 缺少 ] 闭合标签"));
             };
-            let sn: usize = num_str
-                .trim()
+            // 兼容 [s12] 以及带时间码的 [s12 01:15-01:28]
+            let sn_token = num_str.split_whitespace().next().unwrap_or("");
+            let sn: usize = sn_token
                 .parse()
                 .map_err(|_| format!("timeline.md 第 {line_no} 行: 无效段落编号 [s{num_str}]"))?;
             let runs = if whole_struck {
@@ -1048,6 +1097,115 @@ fn dedupe_adjacent_overlap(spans: &mut [PlannedSpan]) {
     }
 }
 
+/// 扫描已规划片段内部的真实 PCM 音频能量，把被 ASR 时间戳吞噬掉的超长死寂空白（如无 VAD 时单字拉长数秒）
+/// 直接按真实波形切开并压缩到 `rule` 允许的停顿时长，同时裁掉片段首尾多余的长死寂。
+fn split_spans_on_real_silences(
+    spans: &mut Vec<PlannedSpan>,
+    sources: &SnapSources,
+    rule: PauseRule,
+) -> usize {
+    let trigger_ms = match rule {
+        PauseRule::Cap(cap) => (cap + 120).max(480),
+        PauseRule::Tiered { sentence_max_ms, .. } => (sentence_max_ms + 80).max(750),
+    };
+    const EDGE_KEEP_MS: u64 = 80;
+    const MIN_KEEP_SPAN_MS: u64 = 80;
+
+    let mut out: Vec<PlannedSpan> = Vec::with_capacity(spans.len());
+    let mut split_count: usize = 0;
+
+    for sp in spans.drain(..) {
+        let Some(path) = sources.get(&sp.asset_id) else {
+            out.push(sp);
+            continue;
+        };
+        let Some(env) = EnergyEnvelope::load(path) else {
+            out.push(sp);
+            continue;
+        };
+        let silences = env.find_silences(sp.src_start_ms, sp.src_end_ms, trigger_ms);
+        if silences.is_empty() {
+            out.push(sp);
+            continue;
+        }
+
+        let mut cur_start = sp.src_start_ms;
+        let orig_end = sp.src_end_ms;
+        let mut produced: Vec<PlannedSpan> = Vec::new();
+
+        for (sil_s, sil_e) in silences {
+            if sil_e <= cur_start || sil_s >= orig_end {
+                continue;
+            }
+            let sil_dur = sil_e - sil_s;
+
+            // 1. 前导死寂：紧贴片段开头，推进起点到声音真正开始前 80ms
+            if sil_s <= cur_start + 80 {
+                let new_start = sil_e.saturating_sub(EDGE_KEEP_MS).max(cur_start);
+                if new_start > cur_start + 80 && orig_end > new_start + MIN_KEEP_SPAN_MS {
+                    cur_start = new_start;
+                    split_count += 1;
+                }
+                continue;
+            }
+
+            // 2. 尾随死寂：紧贴片段结尾，提前结束在收音后 80ms
+            if sil_e + 80 >= orig_end {
+                let trim_end = (sil_s + EDGE_KEEP_MS).min(orig_end);
+                if trim_end > cur_start + MIN_KEEP_SPAN_MS && orig_end > trim_end + 80 {
+                    let mut piece = sp.clone();
+                    piece.src_start_ms = cur_start;
+                    piece.src_end_ms = trim_end;
+                    piece.first_word_start_ms = piece.first_word_start_ms.clamp(cur_start, trim_end);
+                    piece.last_word_end_ms = piece.last_word_end_ms.clamp(cur_start, trim_end);
+                    produced.push(piece);
+                    cur_start = orig_end;
+                    split_count += 1;
+                }
+                continue;
+            }
+
+            // 3. 片段内部真实死寂：保留目标自然停顿平分给切口两侧，把中间死寂彻底剪掉
+            let keep = rule.target_ms(sil_dur, PauseKind::Sentence);
+            if sil_dur <= keep + 80 {
+                continue;
+            }
+            let half = keep / 2;
+            let left_end = (sil_s + half).min(sil_e);
+            let right_start = sil_e.saturating_sub(keep - half).max(left_end);
+            if left_end > cur_start + MIN_KEEP_SPAN_MS && orig_end > right_start + MIN_KEEP_SPAN_MS {
+                let mut left_piece = sp.clone();
+                left_piece.src_start_ms = cur_start;
+                left_piece.src_end_ms = left_end;
+                left_piece.first_word_start_ms = left_piece.first_word_start_ms.clamp(cur_start, left_end);
+                left_piece.last_word_end_ms = left_end.saturating_sub(half).max(cur_start);
+                left_piece.pause_after_ms = Some(keep);
+                produced.push(left_piece);
+                cur_start = right_start;
+                split_count += 1;
+            }
+        }
+
+        if orig_end > cur_start + MIN_KEEP_SPAN_MS {
+            let mut tail = sp.clone();
+            tail.src_start_ms = cur_start;
+            tail.src_end_ms = orig_end;
+            tail.first_word_start_ms = tail.first_word_start_ms.clamp(cur_start, orig_end);
+            tail.last_word_end_ms = tail.last_word_end_ms.clamp(cur_start, orig_end);
+            produced.push(tail);
+        }
+
+        if produced.is_empty() {
+            out.push(sp);
+        } else {
+            out.extend(produced);
+        }
+    }
+
+    *spans = out;
+    split_count
+}
+
 /// 根据保留词列表与目标最大停顿限制，将连续词合并为平滑的源素材时间区间并写入时间轴 + 同步 C1 字幕
 fn commit_word_sequence_to_timeline(
     tl: &mut Timeline,
@@ -1058,6 +1216,7 @@ fn commit_word_sequence_to_timeline(
     sync_captions: bool,
     ripple_linked: bool,
     snap: Option<&SnapSources>,
+    internal_silence_rule: Option<PauseRule>,
 ) -> Result<(usize, f64, usize), String> {
     if kept_units.is_empty() {
         return Err("计算后的保留口播为空，已拒绝清空整条轨道".to_string());
@@ -1162,10 +1321,19 @@ fn commit_word_sequence_to_timeline(
         });
     }
 
-    write_spans_to_timeline(tl, store, track_id, spans, sync_captions, ripple_linked, snap)
+    write_spans_to_timeline(
+        tl,
+        store,
+        track_id,
+        spans,
+        sync_captions,
+        ripple_linked,
+        snap,
+        internal_silence_rule,
+    )
 }
 
-/// 把规划好的源区间写回口播轨（吸附切点 → 帧对齐 → 替换口播轨 → 联动其他轨道 → 重建字幕）
+/// 把规划好的源区间写回口播轨（吸附切点 → 真实波形内部长静音切除 → 帧对齐 → 替换口播轨 → 联动其他轨道 → 重建字幕）
 fn write_spans_to_timeline(
     tl: &mut Timeline,
     store: &ProjectStore,
@@ -1174,12 +1342,16 @@ fn write_spans_to_timeline(
     sync_captions: bool,
     ripple_linked: bool,
     snap: Option<&SnapSources>,
+    internal_silence_rule: Option<PauseRule>,
 ) -> Result<(usize, f64, usize), String> {
     let fps = tl.fps.max(1) as f64;
     // 改写前的快照：重建关联音频时恢复保留下来的切点上的 J/L 错位
     let before = tl.clone();
     if let Some(sources) = snap {
         snap_planned_spans(&mut spans, store, sources);
+        if let Some(rule) = internal_silence_rule {
+            split_spans_on_real_silences(&mut spans, sources, rule);
+        }
     } else {
         dedupe_adjacent_overlap(&mut spans);
     }
@@ -1573,6 +1745,7 @@ pub fn apply_timeline_script(
         sync_captions,
         ripple_linked,
         snap_sources.as_ref(),
+        None,
     )?;
 
     Ok(json!({
@@ -1586,6 +1759,186 @@ pub fn apply_timeline_script(
         "deletedWordCount": deleted_word_count,
         "removedSegments": removed_segments,
         "adjustedSilenceCount": adjusted_silence_count,
+        "syncedCaptionCount": synced_captions,
+    }))
+}
+
+fn parse_single_sn(raw: &str, max_sn: usize) -> Result<usize, String> {
+    let cleaned = raw
+        .trim()
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .trim();
+    let num = cleaned
+        .strip_prefix('s')
+        .or_else(|| cleaned.strip_prefix('S'))
+        .unwrap_or(cleaned);
+    let sn: usize = num
+        .parse()
+        .map_err(|_| format!("无效的段落编号: {raw}"))?;
+    if sn == 0 || sn > max_sn {
+        return Err(format!("段落编号 s{sn} 超出当前范围（1..={max_sn}）"));
+    }
+    Ok(sn)
+}
+
+/// 解析段落编号 / 区间列表，如 `["s88..s92", "s12..s28", "s45-s50", "s72"]`
+pub(crate) fn parse_segment_spec_list(specs: &[String], max_sn: usize) -> Result<Vec<usize>, String> {
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    for raw in specs {
+        let s = raw.trim();
+        if s.is_empty() {
+            continue;
+        }
+        let range_pair = s
+            .split_once("..")
+            .or_else(|| s.split_once('-'))
+            .or_else(|| s.split_once('~'))
+            .or_else(|| s.split_once('～'));
+        if let Some((a, b)) = range_pair {
+            let start = parse_single_sn(a, max_sn)?;
+            let end = parse_single_sn(b, max_sn)?;
+            if start <= end {
+                for sn in start..=end {
+                    if seen.insert(sn) {
+                        out.push(sn);
+                    }
+                }
+            } else {
+                for sn in (end..=start).rev() {
+                    if seen.insert(sn) {
+                        out.push(sn);
+                    }
+                }
+            }
+        } else {
+            let sn = parse_single_sn(s, max_sn)?;
+            if seen.insert(sn) {
+                out.push(sn);
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// 轻量段落级内容大剪：按 `keepSegments`（支持大段保留 + 重组/金句前置）和/或 `dropSegments`（批量砍废话）
+/// 直接重建时间轴，无需大模型全文抄写回传 `timelineMd`。
+#[allow(clippy::too_many_arguments)]
+pub fn apply_segment_plan(
+    doc: &mut ProjectDoc,
+    store: &ProjectStore,
+    requested_track: Option<&str>,
+    expected_stamp: Option<&str>,
+    keep_segments: Option<&[String]>,
+    drop_segments: Option<&[String]>,
+    preview: bool,
+    sync_captions: bool,
+    cut_pad_ms: u64,
+    ripple_linked: bool,
+    snap_to_silence: bool,
+) -> Result<Value, String> {
+    let active_id = doc.active_timeline_id.clone();
+    let canon = {
+        let tl_ref = doc
+            .timelines
+            .iter()
+            .find(|t| t.id == active_id)
+            .ok_or_else(|| "未找到活跃时间轴".to_string())?;
+        build_timeline_script(doc, tl_ref, store, requested_track, false)?
+    };
+    if let Some(st) = expected_stamp.map(str::trim).filter(|s| !s.is_empty()) {
+        if st != canon.stamp {
+            return Err(format!(
+                "时间轴已发生变化（期望 stamp={st}，当前={}），请先重新调用 read_script 获取最新段落编号。",
+                canon.stamp
+            ));
+        }
+    }
+
+    let max_sn = canon.rows.len();
+    if max_sn == 0 {
+        return Err("当前轨道没有可剪辑的脚本段落".to_string());
+    }
+
+    let mut ordered_sns: Vec<usize> = if let Some(keeps) = keep_segments {
+        parse_segment_spec_list(keeps, max_sn)?
+    } else {
+        (1..=max_sn).collect()
+    };
+
+    if let Some(drops) = drop_segments {
+        let drop_set: HashSet<usize> = parse_segment_spec_list(drops, max_sn)?.into_iter().collect();
+        ordered_sns.retain(|sn| !drop_set.contains(sn));
+    }
+
+    if ordered_sns.is_empty() {
+        return Err("删留方案执行后剩余段落为空，已拒绝清空整条轨道".to_string());
+    }
+
+    let row_by_sn: HashMap<usize, &ScriptSegRow> = canon.rows.iter().map(|r| (r.sn, r)).collect();
+    let kept_set: HashSet<usize> = ordered_sns.iter().copied().collect();
+    let removed_segments: Vec<usize> = (1..=max_sn).filter(|sn| !kept_set.contains(sn)).collect();
+
+    let mut kept_units: Vec<(ScriptWord, Option<u64>)> = Vec::new();
+    let mut est_new_sec = 0.0_f64;
+    for sn in &ordered_sns {
+        if let Some(row) = row_by_sn.get(sn) {
+            est_new_sec += (row.end_sec - row.start_sec).max(0.0);
+            for w in &row.words {
+                kept_units.push((w.clone(), None));
+            }
+        }
+    }
+    let est_new_sec = (est_new_sec * 100.0).round() / 100.0;
+
+    if preview {
+        return Ok(json!({
+            "preview": true,
+            "mode": "segment_plan",
+            "trackId": canon.track_id,
+            "stamp": canon.stamp,
+            "originalSegmentCount": max_sn,
+            "keptSegmentCount": ordered_sns.len(),
+            "removedSegmentCount": removed_segments.len(),
+            "originalDurationSec": canon.total_duration_sec,
+            "estimatedNewDurationSec": est_new_sec,
+            "estimatedSavedSec": ((canon.total_duration_sec - est_new_sec).max(0.0) * 100.0).round() / 100.0,
+            "keptWordCount": kept_units.len(),
+        }));
+    }
+
+    let snap_sources = snap_to_silence.then(|| snap_sources_for(doc));
+    let tl = doc
+        .timelines
+        .iter_mut()
+        .find(|t| t.id == active_id)
+        .ok_or_else(|| "未找到活跃时间轴".to_string())?;
+
+    let (new_clip_count, new_duration_sec, synced_captions) = commit_word_sequence_to_timeline(
+        tl,
+        store,
+        &canon.track_id,
+        &kept_units,
+        cut_pad_ms,
+        sync_captions,
+        ripple_linked,
+        snap_sources.as_ref(),
+        None,
+    )?;
+
+    Ok(json!({
+        "applied": true,
+        "mode": "segment_plan",
+        "trackId": canon.track_id,
+        "originalSegmentCount": max_sn,
+        "keptSegmentCount": ordered_sns.len(),
+        "removedSegmentCount": removed_segments.len(),
+        "originalDurationSec": canon.total_duration_sec,
+        "newDurationSec": new_duration_sec,
+        "savedSec": ((canon.total_duration_sec - new_duration_sec).max(0.0) * 100.0).round() / 100.0,
+        "newClipCount": new_clip_count,
+        "keptWordCount": kept_units.len(),
         "syncedCaptionCount": synced_captions,
     }))
 }
@@ -1740,7 +2093,7 @@ pub fn refine_timeline_cuts(
         .collect();
 
     let (clip_count, new_duration_sec, synced_captions) =
-        write_spans_to_timeline(tl, store, &track_id, spans, sync_captions, ripple_linked, Some(&sources))?;
+        write_spans_to_timeline(tl, store, &track_id, spans, sync_captions, ripple_linked, Some(&sources), None)?;
     let original_sec = original_frames as f64 / fps;
     Ok(json!({
         "refined": true,
@@ -1833,6 +2186,7 @@ pub fn clean_timeline_script(
         sync_captions,
         ripple_linked,
         snap_sources.as_ref(),
+        pause_rule,
     )?;
 
     Ok(json!({
@@ -2338,10 +2692,12 @@ pub fn validate_active_timeline(doc: &ProjectDoc, tl: &Timeline, store: &Project
         }
     }
 
-    // 4. 检查残留超长气口（> 1.1s）
+    // 4. 检查残留超长气口（> 1.1s）：先查 ASR 词间停顿，再查真实音频波形内部藏着的死寂静音（防 Whisper 吞静音漏检）
+    let mut reported_pause_secs: Vec<f64> = Vec::new();
     if let Ok(script) = build_timeline_script(doc, tl, store, None, true) {
         for row in &script.rows {
             if row.pause_before_ms >= 1100 {
+                reported_pause_secs.push(row.start_sec);
                 issues.push(json!({
                     "severity": "info",
                     "code": "LONG_PAUSE_REMAINING",
@@ -2353,6 +2709,46 @@ pub fn validate_active_timeline(doc: &ProjectDoc, tl: &Timeline, store: &Project
                     ),
                 }));
             }
+        }
+    }
+    let snap_sources = snap_sources_for(doc);
+    for clip in tl
+        .items
+        .iter()
+        .filter(|i| !i.disabled && matches!(i.kind, ClipKind::Video | ClipKind::Audio) && i.source_asset_id.is_some())
+    {
+        if clip.kind == ClipKind::Audio && clip.link_group.is_some() {
+            continue;
+        }
+        let Some(aid) = clip.source_asset_id.as_deref() else {
+            continue;
+        };
+        let Some(path) = snap_sources.get(aid) else {
+            continue;
+        };
+        let Some(env) = EnergyEnvelope::load(path) else {
+            continue;
+        };
+        let rate = clip.playback_rate.max(0.05);
+        let src_start_ms = ((clip.src_in_frame as f64) / fps * 1000.0).round().max(0.0) as u64;
+        let src_end_ms = (((clip.src_in_frame as f64) + clip.duration_in_frames as f64 * rate) / fps * 1000.0).round() as u64;
+        for (sil_s, sil_e) in env.find_silences(src_start_ms, src_end_ms, 1200) {
+            let rel_sec = ((sil_s.saturating_sub(src_start_ms)) as f64 / 1000.0) / rate;
+            let tl_sec = (((clip.start_frame as f64) / fps + rel_sec) * 100.0).round() / 100.0;
+            if reported_pause_secs.iter().any(|s| (*s - tl_sec).abs() < 0.8) {
+                continue;
+            }
+            reported_pause_secs.push(tl_sec);
+            let dur_sec = ((sil_e - sil_s) as f64 / 1000.0) / rate;
+            issues.push(json!({
+                "severity": "warn",
+                "code": "LONG_SILENCE_IN_CLIP",
+                "sec": tl_sec,
+                "finding": format!(
+                    "在 {:.2}s 处片段内部存在 {:.2}s 真实波形死寂空白（可能被 ASR 时间戳吞噬），建议运行 clean_script 切除",
+                    tl_sec, dur_sec
+                ),
+            }));
         }
     }
 
@@ -3255,5 +3651,149 @@ mod tests {
         assert_eq!(doc.timelines[0].width, 1920);
         assert!(doc.timelines[0].items.iter().all(|i| i.transform.scale_x == 1.0));
         let _ = std::fs::remove_file(&src);
+    }
+
+    #[test]
+    fn segment_plan_preview_keep_hook_drop_and_timed_script() {
+        let store = ProjectStore::open_in_memory().unwrap();
+        let mut doc = ProjectDoc::new("内容提炼测试");
+        doc.assets.push(MediaAsset {
+            id: "a1".into(),
+            name: "live.mp4".into(),
+            kind: MediaKind::Video,
+            src: "live.mp4".into(),
+            original_file_path: None,
+            duration_sec: Some(20.0),
+            width: Some(1920),
+            height: Some(1080),
+            fps: Some(30.0),
+            source_content_hash: None,
+        });
+        doc.timelines[0].items.push(TimelineItem {
+            id: "v1".into(),
+            kind: ClipKind::Video,
+            track_id: "V1".into(),
+            start_frame: 0,
+            duration_in_frames: 600,
+            src_in_frame: 0,
+            playback_rate: 1.0,
+            source_asset_id: Some("a1".into()),
+            text: None,
+            transform: ClipTransform::default(),
+            filters: ClipFilters::default(),
+            volume: 1.0,
+            fade_in_frames: 0,
+            fade_out_frames: 0,
+            disabled: false,
+            label: Some("连麦原片".into()),
+            link_group: None,
+            audio_detached: false,
+            preserve_pitch: true,
+            reversed_from: None,
+        });
+        let resp = LocalTranscribeResponse {
+            used_backend: "test".into(),
+            model_path: "test".into(),
+            segments: vec![
+                opencut_inference::TranscriptSegment {
+                    id: "seg_1".into(),
+                    start_ms: 0,
+                    end_ms: 2000,
+                    text: "寒暄测试。".into(),
+                    words: vec![
+                        TranscriptWord { text: "寒暄".into(), start_ms: 0, end_ms: 900 },
+                        TranscriptWord { text: "测试。".into(), start_ms: 950, end_ms: 2000 },
+                    ],
+                },
+                opencut_inference::TranscriptSegment {
+                    id: "seg_2".into(),
+                    start_ms: 4000,
+                    end_ms: 7000,
+                    text: "核心方法第一步。".into(),
+                    words: vec![
+                        TranscriptWord { text: "核心方法".into(), start_ms: 4000, end_ms: 5500 },
+                        TranscriptWord { text: "第一步。".into(), start_ms: 5550, end_ms: 7000 },
+                    ],
+                },
+                opencut_inference::TranscriptSegment {
+                    id: "seg_3".into(),
+                    start_ms: 9000,
+                    end_ms: 12000,
+                    text: "水话跑题。".into(),
+                    words: vec![
+                        TranscriptWord { text: "水话".into(), start_ms: 9000, end_ms: 10500 },
+                        TranscriptWord { text: "跑题。".into(), start_ms: 10550, end_ms: 12000 },
+                    ],
+                },
+                opencut_inference::TranscriptSegment {
+                    id: "seg_4".into(),
+                    start_ms: 14000,
+                    end_ms: 16500,
+                    text: "爆款金句结论。".into(),
+                    words: vec![
+                        TranscriptWord { text: "爆款金句".into(), start_ms: 14000, end_ms: 15200 },
+                        TranscriptWord { text: "结论。".into(), start_ms: 15250, end_ms: 16500 },
+                    ],
+                },
+            ],
+            cues: vec![],
+        };
+        store
+            .set_kv("transcript:v2:a1", &serde_json::to_string(&resp).unwrap())
+            .unwrap();
+
+        let built = build_timeline_script(&doc, &doc.timelines[0], &store, None, false).unwrap();
+        assert_eq!(built.rows.len(), 4);
+        let timed = render_timed_script_markdown(&built);
+        assert!(timed.contains("[s1 00:00-00:02] 寒暄测试。"), "{timed}");
+        assert!(timed.contains("[s4 00:14-00:17] 爆款金句结论。"), "{timed}");
+        // 带时间码的 timelineMd 也能直接被 parse_script_markdown 兼容解析
+        let (st, _, _, lines) = parse_script_markdown(&timed).unwrap();
+        assert_eq!(st.as_deref(), Some(built.stamp.as_str()));
+        assert_eq!(lines.len(), 4);
+
+        // 干跑预览：把 s4 金句前置，保留 s2，砍掉 s1/s3，不改动工程
+        let prev = apply_segment_plan(
+            &mut doc,
+            &store,
+            None,
+            Some(&built.stamp),
+            Some(&["s4".into(), "s2..s3".into()]),
+            Some(&["s3".into()]),
+            true,
+            true,
+            60,
+            true,
+            false,
+        )
+        .unwrap();
+        assert_eq!(prev["preview"], true);
+        assert_eq!(prev["keptSegmentCount"], 2);
+        assert_eq!(prev["removedSegmentCount"], 2);
+        assert_eq!(doc.timelines[0].items.len(), 1, "preview 不得修改原时间轴");
+
+        // 真正落刀：s4 前置 + s2 跟进
+        let applied = apply_segment_plan(
+            &mut doc,
+            &store,
+            None,
+            Some(&built.stamp),
+            Some(&["s4".into(), "s2".into()]),
+            None,
+            false,
+            true,
+            60,
+            true,
+            false,
+        )
+        .unwrap();
+        assert_eq!(applied["applied"], true);
+        assert_eq!(applied["keptSegmentCount"], 2);
+        assert_eq!(applied["removedSegmentCount"], 2);
+
+        let after = build_timeline_script(&doc, &doc.timelines[0], &store, None, false).unwrap();
+        assert_eq!(after.rows.len(), 2);
+        assert!(after.rows[0].text.contains("爆款金句结论"), "金句应被前置到第 1 段");
+        assert!(after.rows[1].text.contains("核心方法第一步"), "核心方法应跟在第 2 段");
     }
 }

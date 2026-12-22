@@ -169,23 +169,24 @@ export function App() {
   const [showTrash, setShowTrash] = useState(false);
   const [layoutSizes, setLayoutSizes] = useState(() => {
     try {
-      const raw = localStorage.getItem("opencut.layoutSizes.v1");
+      const raw = localStorage.getItem("opencut.layoutSizes.v3");
       if (raw) {
         const parsed = JSON.parse(raw);
         return {
-          left: Math.min(420, Math.max(200, Number(parsed.left) || 268)),
-          right: Math.min(520, Math.max(270, Number(parsed.right) || 336)),
+          agent: Math.min(540, Math.max(260, Number(parsed.agent) || 340)),
+          media: Math.min(400, Math.max(180, Number(parsed.media) || 248)),
+          right: Math.min(480, Math.max(240, Number(parsed.right) || 296)),
           timeline: Math.min(520, Math.max(200, Number(parsed.timeline) || 296)),
         };
       }
     } catch {
       // ignore
     }
-    return { left: 268, right: 336, timeline: 296 };
+    return { agent: 340, media: 248, right: 296, timeline: 296 };
   });
   useEffect(() => {
     try {
-      localStorage.setItem("opencut.layoutSizes.v1", JSON.stringify(layoutSizes));
+      localStorage.setItem("opencut.layoutSizes.v3", JSON.stringify(layoutSizes));
     } catch {
       // ignore
     }
@@ -202,22 +203,27 @@ export function App() {
   }, [showProjectMenu]);
 
   const startLayoutResize = useCallback(
-    (axis: "left" | "right" | "timeline", e: React.PointerEvent) => {
+    (axis: "agent" | "media" | "right" | "timeline", e: React.PointerEvent) => {
       e.preventDefault();
       const startX = e.clientX;
       const startY = e.clientY;
       const init = layoutSizes;
       document.body.style.cursor = axis === "timeline" ? "ns-resize" : "ew-resize";
       const onMove = (ev: PointerEvent) => {
-        if (axis === "left") {
+        if (axis === "agent") {
           setLayoutSizes((prev) => ({
             ...prev,
-            left: Math.min(420, Math.max(200, Math.round(init.left + (ev.clientX - startX)))),
+            agent: Math.min(540, Math.max(260, Math.round(init.agent + (ev.clientX - startX)))),
+          }));
+        } else if (axis === "media") {
+          setLayoutSizes((prev) => ({
+            ...prev,
+            media: Math.min(400, Math.max(180, Math.round(init.media + (ev.clientX - startX)))),
           }));
         } else if (axis === "right") {
           setLayoutSizes((prev) => ({
             ...prev,
-            right: Math.min(520, Math.max(270, Math.round(init.right - (ev.clientX - startX)))),
+            right: Math.min(480, Math.max(240, Math.round(init.right - (ev.clientX - startX)))),
           }));
         } else {
           setLayoutSizes((prev) => ({
@@ -275,7 +281,7 @@ export function App() {
   // 离线素材（文件被移动 / 改名 / 删除）
   const [offlineAssetIds, setOfflineAssetIds] = useState<Set<string>>(new Set());
   const [exportSummary, setExportSummary] = useState<ExportSummary | null>(null);
-  const [rightTab, setRightTab] = useState<"inspector" | "agent" | "transcript" | "captions">("agent");
+  const [rightTab, setRightTab] = useState<"inspector" | "transcript" | "captions">("inspector");
   const [pendingProposal, setPendingProposal] = useState<DraftProposal | null>(null);
   const pendingProposalRef = useRef<DraftProposal | null>(null);
   pendingProposalRef.current = pendingProposal;
@@ -1613,7 +1619,10 @@ export function App() {
   const insertCuesAsCaptionTrack = useCallback(
     (cues: CaptionCue[]) => {
       if (cues.length === 0) return;
-      const actions = cues.map((cue) => {
+      const existingCaptionIds = timeline.items
+        .filter((item) => item.trackId === "C1" && item.kind === "text")
+        .map((item) => item.id);
+      const addActions = cues.map((cue) => {
         const startFrame = Math.max(0, Math.round((cue.startMs / 1000) * timeline.fps));
         const endFrame = Math.max(
           startFrame + 1,
@@ -1622,17 +1631,23 @@ export function App() {
         const clip = buildTextClip(doc, cue.text, startFrame, endFrame - startFrame);
         return { type: "item.add" as const, item: clip };
       });
+      const actions =
+        existingCaptionIds.length > 0
+          ? [{ type: "item.remove" as const, itemIds: existingCaptionIds }, ...addActions]
+          : addActions;
       dispatch({ type: "batch", actions });
     },
-    [doc, timeline.fps]
+    [doc, timeline.fps, timeline.items]
   );
 
   const handleTranscribeAsset = async (asset: MediaAsset) => {
     const mediaPath = asset.originalFilePath || asset.src;
     if (!mediaPath) return;
     setTranscribingAssetId(asset.id);
+    const localEngineLabel =
+      asrStatus?.engine === "apple-speech" ? "Apple 离线语音" : "本地 Whisper";
     setStatusMessage(
-      `正在通过${asrSettings.provider === "cloud" ? "云端 ASR" : "本地 Whisper"}转写「${asset.name}」…`
+      `正在通过${asrSettings.provider === "cloud" ? "云端 ASR" : localEngineLabel}转写「${asset.name}」…`
     );
     try {
       const res = await desktopBridge.transcribeMediaLocal(
@@ -1802,12 +1817,7 @@ export function App() {
   };
 
   return (
-    <div
-      className="editor-shell"
-      style={{
-        gridTemplateRows: `42px minmax(260px, 1fr) 4px ${layoutSizes.timeline}px`,
-      }}
-    >
+    <div className="editor-shell editor-shell-split">
       <header className="topbar">
         <div className="topbar-left">
           <div className="brand-lockup">
@@ -1965,254 +1975,283 @@ export function App() {
       </header>
 
       <div
-        className="workspace-upper"
+        className="workspace-split"
         style={{
-          gridTemplateColumns: `${layoutSizes.left}px 4px minmax(360px, 1fr) 4px ${layoutSizes.right}px`,
+          gridTemplateColumns: `${layoutSizes.agent}px 4px minmax(520px, 1fr)`,
         }}
       >
-        <MediaPool
-          assets={doc.assets}
-          importing={importing}
-          transcribingAssetId={transcribingAssetId}
-          proxyStatuses={proxyStatuses}
-          offlineAssetIds={offlineAssetIds}
-          onRelinkAsset={handleRelinkAsset}
-          onRelinkFromFolder={handleRelinkFromFolder}
-          onGenerateProxy={(asset) =>
-            desktopBridge.requestEditProxies([assetSourcePath(asset)], true).then(mergeProxyStatuses).catch(() => {})
-          }
-          onCancelProxy={(asset) => desktopBridge.cancelEditProxy(assetSourcePath(asset)).catch(() => {})}
-          onDeleteProxy={(asset) => desktopBridge.deleteEditProxy(assetSourcePath(asset)).catch(() => {})}
-          onImportClick={handleImportClick}
-          onAddToTimeline={handleAddToTimeline}
-          onStartDragAsset={(asset, clientX, clientY) =>
-            setDraggingAsset({ asset, startClientX: clientX, startClientY: clientY })
-          }
-          onTranscribeAsset={handleTranscribeAsset}
-          onAddTextClip={handleAddTextClip}
-          onRemoveAsset={(assetId) => dispatch({ type: "asset.remove", assetId })}
-          onRevealAsset={(asset) => {
-            if (asset.originalFilePath) {
-              desktopBridge.revealInFileManager(asset.originalFilePath).catch(() => {});
-            }
-          }}
-        />
-
-        <div
-          className="resize-handle-v"
-          onPointerDown={(e) => startLayoutResize("left", e)}
-          title="拖动调整素材库宽度"
-        />
-
-        <WithPlayhead store={playheadStore}>
-          {(frame) => (
-            <PreviewStage
-              doc={previewDoc}
-              timeline={previewTimeline}
-              assets={previewDoc.assets}
-              playheadFrame={frame}
-              isPlaying={isPlaying}
-              playbackSpeed={playbackSpeed}
-              previewingDraft={previewingDraft}
-              masterClockRef={masterClockRef}
-              editProxyMap={previewEditProxies}
-              useEditProxies={useEditProxies}
-              pendingProxyCount={pendingProxyCount(proxyStatuses)}
-              onToggleEditProxies={() => setUseEditProxies((v) => !v)}
-              proxyMode={proxyMode}
-              onChangeProxyMode={setProxyMode}
-              onTogglePlay={() => {
-                setPlaybackSpeed(1);
-                setIsPlaying((p) => !p);
-              }}
-              onSeekFrame={(f) => {
-                setIsPlaying(false);
-                setPlaybackSpeed(1);
-                setPlayheadFrame(Math.max(0, f));
-              }}
-              onBeginGesture={() => dispatch({ type: "history.beginGesture" })}
-              onEndGesture={() => dispatch({ type: "history.endGesture" })}
-              onUpdateItem={(itemId, patch) => dispatch({ type: "item.update", itemId, patch })}
-              onChangeFps={handleChangeTimelineFps}
-            />
-          )}
-        </WithPlayhead>
-
-        <div
-          className="resize-handle-v"
-          onPointerDown={(e) => startLayoutResize("right", e)}
-          title="拖动调整右侧面板宽度"
-        />
-
-        <aside className="panel right-dock">
-          <div className="dock-tabs-wrap">
-            <div className="dock-tabs" role="tablist">
+        <aside className="panel agent-sidebar">
+          <div className="agent-sidebar-head">
+            <span className="agent-sidebar-title">
+              <span className="agent-sidebar-dot" aria-hidden="true" />
+              <span>AI 剪辑</span>
+              {pendingProposal && <span className="agent-draft-pill">待确认草稿</span>}
+            </span>
+            <div className="agent-sidebar-head-actions">
+              {agentRunning && <span className="agent-live-tag">运行中</span>}
               <button
-                role="tab"
-                aria-selected={rightTab === "agent"}
-                className={`dock-tab ${rightTab === "agent" ? "active" : ""}`}
-                onClick={() => setRightTab("agent")}
+                type="button"
+                className="btn-xs"
+                onClick={handleOpenMcpModal}
+                title="查看本地 MCP 连接详情"
               >
-                AI 剪辑{pendingProposal ? " ·" : ""}
-              </button>
-              <button
-                role="tab"
-                aria-selected={rightTab === "inspector"}
-                className={`dock-tab ${rightTab === "inspector" ? "active" : ""}`}
-                onClick={() => setRightTab("inspector")}
-              >
-                属性
-              </button>
-              <button
-                role="tab"
-                aria-selected={rightTab === "transcript"}
-                className={`dock-tab ${rightTab === "transcript" ? "active" : ""}`}
-                onClick={() => setRightTab("transcript")}
-                title="按文字剪辑：删字 = 剪掉对应画面与声音"
-              >
-                逐字稿
-              </button>
-              <button
-                role="tab"
-                aria-selected={rightTab === "captions"}
-                className={`dock-tab ${rightTab === "captions" ? "active" : ""}`}
-                onClick={() => setRightTab("captions")}
-                title="字幕逐条校对、查找替换"
-              >
-                字幕
+                MCP
               </button>
             </div>
           </div>
-          {rightTab === "transcript" ? (
-            <WithPlayhead store={playheadStore}>
-              {(frame) => (
-                <TranscriptPanel
-                  timeline={timeline}
-                  playheadFrame={frame}
-                  loadView={loadTranscriptView}
-                  onSeek={seekPaused}
-                  onApplyEdits={handleApplyTranscriptEdits}
-                />
-              )}
-            </WithPlayhead>
-          ) : rightTab === "captions" ? (
-            <WithPlayhead store={playheadStore}>
-              {(frame) => (
-                <CaptionListPanel
-                  timeline={timeline}
-                  playheadFrame={frame}
-                  onSeek={seekPaused}
-                  onUpdateText={(itemId, text) =>
-                    dispatch({ type: "item.update", itemId, patch: { text, label: text.slice(0, 20) } })
-                  }
-                  onDelete={(itemId) => dispatch({ type: "item.remove", itemIds: [itemId] })}
-                  onReplaceAll={(patches) => {
-                    dispatch({ type: "history.beginGesture" });
-                    for (const p of patches) {
-                      dispatch({ type: "item.update", itemId: p.itemId, patch: { text: p.text, label: p.text.slice(0, 20) } });
-                    }
-                    dispatch({ type: "history.endGesture" });
-                    setStatusMessage(`已替换 ${patches.length} 条字幕（⌘Z 可撤回）`);
-                  }}
-                  onSetTiming={(itemId, startFrame, durationInFrames) =>
-                    dispatch({ type: "item.update", itemId, patch: { startFrame, durationInFrames } })
-                  }
-                  onSplit={(itemId, frame, left, right) => {
-                    const rightItemId = `clip_${crypto.randomUUID().replace(/-/g, "")}`;
-                    dispatch({ type: "history.beginGesture" });
-                    dispatch({ type: "item.split", itemId, splitFrame: frame, rightItemId });
-                    dispatch({ type: "item.update", itemId, patch: { text: left, label: left.slice(0, 20) } });
-                    dispatch({ type: "item.update", itemId: rightItemId, patch: { text: right, label: right.slice(0, 20) } });
-                    dispatch({ type: "history.endGesture" });
-                  }}
-                  onMergeNext={(itemId, nextId, text, endFrame) => {
-                    const it = timeline.items.find((i) => i.id === itemId);
-                    if (!it) return;
-                    dispatch({ type: "history.beginGesture" });
-                    dispatch({ type: "item.remove", itemIds: [nextId] });
-                    dispatch({
-                      type: "item.update",
-                      itemId,
-                      patch: { text, label: text.slice(0, 20), durationInFrames: endFrame - it.startFrame },
-                    });
-                    dispatch({ type: "history.endGesture" });
-                  }}
-                />
-              )}
-            </WithPlayhead>
-          ) : rightTab === "agent" ? (
-            <AgentPanel
-              doc={doc}
-              onRunningChange={handleAgentRunningChange}
-              getPlayheadFrame={getPlayheadFrame}
-              pendingProposal={pendingProposal}
-              previewingDraft={previewingDraft}
-              onSetPendingProposal={(p) => {
-                setPendingProposal(p);
-                setPreviewingDraft(Boolean(p));
-              }}
-              onTogglePreviewDraft={() => setPreviewingDraft((v) => !v)}
-              onApproveProposal={handleApproveProposal}
-              onDiscardProposal={() => {
-                if (pendingProposal?.engine === "mcp-draft") {
-                  void desktopBridge.discardEditSession(doc.id);
-                  setStatusMessage("已放弃 AI 草稿，工程保持不变");
+          <AgentPanel
+            doc={doc}
+            onRunningChange={handleAgentRunningChange}
+            getPlayheadFrame={getPlayheadFrame}
+            pendingProposal={pendingProposal}
+            previewingDraft={previewingDraft}
+            onSetPendingProposal={(p) => {
+              setPendingProposal(p);
+              setPreviewingDraft(Boolean(p));
+            }}
+            onTogglePreviewDraft={() => setPreviewingDraft((v) => !v)}
+            onApproveProposal={handleApproveProposal}
+            onDiscardProposal={() => {
+              if (pendingProposal?.engine === "mcp-draft") {
+                void desktopBridge.discardEditSession(doc.id);
+                setStatusMessage("已放弃 AI 草稿，工程保持不变");
+              }
+              setPendingProposal(null);
+              setPreviewingDraft(false);
+            }}
+            onBeforeExternalTurn={flushSaveNow}
+          />
+        </aside>
+
+        <div
+          className="resize-handle-v"
+          onPointerDown={(e) => startLayoutResize("agent", e)}
+          title="拖动调整 AI 剪辑面板宽度"
+        />
+
+        <div
+          className="studio-main"
+          style={{
+            gridTemplateRows: `minmax(240px, 1fr) 4px ${layoutSizes.timeline}px`,
+          }}
+        >
+          <div
+            className="studio-upper"
+            style={{
+              gridTemplateColumns: `${layoutSizes.media}px 4px minmax(320px, 1fr) 4px ${layoutSizes.right}px`,
+            }}
+          >
+            <MediaPool
+              assets={doc.assets}
+              importing={importing}
+              transcribingAssetId={transcribingAssetId}
+              proxyStatuses={proxyStatuses}
+              offlineAssetIds={offlineAssetIds}
+              onRelinkAsset={handleRelinkAsset}
+              onRelinkFromFolder={handleRelinkFromFolder}
+              onGenerateProxy={(asset) =>
+                desktopBridge.requestEditProxies([assetSourcePath(asset)], true).then(mergeProxyStatuses).catch(() => {})
+              }
+              onCancelProxy={(asset) => desktopBridge.cancelEditProxy(assetSourcePath(asset)).catch(() => {})}
+              onDeleteProxy={(asset) => desktopBridge.deleteEditProxy(assetSourcePath(asset)).catch(() => {})}
+              onImportClick={handleImportClick}
+              onAddToTimeline={handleAddToTimeline}
+              onStartDragAsset={(asset, clientX, clientY) =>
+                setDraggingAsset({ asset, startClientX: clientX, startClientY: clientY })
+              }
+              onTranscribeAsset={handleTranscribeAsset}
+              onAddTextClip={handleAddTextClip}
+              onRemoveAsset={(assetId) => dispatch({ type: "asset.remove", assetId })}
+              onRevealAsset={(asset) => {
+                if (asset.originalFilePath) {
+                  desktopBridge.revealInFileManager(asset.originalFilePath).catch(() => {});
                 }
-                setPendingProposal(null);
-                setPreviewingDraft(false);
               }}
-              onBeforeExternalTurn={flushSaveNow}
-              onOpenMcpModal={handleOpenMcpModal}
             />
-          ) : (
+
+            <div
+              className="resize-handle-v"
+              onPointerDown={(e) => startLayoutResize("media", e)}
+              title="拖动调整素材库宽度"
+            />
+
             <WithPlayhead store={playheadStore}>
               {(frame) => (
-                <InspectorPanel
-                  item={selectedItem}
-                  fps={timeline.fps}
-                  transition={selectedTransition}
-                  canAddTransition={selectedCanTransition}
-                  onSetTransition={(itemId, kind, durationInFrames) =>
-                    dispatch({ type: "transition.set", outgoingItemId: itemId, kind, durationInFrames })
-                  }
-                  onPickLut={() => desktopBridge.pickLutFile()}
-                  onApplyZoom={(itemId, preset) => dispatch({ type: "zoom.apply", itemIds: [itemId], preset })}
-                  captionStyle={captionStyleOf(timeline)}
-                  onAutoPlaceCaptions={handleAutoPlaceCaptions}
-                  onSeekFrame={seekPaused}
-                  onSetCaptionStyle={(preset, patch) =>
-                    dispatch({ type: "captionStyle.set", preset: preset ?? undefined, patch })
-                  }
+                <PreviewStage
+                  doc={previewDoc}
+                  timeline={previewTimeline}
+                  assets={previewDoc.assets}
                   playheadFrame={frame}
+                  isPlaying={isPlaying}
+                  playbackSpeed={playbackSpeed}
+                  previewingDraft={previewingDraft}
+                  masterClockRef={masterClockRef}
+                  editProxyMap={previewEditProxies}
+                  useEditProxies={useEditProxies}
+                  pendingProxyCount={pendingProxyCount(proxyStatuses)}
+                  onToggleEditProxies={() => setUseEditProxies((v) => !v)}
+                  proxyMode={proxyMode}
+                  onChangeProxyMode={setProxyMode}
+                  onTogglePlay={() => {
+                    setPlaybackSpeed(1);
+                    setIsPlaying((p) => !p);
+                  }}
+                  onSeekFrame={(f) => {
+                    setIsPlaying(false);
+                    setPlaybackSpeed(1);
+                    setPlayheadFrame(Math.max(0, f));
+                  }}
                   onBeginGesture={() => dispatch({ type: "history.beginGesture" })}
                   onEndGesture={() => dispatch({ type: "history.endGesture" })}
-                  onUpdateItem={(itemId: string, patch: Partial<TimelineItem>) =>
-                    dispatch({ type: "item.update", itemId, patch })
-                  }
-                  onSplitItem={(itemId) =>
-                    dispatch({ type: "item.split", itemId, splitFrame: playheadFrameRef.current })
-                  }
-                  onToggleDisabled={(itemId) =>
-                    dispatch({ type: "item.toggleDisabled", itemIds: [itemId] })
-                  }
-                  onDuplicateItem={(itemId) => dispatch({ type: "item.duplicate", itemId })}
-                  onFreezeFrame={(itemId) => void handleFreezeFrame(itemId)}
-                  onSetSpeedCurve={(itemId, curve) => dispatch({ type: "item.setSpeedCurve", itemId, curve })}
-                  onDeleteItem={(itemId) => dispatch({ type: "item.remove", itemIds: [itemId] })}
+                  onUpdateItem={(itemId, patch) => dispatch({ type: "item.update", itemId, patch })}
+                  onChangeFps={handleChangeTimelineFps}
                 />
               )}
             </WithPlayhead>
-          )}
-        </aside>
-      </div>
 
-      <div
-        className="resize-handle-h"
-        onPointerDown={(e) => startLayoutResize("timeline", e)}
-        title="拖动调整时间轴高度"
-      />
+            <div
+              className="resize-handle-v"
+              onPointerDown={(e) => startLayoutResize("right", e)}
+              title="拖动调整右侧面板宽度"
+            />
 
-      <div className={agentRunning ? "timeline-shell timeline-locked" : "timeline-shell"}>
+            <aside className="panel right-dock">
+              <div className="dock-tabs-wrap">
+                <div className="dock-tabs" role="tablist">
+                  <button
+                    role="tab"
+                    aria-selected={rightTab === "inspector"}
+                    className={`dock-tab ${rightTab === "inspector" ? "active" : ""}`}
+                    onClick={() => setRightTab("inspector")}
+                  >
+                    属性
+                  </button>
+                  <button
+                    role="tab"
+                    aria-selected={rightTab === "transcript"}
+                    className={`dock-tab ${rightTab === "transcript" ? "active" : ""}`}
+                    onClick={() => setRightTab("transcript")}
+                    title="按文字剪辑：删字 = 剪掉对应画面与声音"
+                  >
+                    逐字稿
+                  </button>
+                  <button
+                    role="tab"
+                    aria-selected={rightTab === "captions"}
+                    className={`dock-tab ${rightTab === "captions" ? "active" : ""}`}
+                    onClick={() => setRightTab("captions")}
+                    title="字幕逐条校对、查找替换"
+                  >
+                    字幕
+                  </button>
+                </div>
+              </div>
+              {rightTab === "transcript" ? (
+                <WithPlayhead store={playheadStore}>
+                  {(frame) => (
+                    <TranscriptPanel
+                      timeline={timeline}
+                      playheadFrame={frame}
+                      loadView={loadTranscriptView}
+                      onSeek={seekPaused}
+                      onApplyEdits={handleApplyTranscriptEdits}
+                    />
+                  )}
+                </WithPlayhead>
+              ) : rightTab === "captions" ? (
+                <WithPlayhead store={playheadStore}>
+                  {(frame) => (
+                    <CaptionListPanel
+                      timeline={timeline}
+                      playheadFrame={frame}
+                      onSeek={seekPaused}
+                      onUpdateText={(itemId, text) =>
+                        dispatch({ type: "item.update", itemId, patch: { text, label: text.slice(0, 20) } })
+                      }
+                      onDelete={(itemId) => dispatch({ type: "item.remove", itemIds: [itemId] })}
+                      onReplaceAll={(patches) => {
+                        dispatch({ type: "history.beginGesture" });
+                        for (const p of patches) {
+                          dispatch({ type: "item.update", itemId: p.itemId, patch: { text: p.text, label: p.text.slice(0, 20) } });
+                        }
+                        dispatch({ type: "history.endGesture" });
+                        setStatusMessage(`已替换 ${patches.length} 条字幕（⌘Z 可撤回）`);
+                      }}
+                      onSetTiming={(itemId, startFrame, durationInFrames) =>
+                        dispatch({ type: "item.update", itemId, patch: { startFrame, durationInFrames } })
+                      }
+                      onSplit={(itemId, frame, left, right) => {
+                        const rightItemId = `clip_${crypto.randomUUID().replace(/-/g, "")}`;
+                        dispatch({ type: "history.beginGesture" });
+                        dispatch({ type: "item.split", itemId, splitFrame: frame, rightItemId });
+                        dispatch({ type: "item.update", itemId, patch: { text: left, label: left.slice(0, 20) } });
+                        dispatch({ type: "item.update", itemId: rightItemId, patch: { text: right, label: right.slice(0, 20) } });
+                        dispatch({ type: "history.endGesture" });
+                      }}
+                      onMergeNext={(itemId, nextId, text, endFrame) => {
+                        const it = timeline.items.find((i) => i.id === itemId);
+                        if (!it) return;
+                        dispatch({ type: "history.beginGesture" });
+                        dispatch({ type: "item.remove", itemIds: [nextId] });
+                        dispatch({
+                          type: "item.update",
+                          itemId,
+                          patch: { text, label: text.slice(0, 20), durationInFrames: endFrame - it.startFrame },
+                        });
+                        dispatch({ type: "history.endGesture" });
+                      }}
+                    />
+                  )}
+                </WithPlayhead>
+              ) : (
+                <WithPlayhead store={playheadStore}>
+                  {(frame) => (
+                    <InspectorPanel
+                      item={selectedItem}
+                      fps={timeline.fps}
+                      transition={selectedTransition}
+                      canAddTransition={selectedCanTransition}
+                      onSetTransition={(itemId, kind, durationInFrames) =>
+                        dispatch({ type: "transition.set", outgoingItemId: itemId, kind, durationInFrames })
+                      }
+                      onPickLut={() => desktopBridge.pickLutFile()}
+                      onApplyZoom={(itemId, preset) => dispatch({ type: "zoom.apply", itemIds: [itemId], preset })}
+                      captionStyle={captionStyleOf(timeline)}
+                      onAutoPlaceCaptions={handleAutoPlaceCaptions}
+                      onSeekFrame={seekPaused}
+                      onSetCaptionStyle={(preset, patch) =>
+                        dispatch({ type: "captionStyle.set", preset: preset ?? undefined, patch })
+                      }
+                      playheadFrame={frame}
+                      onBeginGesture={() => dispatch({ type: "history.beginGesture" })}
+                      onEndGesture={() => dispatch({ type: "history.endGesture" })}
+                      onUpdateItem={(itemId: string, patch: Partial<TimelineItem>) =>
+                        dispatch({ type: "item.update", itemId, patch })
+                      }
+                      onSplitItem={(itemId) =>
+                        dispatch({ type: "item.split", itemId, splitFrame: playheadFrameRef.current })
+                      }
+                      onToggleDisabled={(itemId) =>
+                        dispatch({ type: "item.toggleDisabled", itemIds: [itemId] })
+                      }
+                      onDuplicateItem={(itemId) => dispatch({ type: "item.duplicate", itemId })}
+                      onFreezeFrame={(itemId) => void handleFreezeFrame(itemId)}
+                      onSetSpeedCurve={(itemId, curve) => dispatch({ type: "item.setSpeedCurve", itemId, curve })}
+                      onDeleteItem={(itemId) => dispatch({ type: "item.remove", itemIds: [itemId] })}
+                    />
+                  )}
+                </WithPlayhead>
+              )}
+            </aside>
+          </div>
+
+          <div
+            className="resize-handle-h"
+            onPointerDown={(e) => startLayoutResize("timeline", e)}
+            title="拖动调整时间轴高度"
+          />
+
+          <div className={agentRunning ? "timeline-shell timeline-locked" : "timeline-shell"}>
         <TimelinePanel
           timeline={timeline}
           waveforms={waveforms}
@@ -2340,6 +2379,8 @@ export function App() {
           onExportSrt={handleExportSrt}
         />
         {agentRunning && <div className="timeline-lock-badge">AI 剪辑中 · 时间轴只读</div>}
+          </div>
+        </div>
       </div>
 
       {draggingAsset && (
@@ -2690,8 +2731,14 @@ export function App() {
                         className={`asr-tab-btn ${asrDraft.provider === "local" ? "active" : ""}`}
                         onClick={() => setAsrDraft((p) => ({ ...p, provider: "local" }))}
                       >
-                        <strong>本地离线模型</strong>
-                        <span>whisper.cpp · Metal GPU · 零费用</span>
+                        <strong>
+                          {asrStatus?.engine === "apple-speech" ? "Apple 原生离线语音" : "本地离线模型"}
+                        </strong>
+                        <span>
+                          {asrStatus?.engine === "apple-speech"
+                            ? "SpeechAnalyzer · 神经网络引擎 · 零下载零费用"
+                            : "whisper.cpp · 本地加速 · 零费用"}
+                        </span>
                       </button>
                       <button
                         type="button"
@@ -2710,67 +2757,108 @@ export function App() {
                         value={asrDraft.language}
                         onChange={(e) => setAsrDraft((p) => ({ ...p, language: e.target.value }))}
                       >
-                        <option value="zh">中文（推荐口播）</option>
-                        <option value="auto">自动识别（多语种）</option>
+                        <option value="zh">中文（普通话 · 推荐口播）</option>
+                        <option value="auto">
+                          {asrStatus?.engine === "apple-speech"
+                            ? "跟随 macOS 系统语言"
+                            : "自动识别（多语种）"}
+                        </option>
                         <option value="en">英文 (English)</option>
+                        {asrStatus?.engine === "apple-speech" && (
+                          <>
+                            <option value="zh_TW">繁体中文（台湾）</option>
+                            <option value="zh_HK">粤语 / 繁体中文（香港）</option>
+                            <option value="ja_JP">日语 (日本語)</option>
+                            <option value="ko_KR">韩语 (한국어)</option>
+                          </>
+                        )}
                       </select>
                     </div>
 
                     {asrDraft.provider === "local" ? (
-                      <div className="asr-section-box">
-                        <dl className="diag-kv">
-                          <dt>whisper-cli 状态</dt>
-                          <dd className="mono">
-                            {asrStatus?.whisperBin ??
-                              "未安装（可运行 node scripts/sync-whisper-cli.mjs 构建）"}
-                          </dd>
-                          <dt>模型目录</dt>
-                          <dd className="mono">{asrStatus?.modelsDir ?? "~/.opencut/models"}</dd>
-                          <dt>就绪状态</dt>
-                          <dd>
-                            {asrStatus?.ready
-                              ? `已就绪（${asrStatus.backendHint}，检测到 ${asrStatus.availableModels.length} 个模型）`
-                              : asrStatus?.setupHint ?? "尚未检测到本地 GGML 模型"}
-                          </dd>
-                        </dl>
-                        {asrStatus && asrStatus.availableModels.length > 0 && (
-                          <div className="field-group">
-                            <label>选择本地 GGML 模型</label>
-                            <select
-                              className="project-select"
-                              value={asrDraft.localModelPath ?? asrStatus.availableModels[0] ?? ""}
-                              onChange={(e) =>
-                                setAsrDraft((p) => ({
-                                  ...p,
-                                  localModelPath: e.target.value || null,
-                                }))
+                      asrStatus?.engine === "apple-speech" ? (
+                        <div className="asr-section-box">
+                          <dl className="diag-kv">
+                            <dt>语音引擎</dt>
+                            <dd className="mono">
+                              Apple SpeechAnalyzer · {asrStatus.backendHint}
+                            </dd>
+                            <dt>离线模型</dt>
+                            <dd>系统内置按语种自动管理（无需手动下载 GGML，零额外占用）</dd>
+                            <dt>就绪状态</dt>
+                            <dd>
+                              {asrStatus.ready
+                                ? `已就绪（系统支持 ${asrStatus.supportedLocales?.length ?? 0} 个语种，本机已预装 ${asrStatus.installedLocales?.length ?? 0} 个）`
+                                : asrStatus.setupHint ??
+                                  "Apple 原生离线语音识别需要 macOS 26+，可在上方切换云端 ASR"}
+                            </dd>
+                            <dt>格式兼容</dt>
+                            <dd>支持 MP4 / MOV / MKV / WebM / MP3 / WAV（自动 FFmpeg 解码）</dd>
+                          </dl>
+                        </div>
+                      ) : (
+                        <div className="asr-section-box">
+                          <dl className="diag-kv">
+                            <dt>whisper-cli 状态</dt>
+                            <dd className="mono">
+                              {asrStatus?.whisperBin ??
+                                "未安装（可运行 node scripts/sync-whisper-cli.mjs 构建）"}
+                            </dd>
+                            <dt>模型目录</dt>
+                            <dd className="mono">{asrStatus?.modelsDir ?? "~/.opencut/models"}</dd>
+                            <dt>就绪状态</dt>
+                            <dd>
+                              {asrStatus?.ready
+                                ? `已就绪（${asrStatus.backendHint}，检测到 ${asrStatus.availableModels.length} 个模型）`
+                                : asrStatus?.setupHint ?? "尚未检测到本地 GGML 模型"}
+                            </dd>
+                          </dl>
+                          {asrStatus && asrStatus.availableModels.length > 0 && (
+                            <div className="field-group">
+                              <label>选择本地 GGML 模型</label>
+                              <select
+                                className="project-select"
+                                value={asrDraft.localModelPath ?? asrStatus.availableModels[0] ?? ""}
+                                onChange={(e) =>
+                                  setAsrDraft((p) => ({
+                                    ...p,
+                                    localModelPath: e.target.value || null,
+                                  }))
+                                }
+                              >
+                                {asrStatus.availableModels.map((m) => (
+                                  <option key={m} value={m}>
+                                    {m.split("/").pop()}
+                                  </option>
+                                ))}
+                              </select>
+                            </div>
+                          )}
+                          <AsrModelDownloads
+                            onDownloaded={async (m) => {
+                              const status = await desktopBridge.getLocalAsrStatus();
+                              setAsrStatus(status);
+                              if (m.kind !== "asr") return;
+                              // 新下载的识别模型直接切换到本地模式、选中并保存，马上可以转写
+                              const nextSettings = {
+                                ...asrSettings,
+                                ...asrDraft,
+                                provider: "local" as const,
+                                localModelPath: m.path,
+                              };
+                              setAsrDraft(nextSettings);
+                              try {
+                                const saved = await desktopBridge.saveAsrSettings(nextSettings);
+                                setAsrSettings(saved);
+                                setAsrDraft(saved);
+                                setStatusMessage(`已下载并启用本地语音模型 ${m.label}`);
+                              } catch {
+                                // 保存失败时用户仍可手动点保存
                               }
-                            >
-                              {asrStatus.availableModels.map((m) => (
-                                <option key={m} value={m}>
-                                  {m.split("/").pop()}
-                                </option>
-                              ))}
-                            </select>
-                          </div>
-                        )}
-                        <AsrModelDownloads
-                          onDownloaded={async (m) => {
-                            const status = await desktopBridge.getLocalAsrStatus();
-                            setAsrStatus(status);
-                            if (m.kind !== "asr") return;
-                            // 新下载的识别模型直接选中并保存，马上可以转写
-                            setAsrDraft((p) => ({ ...p, localModelPath: m.path }));
-                            try {
-                              const saved = await desktopBridge.saveAsrSettings({ ...asrSettings, localModelPath: m.path });
-                              setAsrSettings(saved);
-                              setStatusMessage(`已下载并启用语音模型 ${m.label}`);
-                            } catch {
-                              // 保存失败时用户仍可手动点保存
-                            }
-                          }}
-                        />
-                      </div>
+                            }}
+                          />
+                        </div>
+                      )
                     ) : (
                       <div className="asr-section-box">
                         <div className="field-group">

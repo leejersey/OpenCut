@@ -7,10 +7,10 @@ use crate::clip_ops::{
 use crate::cut_snap::{frames_covering, snap_span, EnergyEnvelope, WordBounds};
 use crate::ripple::{clear_captions_in_span, is_caption_item, ripple_linked_items, RippleMap, RippleSeg};
 use crate::script_editor::{
-    load_transcript_words, rebuild_synced_captions, resolve_speech_track,
-    apply_timeline_script, build_timeline_script, clean_timeline_script, edit_captions_on_timeline,
-    refine_timeline_cuts,
-    find_in_transcript, read_captions_summary, validate_active_timeline,
+    apply_segment_plan, apply_timeline_script, build_timeline_script, clean_timeline_script,
+    edit_captions_on_timeline, find_in_transcript, load_transcript_words, read_captions_summary,
+    rebuild_synced_captions, refine_timeline_cuts, render_timed_script_markdown,
+    resolve_speech_track, validate_active_timeline,
 };
 use crate::skills::{list_skills, load_skill};
 use crate::McpServerState;
@@ -238,31 +238,42 @@ pub fn tool_definitions() -> Value {
         },
         {
             "name": "read_script",
-            "description": "【推荐口播剪辑入口】将当前时间轴的活跃口播内容序列化为带段落编号（[s1]/[s2]...）和校验戳（<!-- script-stamp:... -->）的 timeline.md 脚本。支持已剪成多段的时间轴与二次精剪；编辑文本（行内 ~~删词~~、删整行、调换 [sN] 行序、修改 [silence=Ns→Ms]）后再传给 apply_script。不要手算秒数切视频。",
+            "description": "【推荐口播剪辑入口】将当前时间轴的活跃口播内容序列化为带段落编号（[s1]/[s2]...）和校验戳（<!-- script-stamp:... -->）的 timeline.md 脚本。做长视频内容分析、挑干货砍废话时建议传 includeTimecodes=true，每段附 [sN mm:ss-mm:ss] 时间码；大段删留可直接传 keepSegments/dropSegments 给 apply_script，局部删字改口误则编辑 timelineMd 回传。不要手算秒数切视频。",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "track": { "type": "string", "description": "可选轨道 ID（如 V1/V2/A1）；省略则自动选择含已转写口播的主轨道" },
-                    "showSilence": { "type": "boolean", "description": "是否显示可编辑的 [silence=Ns] 停顿标记，默认 false" }
+                    "showSilence": { "type": "boolean", "description": "是否显示可编辑的 [silence=Ns] 停顿标记，默认 false" },
+                    "includeTimecodes": { "type": "boolean", "description": "是否在每段前缀附上 [sN mm:ss-mm:ss] 起止时间码，便于做内容章节划分与时长估算，默认 false" }
                 }
             },
             "annotations": { "readOnlyHint": true, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false }
         },
         {
             "name": "apply_script",
-            "description": "将修改后的 timeline.md 原子写回时间轴（对齐 OpenChatCut 文档式剪辑）：行内 ~~删词~~ 剪掉对应口播、删行/整行删除线删掉整段、调换 [sN] 行顺序重组结构/提 Hook、[silence=1.2s→0.3s] 压气口，自动重建多段片段并同步精准 C1 字幕（禁止改写/编造原台词）。preview=true 可干跑校验并返回 diff。",
+            "description": "将剪辑决策原子写回时间轴并自动同步精准 C1 字幕（支持两种模式，二选一）：①【长视频大段删留 / 内容重剪 / 金句前置推荐】传 keepSegments 和/或 dropSegments（支持区间如 [\"s88..s92\", \"s12..s35\"]，按 keepSegments 顺序保留并自动重排，无需全文回写 timelineMd，极快且零抄错）；②【局部词级精修】传修改后的完整 timelineMd（行内 ~~删词~~、删整行、调换 [sN] 顺序、[silence=1.2s→0.3s] 压气口）。preview=true 可干跑返回精确预计时长与删留统计，不修改工程。",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "timelineMd": { "type": "string", "description": "基于 read_script 输出修改后的完整 timeline.md 文本（保留顶部 <!-- script-stamp:... --> 注释）" },
+                    "timelineMd": { "type": "string", "description": "【词级精修模式】基于 read_script 输出修改后的完整 timeline.md 文本（保留顶部 <!-- script-stamp:... --> 注释）；与 keepSegments/dropSegments 二选一" },
+                    "keepSegments": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "【段落大剪模式】按顺序只保留这些段落编号或区间（如 [\"s88..s92\", \"s12..s35\", \"s60\"]），天然支持砍掉其余废话并将高光段落前置做 Hook"
+                    },
+                    "dropSegments": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "【段落大剪模式】批量剔除这些段落编号或区间（如 [\"s1..s11\", \"s29..s44\"]）；若同时提供 keepSegments，会在保留结果中再剔除这些段"
+                    },
+                    "stamp": { "type": "string", "description": "【段落大剪模式可选】read_script 返回的 stamp，用于防止并发改动" },
                     "track": { "type": "string", "description": "可选轨道 ID，与 read_script 保持一致" },
-                    "preview": { "type": "boolean", "description": "true = 仅校验并预览改动 diff，不修改工程，默认 false" },
+                    "preview": { "type": "boolean", "description": "true = 仅干跑校验并返回精确预计时长与删留统计，不修改工程，默认 false" },
                     "syncCaptions": { "type": "boolean", "description": "是否同步重生成精准对齐的 C1 字幕，默认 true" },
                     "cutPadMs": { "type": "integer", "description": "切口呼吸余量（毫秒，0~200），默认 60" },
                     "rippleLinkedTracks": { "type": "boolean", "description": "是否让其他轨道（B-Roll、贴纸、音乐、音效、标记）跟随口播剪辑联动移动，默认 true" },
                     "snapToSilence": { "type": "boolean", "description": "是否按源音频能量把切点吸附到真实静音（修正 ASR 时间戳偏早导致的吞字/切音卡顿），默认 true" }
-                },
-                "required": ["timelineMd"]
+                }
             }
         },
         {
@@ -1961,6 +1972,7 @@ fn dispatch_tool(state: &McpServerState, name: &str, args: &Value) -> Result<Val
                 .ok_or_else(|| "未找到活跃时间轴".to_string())?;
             let track = args["track"].as_str();
             let show_silence = args["showSilence"].as_bool().unwrap_or(false);
+            let include_timecodes = args["includeTimecodes"].as_bool().unwrap_or(false);
             let built = build_timeline_script(&doc, tl, &state.store, track, show_silence)?;
             let long_pauses = built.rows.iter().filter(|r| r.pause_before_ms >= 800).count();
             // 已做说话人识别时附上每行的说话人（不写进 timeline.md，避免影响 apply_script 的逐字比对）
@@ -1974,6 +1986,11 @@ fn dispatch_tool(state: &McpServerState, name: &str, args: &Value) -> Result<Val
                     Some(json!({ "sn": r.sn, "speaker": who }))
                 })
                 .collect();
+            let timeline_md = if include_timecodes {
+                render_timed_script_markdown(&built)
+            } else {
+                built.markdown
+            };
             Ok(text_result(json!({
                 "rowSpeakers": row_speakers,
                 "trackId": built.track_id,
@@ -1981,7 +1998,7 @@ fn dispatch_tool(state: &McpServerState, name: &str, args: &Value) -> Result<Val
                 "segmentCount": built.rows.len(),
                 "totalDurationSec": built.total_duration_sec,
                 "longPauseCount": long_pauses,
-                "timelineMd": built.markdown,
+                "timelineMd": timeline_md,
             })))
         }
 
@@ -2038,28 +2055,56 @@ fn dispatch_tool(state: &McpServerState, name: &str, args: &Value) -> Result<Val
             Ok(text_result(res))
         }
         "apply_script" => {
-            let timeline_md = args["timelineMd"]
-                .as_str()
-                .filter(|s| !s.trim().is_empty())
-                .ok_or_else(|| "apply_script 需要提供非空 timelineMd".to_string())?;
             let track = args["track"].as_str();
             let preview = args["preview"].as_bool().unwrap_or(false);
             let sync_captions = args["syncCaptions"].as_bool().unwrap_or(true);
             let cut_pad_ms = args["cutPadMs"].as_u64().unwrap_or(60).min(200);
+            let ripple_linked = args["rippleLinkedTracks"].as_bool().unwrap_or(true);
+            let snap_to_silence = args["snapToSilence"].as_bool().unwrap_or(true);
+
+            let parse_str_list = |v: &Value| -> Option<Vec<String>> {
+                v.as_array().map(|arr| {
+                    arr.iter()
+                        .filter_map(|x| x.as_str().map(|s| s.to_string()).or_else(|| x.as_u64().map(|n| format!("s{n}"))))
+                        .collect()
+                })
+            };
+            let keep_segments = parse_str_list(&args["keepSegments"]);
+            let drop_segments = parse_str_list(&args["dropSegments"]);
 
             let mut doc = load_target_doc(state)?;
             let expected = doc.revision;
-            let mut res = apply_timeline_script(
-                &mut doc,
-                &state.store,
-                timeline_md,
-                track,
-                preview,
-                sync_captions,
-                cut_pad_ms,
-                args["rippleLinkedTracks"].as_bool().unwrap_or(true),
-                args["snapToSilence"].as_bool().unwrap_or(true),
-            )?;
+            let mut res = if keep_segments.is_some() || drop_segments.is_some() {
+                apply_segment_plan(
+                    &mut doc,
+                    &state.store,
+                    track,
+                    args["stamp"].as_str(),
+                    keep_segments.as_deref(),
+                    drop_segments.as_deref(),
+                    preview,
+                    sync_captions,
+                    cut_pad_ms,
+                    ripple_linked,
+                    snap_to_silence,
+                )?
+            } else {
+                let timeline_md = args["timelineMd"]
+                    .as_str()
+                    .filter(|s| !s.trim().is_empty())
+                    .ok_or_else(|| "apply_script 需要提供 timelineMd，或提供 keepSegments / dropSegments".to_string())?;
+                apply_timeline_script(
+                    &mut doc,
+                    &state.store,
+                    timeline_md,
+                    track,
+                    preview,
+                    sync_captions,
+                    cut_pad_ms,
+                    ripple_linked,
+                    snap_to_silence,
+                )?
+            };
             if !preview {
                 let saved = save_and_notify(state, doc, expected)?;
                 if let Some(obj) = res.as_object_mut() {

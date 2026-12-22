@@ -27,6 +27,7 @@ const NEIGHBOR_SLACK_MS: u64 = 60;
 pub struct EnergyEnvelope {
     db: Vec<f32>,
     floor_db: f32,
+    speech_db: f32,
 }
 
 fn envelope_cache() -> &'static Mutex<HashMap<PathBuf, Arc<EnergyEnvelope>>> {
@@ -42,7 +43,82 @@ impl EnergyEnvelope {
             .get(sorted.len() / 10)
             .copied()
             .unwrap_or(-60.0);
-        Self { db, floor_db }
+        let speech_db = sorted
+            .get(sorted.len() * 9 / 10)
+            .copied()
+            .unwrap_or(floor_db);
+        Self {
+            db,
+            floor_db,
+            speech_db,
+        }
+    }
+
+    /// 全局静音门限（避免超长死寂段中局部 ±2s 窗口全是底噪导致阈值失效）；
+    /// 当整条音频动态范围过小（<12dB）时返回 None 保守不切。
+    pub fn silence_threshold(&self) -> Option<f32> {
+        if self.speech_db - self.floor_db < 12.0 {
+            return None;
+        }
+        Some((self.floor_db + 8.0).clamp(self.floor_db + 4.0, self.speech_db - 16.0))
+    }
+
+    /// 扫描 `[start_ms, end_ms)` 内所有真实持续时长 >= `min_silence_ms` 的静音区间。
+    /// 容忍静音中 <= 30ms 的极短底噪/键盘毛刺（只要峰值远低于正常说话电平），绝不误切人声。
+    pub fn find_silences(&self, start_ms: u64, end_ms: u64, min_silence_ms: u64) -> Vec<(u64, u64)> {
+        let Some(thr) = self.silence_threshold() else {
+            return Vec::new();
+        };
+        if end_ms <= start_ms || end_ms - start_ms < min_silence_ms {
+            return Vec::new();
+        }
+        let max_glitch_bins: usize = 3; // 30ms
+        let glitch_ceil_db = self.speech_db - 10.0;
+
+        let b_start = (start_ms / BIN_MS) as usize;
+        let b_end = ((end_ms + BIN_MS - 1) / BIN_MS).min(self.db.len() as u64) as usize;
+        if b_start >= b_end {
+            return Vec::new();
+        }
+
+        let mut out = Vec::new();
+        let mut i = b_start;
+        while i < b_end {
+            if self.db[i] < thr {
+                let run_start = i;
+                let mut run_end = i;
+                while i < b_end {
+                    if self.db[i] < thr {
+                        run_end = i + 1;
+                        i += 1;
+                    } else {
+                        // 检查是否为 <=30ms 的微弱噼啪毛刺
+                        let mut g = 0;
+                        let mut strong = false;
+                        while i + g < b_end && g <= max_glitch_bins && self.db[i + g] >= thr {
+                            if self.db[i + g] >= glitch_ceil_db {
+                                strong = true;
+                                break;
+                            }
+                            g += 1;
+                        }
+                        if !strong && g <= max_glitch_bins && i + g < b_end && self.db[i + g] < thr {
+                            i += g;
+                        } else {
+                            break;
+                        }
+                    }
+                }
+                let s_ms = (run_start as u64 * BIN_MS).max(start_ms);
+                let e_ms = (run_end as u64 * BIN_MS).min(end_ms);
+                if e_ms.saturating_sub(s_ms) >= min_silence_ms {
+                    out.push((s_ms, e_ms));
+                }
+            } else {
+                i += 1;
+            }
+        }
+        out
     }
 
     /// 加载（并按路径缓存）素材的能量包络；首次需解码整段音频
@@ -329,5 +405,24 @@ mod tests {
         let (s, d) = frames_covering(1010, 1290, 30.0);
         assert!(s as f64 / 30.0 <= 1.010);
         assert!((s + d) as f64 / 30.0 >= 1.290);
+    }
+
+    #[test]
+    fn finds_real_long_silences_and_ignores_short_glitches() {
+        // 0..1s 说话, 1..5.6s 死寂静音(在 3.0s 处混入 20ms 轻键盘声 -35dB), 5.6..7.0s 说话
+        let mut db = vec![-60.0_f32; 700];
+        for b in 0..100 {
+            db[b] = -15.0;
+        }
+        for b in 560..700 {
+            db[b] = -15.0;
+        }
+        db[300] = -35.0;
+        db[301] = -35.0;
+        let env = EnergyEnvelope::from_db(db);
+        let silences = env.find_silences(0, 7000, 750);
+        assert_eq!(silences.len(), 1, "应检出整段 4.6s 静音: {silences:?}");
+        assert!((980..=1020).contains(&silences[0].0));
+        assert!((5580..=5620).contains(&silences[0].1));
     }
 }

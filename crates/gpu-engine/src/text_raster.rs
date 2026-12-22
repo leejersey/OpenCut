@@ -12,14 +12,137 @@ use std::sync::{Mutex, OnceLock};
 struct TextEngineState {
     font_system: FontSystem,
     swash_cache: SwashCache,
+    /// 锁定一款字库完整的无衬线中文字体族，避免回退到宋体/韩文字体导致混拼
+    primary_family: Option<String>,
+    /// 主字体实际存在的常规/粗体字重。
+    /// 关键原因：`cosmic-text` 匹配字重优先级高于字体族名，macOS `PingFang SC` 最高只有
+    /// `Weight(600)` (Semibold)，若硬传 `Weight::BOLD (700)` 会跳过苹方直接回退到
+    /// `Songti SC Bold (700)` + `Apple SD Gothic Neo Bold (700)`，造成一行字幕宋体+黑体混拼！
+    regular_weight: Weight,
+    bold_weight: Weight,
+}
+
+/// 兜底：部分 macOS 环境 `fontdb` 默认未扫描 `/System/Library/AssetsV2`，
+/// 若尚未载入 `PingFang SC` 则按版本降序扫描最新一份 `PingFang.ttc`。
+#[cfg(target_os = "macos")]
+fn ensure_macos_pingfang_loaded(font_system: &mut FontSystem) {
+    let has_pingfang = font_system.db().faces().any(|face| {
+        face.families
+            .iter()
+            .any(|(name, _)| name.eq_ignore_ascii_case("PingFang SC"))
+    });
+    if has_pingfang {
+        return;
+    }
+    let assets_root = std::path::Path::new("/System/Library/AssetsV2");
+    let Ok(entries) = std::fs::read_dir(assets_root) else {
+        return;
+    };
+    let mut font_dirs: Vec<std::path::PathBuf> = entries
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| {
+            p.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.starts_with("com_apple_MobileAsset_Font"))
+        })
+        .collect();
+    font_dirs.sort_by(|a, b| b.file_name().cmp(&a.file_name()));
+
+    for dir in font_dirs {
+        let Ok(sub_entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for sub in sub_entries.flatten() {
+            let candidate = sub.path().join("AssetData").join("PingFang.ttc");
+            if candidate.is_file() && font_system.db_mut().load_font_file(&candidate).is_ok() {
+                return;
+            }
+        }
+    }
+}
+
+/// 按平台优先级选择一款字库完整的简体无衬线黑体，确保整句中文字形风格 100% 统一
+fn pick_cjk_sans_family(font_system: &FontSystem) -> Option<String> {
+    #[cfg(target_os = "macos")]
+    const CANDIDATES: &[&str] = &[
+        "PingFang SC",
+        "Hiragino Sans GB",
+        "Heiti SC",
+        "STHeiti",
+        "Noto Sans CJK SC",
+    ];
+    #[cfg(target_os = "windows")]
+    const CANDIDATES: &[&str] = &[
+        "Microsoft YaHei",
+        "Microsoft YaHei UI",
+        "SimHei",
+        "Noto Sans CJK SC",
+    ];
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    const CANDIDATES: &[&str] = &[
+        "Noto Sans CJK SC",
+        "Source Han Sans SC",
+        "WenQuanYi Micro Hei",
+        "DejaVu Sans",
+    ];
+
+    for &candidate in CANDIDATES {
+        let found = font_system.db().faces().any(|face| {
+            face.families
+                .iter()
+                .any(|(name, _)| name.eq_ignore_ascii_case(candidate))
+        });
+        if found {
+            return Some(candidate.to_string());
+        }
+    }
+    None
+}
+
+/// 从指定字体族实际存在的常规体（Non-Italic）字面中，挑出最接近 `target` 的真实字重
+fn pick_closest_weight(font_system: &FontSystem, family: &str, target: Weight) -> Weight {
+    font_system
+        .db()
+        .faces()
+        .filter(|face| {
+            face.style == cosmic_text::Style::Normal
+                && face
+                    .families
+                    .iter()
+                    .any(|(name, _)| name.eq_ignore_ascii_case(family))
+        })
+        .map(|face| face.weight)
+        .min_by_key(|w| {
+            let diff = w.0.abs_diff(target.0);
+            // 距离相同时略偏更粗（如目标 700 时 600 优于 800 以外不触发；目标 400 时精确 400 胜出）
+            (diff, std::cmp::Reverse(w.0))
+        })
+        .unwrap_or(target)
 }
 
 fn global_text_engine() -> &'static Mutex<TextEngineState> {
     static ENGINE: OnceLock<Mutex<TextEngineState>> = OnceLock::new();
     ENGINE.get_or_init(|| {
+        let mut font_system = FontSystem::new();
+        #[cfg(target_os = "macos")]
+        ensure_macos_pingfang_loaded(&mut font_system);
+        let primary_family = pick_cjk_sans_family(&font_system);
+        let (regular_weight, bold_weight) = if let Some(ref fam) = primary_family {
+            font_system.db_mut().set_sans_serif_family(fam.clone());
+            (
+                pick_closest_weight(&font_system, fam, Weight::NORMAL),
+                pick_closest_weight(&font_system, fam, Weight::BOLD),
+            )
+        } else {
+            (Weight::NORMAL, Weight::BOLD)
+        };
         Mutex::new(TextEngineState {
-            font_system: FontSystem::new(),
+            font_system,
             swash_cache: SwashCache::new(),
+            primary_family,
+            regular_weight,
+            bold_weight,
         })
     })
 }
@@ -128,12 +251,21 @@ pub fn rasterize_caption(width: u32, height: u32, text: &str, style: &CaptionSty
     let stroke_r = (style.stroke_width.clamp(0.0, 0.3) * font_size).round() as usize;
 
     let mut guard = global_text_engine().lock().expect("text engine mutex poisoned");
-    let TextEngineState { ref mut font_system, ref mut swash_cache } = *guard;
+    let TextEngineState {
+        ref mut font_system,
+        ref mut swash_cache,
+        ref primary_family,
+        regular_weight,
+        bold_weight,
+    } = *guard;
     let mut buffer = Buffer::new(font_system, Metrics::new(font_size, line_height));
     buffer.set_wrap(font_system, Wrap::WordOrGlyph);
     buffer.set_size(font_system, Some(max_box_width), Some((h as f32) * 0.5));
-    let attrs = Attrs::new().family(Family::SansSerif);
-    let attrs = if style.bold { attrs.weight(Weight::BOLD) } else { attrs };
+    let base_attrs = match primary_family.as_deref() {
+        Some(fam) => Attrs::new().family(Family::Name(fam)),
+        None => Attrs::new().family(Family::SansSerif),
+    };
+    let attrs = base_attrs.weight(if style.bold { bold_weight } else { regular_weight });
     buffer.set_text(font_system, trimmed, &attrs, Shaping::Advanced);
     for line in buffer.lines.iter_mut() {
         line.set_align(Some(Align::Center));
@@ -278,5 +410,65 @@ mod tests {
         let boxed = rasterize_caption(640, 360, "位置测试", &opencut_core::caption_preset("boxed").unwrap());
         let (t2, b2) = rows_with_ink(&boxed);
         assert!(((t2 + b2) as f32 / 2.0 / 360.0) > 0.8);
+    }
+
+    #[test]
+    fn chinese_caption_uses_single_consistent_font_face() {
+        let samples = [
+            "说哎不对我想问一个问题啊就是为什么我最之前面",
+            "OpenCut 本地字幕 2026 说哎不对啊",
+        ];
+        let mut guard = global_text_engine().lock().expect("text engine mutex poisoned");
+        let TextEngineState {
+            ref mut font_system,
+            ref primary_family,
+            regular_weight,
+            bold_weight,
+            ..
+        } = *guard;
+        let primary = primary_family
+            .as_deref()
+            .expect("should resolve a CJK sans-serif family");
+
+        for sample in samples {
+            for bold in [false, true] {
+                let mut buffer = Buffer::new(font_system, Metrics::new(42.0, 56.0));
+                buffer.set_wrap(font_system, Wrap::WordOrGlyph);
+                buffer.set_size(font_system, Some(1600.0), Some(300.0));
+                let weight = if bold { bold_weight } else { regular_weight };
+                let attrs = Attrs::new().family(Family::Name(primary)).weight(weight);
+                buffer.set_text(font_system, sample, &attrs, Shaping::Advanced);
+                buffer.shape_until_scroll(font_system, false);
+
+                let mut font_ids = std::collections::HashSet::new();
+                let mut glyph_count = 0usize;
+                for run in buffer.layout_runs() {
+                    for g in run.glyphs.iter() {
+                        font_ids.insert(g.font_id);
+                        glyph_count += 1;
+                    }
+                }
+                assert_eq!(glyph_count, sample.chars().count(), "每个字符都应正常整形");
+                assert_eq!(
+                    font_ids.len(),
+                    1,
+                    "整句字幕应落在同一字体面（primary={primary}, bold={bold}, weight={weight:?}），实际命中 {} 个: {:?}",
+                    font_ids.len(),
+                    font_ids
+                        .iter()
+                        .map(|id| font_system.db().face(*id).map(|f| (&f.families, f.weight)))
+                        .collect::<Vec<_>>()
+                );
+                let only_id = *font_ids.iter().next().unwrap();
+                let face = font_system.db().face(only_id).unwrap();
+                assert!(
+                    face.families
+                        .iter()
+                        .any(|(n, _)| n.eq_ignore_ascii_case(primary)),
+                    "实际命中的字体 {:?} 应属于主字体族 {primary}",
+                    face.families
+                );
+            }
+        }
     }
 }

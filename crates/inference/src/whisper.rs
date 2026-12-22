@@ -1,51 +1,17 @@
 //! 一期 `whisper.cpp` 本地离线转写运行时（Sidecar 独立进程模式 + Silero VAD + `-nlp` + Metal/CPU 回退）
 
+use crate::asr_types::{LocalAsrStatus, LocalTranscribeRequest, LocalTranscribeResponse};
 use crate::word_segments::{
-    whisper_json_to_words, words_to_segments_and_cues, TranscriptSegment, WhisperJsonOutput,
+    parse_vad_time_map_from_stderr, remap_vad_token_offsets, tighten_words_with_pcm_energy,
+    whisper_json_to_words, words_to_segments_and_cues, WhisperJsonOutput,
 };
 use crate::{InferenceError, InferenceKind, InferenceResult, ModelRuntime};
 use async_trait::async_trait;
 use opencut_audio_engine::write_wav_i16;
-use opencut_core::CaptionCue;
 use opencut_media_io::extract_pcm_f32;
 use opencut_pal::current_platform;
-use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct LocalAsrStatus {
-    pub ready: bool,
-    pub whisper_bin: Option<String>,
-    pub model_path: Option<String>,
-    pub vad_model_path: Option<String>,
-    pub models_dir: String,
-    pub available_models: Vec<String>,
-    pub backend_hint: String,
-    pub setup_hint: Option<String>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct LocalTranscribeRequest {
-    pub media_path: String,
-    #[serde(default)]
-    pub language: Option<String>,
-    #[serde(default)]
-    pub model_path: Option<String>,
-    #[serde(default)]
-    pub max_chars_per_cue: Option<usize>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct LocalTranscribeResponse {
-    pub used_backend: String,
-    pub model_path: String,
-    pub segments: Vec<TranscriptSegment>,
-    pub cues: Vec<CaptionCue>,
-}
 
 pub struct WhisperAsrRuntime;
 
@@ -136,6 +102,7 @@ impl WhisperAsrRuntime {
         };
 
         LocalAsrStatus {
+            engine: "whisper".into(),
             ready,
             whisper_bin: whisper_bin.map(|p| p.to_string_lossy().to_string()),
             model_path: models.first().map(|p| p.to_string_lossy().to_string()),
@@ -145,6 +112,8 @@ impl WhisperAsrRuntime {
                 .into_iter()
                 .map(|p| p.to_string_lossy().to_string())
                 .collect(),
+            supported_locales: Vec::new(),
+            installed_locales: Vec::new(),
             backend_hint: hw.preferred_inference_backend,
             setup_hint,
         }
@@ -206,7 +175,7 @@ impl WhisperAsrRuntime {
             .filter(|s| !s.trim().is_empty())
             .unwrap_or("auto");
 
-        let run_cli = |use_cpu_fallback: bool, use_vad: bool| -> std::io::Result<std::process::Output> {
+        let run_cli = |use_cpu_fallback: bool, use_vad: bool, suppress_nst: bool| -> std::io::Result<std::process::Output> {
             let mut cmd = Command::new(&bin);
             cmd.args([
                 "-m",
@@ -221,11 +190,12 @@ impl WhisperAsrRuntime {
                 "20",
                 "-sow",
                 "-ojf",
-                "-nt",
-                "-nlp", // 规避 whisper.cpp v1.9.2 全静音段 segfault
                 "-of",
                 &out_prefix.to_string_lossy(),
             ]);
+            if suppress_nst {
+                cmd.arg("-sns");
+            }
             if use_cpu_fallback {
                 cmd.arg("-ng");
             }
@@ -239,39 +209,54 @@ impl WhisperAsrRuntime {
 
         let mut used_backend = status.backend_hint.clone();
         let has_vad = status.vad_model_path.is_some();
-        let mut output = run_cli(false, has_vad)
+        let mut output = run_cli(false, has_vad, true)
             .map_err(|e| InferenceError::Execution(format!("启动 whisper-cli 失败: {e}")))?;
 
-        if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            // 若旧版 CLI 不认 --vad，降级无 VAD 重试
-            if has_vad && stderr.contains("unknown argument") {
-                output = run_cli(false, false)
-                    .map_err(|e| InferenceError::Execution(e.to_string()))?;
-            }
-            // 若 Metal GPU 初始化失败，自动加 -ng 回退 CPU
-            if !output.status.success() {
+        // 注意：部分版本 whisper-cli（如 1.9.4）在遇到未知参数时会打印 usage 并返回 exit 0 且不生成 JSON，
+        // 因此必须同时校验退出码与输出文件存在性。
+        if !(output.status.success() && json_path.exists()) {
+            // 兼容旧版 CLI（不支持 --vad 或 -sns），逐级降级重试
+            output = run_cli(false, false, false)
+                .map_err(|e| InferenceError::Execution(e.to_string()))?;
+            // 若 Metal GPU 初始化失败或异常退出，自动加 -ng 回退 CPU
+            if !(output.status.success() && json_path.exists()) {
                 used_backend = "native-cpu-fallback".into();
-                output = run_cli(true, false)
+                output = run_cli(true, false, false)
                     .map_err(|e| InferenceError::Execution(e.to_string()))?;
             }
         }
 
-        if !output.status.success() {
-            let err_text = String::from_utf8_lossy(&output.stderr).to_string();
+        if !(output.status.success() && json_path.exists()) {
+            let err_text = String::from_utf8_lossy(&output.stderr);
+            let err_brief: String = err_text
+                .lines()
+                .filter(|l| !l.trim().is_empty())
+                .take(8)
+                .collect::<Vec<_>>()
+                .join(" | ");
             let _ = std::fs::remove_dir_all(&tmp_dir);
             return Err(InferenceError::Execution(format!(
-                "whisper-cli 转写失败: {err_text}"
+                "whisper-cli 转写失败（exit={:?}）: {}",
+                output.status.code(),
+                if err_brief.is_empty() { "未生成转写 JSON 文件".to_string() } else { err_brief }
             )));
         }
+
+        let raw_stderr = String::from_utf8_lossy(&output.stderr);
+        let vad_map = parse_vad_time_map_from_stderr(&raw_stderr);
 
         let raw_json = std::fs::read_to_string(&json_path)
             .map_err(|e| InferenceError::Execution(format!("读取转写 JSON 失败: {e}")))?;
         let _ = std::fs::remove_dir_all(&tmp_dir);
 
-        let parsed: WhisperJsonOutput = serde_json::from_str(&raw_json)
+        let mut parsed: WhisperJsonOutput = serde_json::from_str(&raw_json)
             .map_err(|e| InferenceError::Execution(format!("解析转写 JSON 失败: {e}")))?;
-        let words = whisper_json_to_words(&parsed);
+        // 修复 whisper.cpp --vad -ojf 上游 Bug：把停留在 VAD 压缩坐标系的 tokens[].offsets 精确还原回原片时间轴
+        remap_vad_token_offsets(&mut parsed, &vad_map);
+        let mut words = whisper_json_to_words(&parsed);
+        // 用真实 16kHz PCM 能量包络收紧被 Whisper 吞入长静音的异常词时间戳，
+        // 避免无 VAD 时出现单个字占数秒、整段空白被隐藏的现象
+        tighten_words_with_pcm_energy(&mut words, &pcm, 16_000);
         let (segments, cues) =
             words_to_segments_and_cues(&words, req.max_chars_per_cue.unwrap_or(24));
 
