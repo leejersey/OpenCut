@@ -3697,7 +3697,7 @@ mod tests {
         use std::sync::{Arc, Mutex};
         let id = uuid::Uuid::new_v4().simple().to_string();
         let src = std::env::temp_dir().join(format!("opencut_reframe_{id}.mp4"));
-        assert!(std::process::Command::new(opencut_media_io::resolve_ffmpeg_bin())
+        assert!(std::process::Command::new("ffmpeg")
             .args(["-v", "error", "-y", "-f", "lavfi", "-i", "testsrc2=s=320x180:r=30:d=20", "-pix_fmt", "yuv420p"])
             .arg(&src).status().unwrap().success());
         let store = Arc::new(ProjectStore::open_in_memory().unwrap());

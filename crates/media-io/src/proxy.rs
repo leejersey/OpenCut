@@ -100,7 +100,7 @@ impl ProxyStore {
         let hdr_lut = hdr_transfer(src).and_then(|k| ensure_hdr_lut(&self.dir, k).ok());
         let tmp = out.with_extension("tmp.mp4");
         let mut last_err = String::new();
-        for encoder in ["h264_videotoolbox", "libx264"] {
+        for encoder in ["h264_videotoolbox", crate::software_h264_encoder()] {
             let _ = std::fs::remove_file(&tmp);
             match run_ffmpeg(src, &tmp, encoder, duration_us, hdr_lut.as_deref(), cancel, &mut progress) {
                 Ok(()) if tmp.is_file() => {
@@ -271,15 +271,11 @@ fn run_ffmpeg(
     let mut cmd = Command::new(resolve_ffmpeg_bin());
     cmd.args(["-v", "error", "-nostdin", "-y", "-i"])
         .arg(src)
-        .args(["-map", "0:v:0", "-an", "-sn", "-dn", "-fps_mode", "passthrough", "-vf", &scale, "-c:v", encoder])
+        .args(["-map", "0:v:0", "-an", "-sn", "-dn", "-fps_mode", "passthrough", "-vf", &scale])
+        .args(crate::h264_encoder_args(encoder, "5M", &["-preset", "veryfast", "-tune", "fastdecode", "-crf", "23"]))
         .args(["-g", &gop, "-bf", "0"]);
     if hdr_lut.is_some() {
         cmd.args(["-color_primaries", "bt709", "-color_trc", "bt709", "-colorspace", "bt709"]);
-    }
-    if encoder == "h264_videotoolbox" {
-        cmd.args(["-b:v", "5M", "-allow_sw", "1"]);
-    } else {
-        cmd.args(["-preset", "veryfast", "-tune", "fastdecode", "-crf", "23"]);
     }
     cmd.args(["-movflags", "+faststart", "-f", "mp4", "-progress", "pipe:1", "-nostats"])
         .arg(tmp)
@@ -531,7 +527,7 @@ mod tests {
 
     fn make_clip(dir: &Path, name: &str, size: &str, secs: u32) -> PathBuf {
         let p = dir.join(name);
-        let ok = Command::new(resolve_ffmpeg_bin())
+        let ok = Command::new("ffmpeg")
             .args(["-v", "error", "-y", "-f", "lavfi", "-i"])
             .arg(format!("testsrc2=size={size}:rate=30:duration={secs}"))
             // 长 GOP 的原片（像手机 / 相机素材）

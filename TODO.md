@@ -115,7 +115,8 @@
 - [x] AI 重剪保留已有关键帧 / 变速曲线（`clip_ops::slice_source`、`keyframes::window_keyframes`）：动画跟随原来的内容，缓动形状不变；逐字稿、字幕、联动与质检都按变速曲线换算；带动画或画面效果不同的相邻片段不再合并；分离的原声同步变速并保留音量动画
   - [ ] 遗留：重剪仍会清除口播轨上的转场；手动分割带缓动的动画时，两半各自重新缓入缓出，速度不连贯（应改用 `window_keyframes`）
 - [x] Apple 语音识别助手、人脸检测助手打进发布包（`tauri.macos.conf.json` 的 externalBin，随应用签名）：人脸检测不再要求用户电脑装 Xcode；发布版不再查找编译缓存，打包脚本会检查两个助手是否齐全可运行
-  - [ ] 遗留：发布包不含 ffmpeg / ffprobe，用户电脑没装时无法导入和导出；对外分发还需要 Developer ID Application 证书签名与公证
+- [x] 发布包自带精简版 ffmpeg / ffprobe（`scripts/build-ffmpeg-macos.sh`，固定版本 + 校验，LGPL，约 40 MB）：解码全部保留（AV1 用 dav1d），应用优先用自带版本；不含 x264，软件编码兜底改用苹果自带编码器（5K / 8K 可用）；附授权说明
+  - [ ] 遗留：对外分发还需要 Developer ID Application 证书签名与公证；目前只打 Apple 芯片版本，Intel Mac 未支持
 - [ ] 遗留：复合片段向右拉长 / 滚动时不限制内层内容长度，超出部分是黑屏
 
 ## Epic A：更强 Agent、改完自查再汇报与多 Agent 并发剪辑

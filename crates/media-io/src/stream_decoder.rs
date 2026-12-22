@@ -221,7 +221,7 @@ mod tests {
 
     /// 生成每帧亮度递增的 2 秒 30fps 灰度渐变视频：帧 n 的像素值约为 n * 4
     fn synth_ramp(path: &Path) {
-        let status = Command::new(resolve_ffmpeg_bin())
+        let status = Command::new("ffmpeg")
             .args([
                 "-v", "error", "-y", "-f", "lavfi", "-i",
                 "color=c=black:s=64x36:r=30:d=2,format=gray,geq=lum='N*4':cb=128:cr=128",

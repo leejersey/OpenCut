@@ -213,7 +213,7 @@ impl DerivativeCache {
     /// 获取或生成供 macOS WKWebView (VideoToolbox) 原生硬解的 faststart MP4 播放代理（保留完整音轨）
     ///
     /// 优先执行 0.2s 级无损重封装（H.264 直接 copy，HEVC 补 hvc1 标签，AAC 直接 copy 否则转 AAC 192k），
-    /// 若编码不被原生硬解支持（如 VP9/AV1）则回退 VideoToolbox 硬件编码（再退 libx264 ultrafast）。
+    /// 若编码不被原生硬解支持（如 VP9/AV1）则回退 VideoToolbox 硬件编码（再退软件编码）。
     pub fn get_or_build_playable_video(&self, path: &Path) -> MediaIoResult<PathBuf> {
         let key = self.cache_key(path, "playable_video_av_faststart_v2");
         let file = self.root_dir.join(format!("{key}_video.mp4"));
@@ -294,16 +294,10 @@ impl DerivativeCache {
                 "0:v:0",
                 "-vf",
                 "scale='min(1920,iw)':'min(1080,ih)':force_original_aspect_ratio=decrease:force_divisible_by=2",
-                "-c:v",
-                encoder,
                 "-pix_fmt",
                 "yuv420p",
-            ]);
-            if encoder == "h264_videotoolbox" {
-                cmd.args(["-b:v", "8000k"]);
-            } else {
-                cmd.args(["-preset", "ultrafast", "-crf", "22"]);
-            }
+            ])
+            .args(crate::h264_encoder_args(encoder, "8000k", &["-preset", "ultrafast", "-crf", "22"]));
             if has_audio {
                 cmd.args([
                     "-map", "0:a:0?", "-c:a", "aac", "-b:a", "192k", "-ac", "2", "-ar", "48000",
@@ -319,7 +313,7 @@ impl DerivativeCache {
         let mut output = run_transcode("h264_videotoolbox")?;
         if !output.status.success() {
             let _ = std::fs::remove_file(&tmp);
-            output = run_transcode("libx264")?;
+            output = run_transcode(crate::software_h264_encoder())?;
         }
         if !output.status.success() {
             let _ = std::fs::remove_file(&tmp);

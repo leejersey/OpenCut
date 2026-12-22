@@ -2608,7 +2608,7 @@ export function App() {
                           </label>
                         </div>
                         <label className="field-row">
-                          <span>优先启用硬件编码（macOS VideoToolbox，失败自动退 libx264）</span>
+                          <span>优先启用硬件编码（macOS VideoToolbox，失败自动改用软件编码）</span>
                           <input
                             type="checkbox"
                             checked={exportSettings.useHw}

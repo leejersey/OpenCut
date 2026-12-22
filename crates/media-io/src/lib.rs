@@ -68,13 +68,17 @@ fn stream_duration(s: &serde_json::Value) -> Option<f64> {
     Some(hour * 3600.0 + min * 60.0 + sec)
 }
 
-/// 解析本机 ffmpeg / ffprobe 可执行文件路径（兼容 macOS 打包 .app 受限 PATH）
+/// 解析 ffmpeg / ffprobe 路径：环境变量指定 → 随应用打包的版本 → 本机安装的版本（.app 的 PATH 受限，直接查常见目录）
 pub fn resolve_media_binary(name: &str, env_var: &str) -> PathBuf {
     if let Ok(explicit) = std::env::var(env_var) {
         let p = PathBuf::from(explicit.trim());
         if p.is_file() {
             return p;
         }
+    }
+    let bundled = std::env::current_exe().ok().and_then(|exe| Some(exe.parent()?.join(name)));
+    if let Some(p) = bundled.filter(|p| p.is_file()) {
+        return p;
     }
     let candidates = [
         PathBuf::from(format!("/opt/homebrew/bin/{name}")),
@@ -104,6 +108,39 @@ pub fn resolve_ffmpeg_bin() -> PathBuf {
 
 pub fn resolve_ffprobe_bin() -> PathBuf {
     resolve_media_binary("ffprobe", "OPENCUT_FFPROBE_BIN")
+}
+
+/// 苹果自带的 H.264 软件编码器（不受硬件编码器的尺寸和并发限制）
+const APPLE_SOFTWARE_H264: &str = "h264_videotoolbox_sw";
+
+/// 硬件编码不可用时的 H.264 软件编码器：有 x264 就用 x264；随应用打包的 ffmpeg 不含 x264，用苹果自带的
+pub fn software_h264_encoder() -> &'static str {
+    static HAS_X264: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let has_x264 = *HAS_X264.get_or_init(|| {
+        Command::new(resolve_ffmpeg_bin())
+            .args(["-v", "error", "-hide_banner", "-encoders"])
+            .output()
+            .is_ok_and(|o| String::from_utf8_lossy(&o.stdout).contains(" libx264 "))
+    });
+    if has_x264 || !cfg!(target_os = "macos") {
+        "libx264"
+    } else {
+        APPLE_SOFTWARE_H264
+    }
+}
+
+/// 视频编码参数：x264 用 `x264_args` 控制质量，其余编码器按码率（如 `8000k`）
+pub fn h264_encoder_args(encoder: &str, bitrate: &str, x264_args: &[&str]) -> Vec<String> {
+    let mut args: Vec<&str> = vec!["-c:v"];
+    match encoder {
+        "libx264" => {
+            args.push(encoder);
+            args.extend(x264_args);
+        }
+        APPLE_SOFTWARE_H264 => args.extend(["h264_videotoolbox", "-allow_sw", "1", "-require_sw", "1", "-b:v", bitrate]),
+        _ => args.extend([encoder, "-b:v", bitrate]),
+    }
+    args.into_iter().map(String::from).collect()
 }
 
 /// 检查本机 ffmpeg 可用性与版本首行
@@ -328,5 +365,21 @@ mod tests {
         assert!(peaks.iter().any(|&p| p > 0.5));
         assert!(asset.duration_sec.unwrap_or(0.0) >= 1.3);
         assert!(asset.fps.unwrap_or(0.0) >= 29.0);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn apple_software_encoder_handles_sizes_beyond_the_hardware_limit() {
+        let out = std::env::temp_dir().join(format!("opencut-sw-{}.mp4", uuid::Uuid::new_v4().simple()));
+        let status = Command::new(resolve_ffmpeg_bin())
+            .args(["-v", "error", "-y", "-f", "lavfi", "-i", "testsrc2=s=5120x2880:r=30:d=0.2", "-pix_fmt", "yuv420p"])
+            .args(h264_encoder_args(APPLE_SOFTWARE_H264, "20000k", &[]))
+            .arg(&out)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let probe = probe_media_file(&out).unwrap();
+        let _ = std::fs::remove_file(&out);
+        assert_eq!((probe.width, probe.height), (Some(5120), Some(2880)));
     }
 }

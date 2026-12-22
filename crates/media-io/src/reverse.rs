@@ -57,7 +57,8 @@ pub fn reverse_segment(
             let mut cmd = Command::new(&ffmpeg);
             cmd.args(["-v", "error", "-nostdin", "-y", "-ss", &format!("{cs:.6}"), "-t", &format!("{cd:.6}"), "-i"])
                 .arg(src)
-                .args(["-map", "0:v:0", "-vf", "reverse,format=yuv420p", "-c:v", "libx264", "-preset", "veryfast", "-crf", "18"]);
+                .args(["-map", "0:v:0", "-vf", "reverse,format=yuv420p"])
+                .args(crate::h264_encoder_args(crate::software_h264_encoder(), "20M", &["-preset", "veryfast", "-crf", "18"]));
             if probe.has_audio {
                 cmd.args(["-map", "0:a:0", "-af", "areverse", "-c:a", "pcm_s16le", "-ar", "48000", "-ac", "2"]);
             }
@@ -114,7 +115,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let src = dir.join("ramp.mp4");
         // 画面亮度随时间变亮（10 秒），带声音
-        let ok = Command::new(resolve_ffmpeg_bin())
+        let ok = Command::new("ffmpeg")
             .args(["-v", "error", "-y", "-f", "lavfi", "-i", "nullsrc=s=320x180:r=30:d=10,geq=lum='min(235,16+N*0.7)':cb=128:cr=128"])
             .args(["-f", "lavfi", "-i", "sine=frequency=300:duration=10", "-c:v", "libx264", "-pix_fmt", "yuv420p", "-shortest"])
             .arg(&src)

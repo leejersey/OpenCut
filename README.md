@@ -151,6 +151,7 @@ OpenCut/
 │   └── export/               # 离线 GPU 逐帧渲染 + VideoToolbox / libx264 MP4 原子校验导出
 ├── scripts/
 │   ├── sync-whisper-cli.mjs  # Windows / 非 macOS 可选 whisper-cli 构建脚本
+│   ├── build-ffmpeg-macos.sh # 编译随应用打包的精简版 ffmpeg / ffprobe
 │   └── release-macos.sh      # macOS .app 打包脚本
 └── TODO.md                   # 二期演进路线图与待办
 ```
@@ -163,7 +164,7 @@ OpenCut/
 - macOS `26+` + Xcode Command Line Tools（`swiftc`，用于构建期自动编译 Apple `SpeechAnalyzer` 语音助手与 Vision 人脸检测助手，仅构建时需要；macOS <26 可在设置中切换云端 ASR）
 - Rust `1.85+`（Edition 2024）
 - Node.js `20+`
-- `ffmpeg` / `ffprobe`（推荐 `brew install ffmpeg`）
+- `ffmpeg` / `ffprobe`（推荐 `brew install ffmpeg`，仅开发与测试需要；`release-macos.sh` 打出的应用自带精简版，首次打包会编译约 5 分钟）
 - （可选）Anthropic / OpenAI 兼容服务的 API Key（内置 Agent），或本地已登录的 `codex` / `agy` CLI
 
 ### 开发与测试命令

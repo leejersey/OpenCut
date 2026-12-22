@@ -2,7 +2,7 @@
 //! Rust `wgpu` 逐帧合成（视频/变换/调色/单一真值字幕）+ 48kHz 音频全轨混音 + 平台硬件编码封装 MP4
 //!
 //! 自动适配 `crates/pal` 硬件编码策略（macOS `h264_videotoolbox`，Windows 预留 `h264_mf`/`h264_nvenc`），
-//! 超 4K 或硬件编码失败时自动无缝回退至 `libx264`，确保 100% 导出成功率。
+//! 超 4K 或硬件编码失败时自动回退软件编码（x264 或苹果自带软件编码器），确保 100% 导出成功率。
 
 use opencut_audio_engine::{
     mix_timeline_window, AudioEngineSpec, DecodedAudioSource, PcmSpan, WavStreamWriter, INTERNAL_CHANNELS,
@@ -10,7 +10,9 @@ use opencut_audio_engine::{
 };
 use opencut_core::ProjectDoc;
 use opencut_gpu_engine::GpuCompositor;
-use opencut_media_io::{extract_pcm_f32_range, probe_media_file, resolve_ffmpeg_bin};
+use opencut_media_io::{
+    extract_pcm_f32_range, h264_encoder_args, probe_media_file, resolve_ffmpeg_bin, software_h264_encoder,
+};
 use opencut_pal::current_hw_codec;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -376,18 +378,17 @@ where
         "pipe:0".into(),
         "-i".into(),
         wav_path.to_string_lossy().to_string(),
-        "-c:v".into(),
-        video_encoder.into(),
         "-pix_fmt".into(),
         "yuv420p".into(),
     ];
 
     let kbps = format!("{bitrate_kbps}k");
-    if video_encoder == "libx264" {
-        args.extend(["-preset".into(), "medium".into(), "-b:v".into(), kbps.clone(), "-maxrate".into(), format!("{}k", bitrate_kbps * 3 / 2), "-bufsize".into(), format!("{}k", bitrate_kbps * 2)]);
-    } else if video_encoder.contains("videotoolbox") {
-        args.extend(["-b:v".into(), kbps]);
-    }
+    let (maxrate, bufsize) = (format!("{}k", bitrate_kbps * 3 / 2), format!("{}k", bitrate_kbps * 2));
+    args.extend(h264_encoder_args(
+        video_encoder,
+        &kbps,
+        &["-preset", "medium", "-b:v", &kbps, "-maxrate", &maxrate, "-bufsize", &bufsize],
+    ));
 
     args.extend([
         "-c:a".into(),
@@ -570,7 +571,7 @@ fn verify_output(path: &Path, expected_sec: f64, expect_video: bool) -> ExportRe
     Ok(())
 }
 
-/// 完整离线导出 MP4：GPU 逐帧合成 + 音频混音 + 硬件编码（自动回退 libx264）
+/// 完整离线导出 MP4：GPU 逐帧合成 + 音频混音 + 硬件编码（自动回退软件编码）
 pub fn export_project_to_mp4<F>(
     doc: &ProjectDoc,
     req: &ExportRequest,
@@ -670,7 +671,7 @@ where
     let mut used_encoder = if req.use_hardware_encoder && width <= codec.max_hardware_width() {
         codec.preferred_h264_encoder().to_string()
     } else {
-        "libx264".to_string()
+        software_h264_encoder().to_string()
     };
 
     let first_attempt = run_encode_pass(
@@ -691,12 +692,12 @@ where
     );
 
     if let Err(err) = first_attempt {
-        if matches!(err, ExportError::Cancelled) || used_encoder == "libx264" {
+        if matches!(err, ExportError::Cancelled) || used_encoder == software_h264_encoder() {
             let _ = std::fs::remove_file(&tmp_wav);
             return Err(err);
         }
-        // 硬件编码失败自动回退 libx264 软编
-        used_encoder = "libx264".to_string();
+        // 硬件编码失败自动回退软件编码
+        used_encoder = software_h264_encoder().to_string();
         let fallback = run_encode_pass(
             doc,
             &mut compositor,
