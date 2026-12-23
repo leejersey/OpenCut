@@ -21,6 +21,7 @@ pub mod ripple;
 pub mod script_editor;
 pub mod skills;
 pub mod tools;
+mod word_timing;
 
 pub use agent_bridge::{
     auto_connect_agent, cancel_running_agent, discover_agents, run_external_agent_turn,

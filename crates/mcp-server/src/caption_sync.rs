@@ -6,6 +6,7 @@
 use crate::ripple::is_caption_item;
 use crate::script_editor::{flatten_response_words, load_transcript_words, rebuild_synced_captions};
 use opencut_core::{ClipKind, ProjectDoc, SpeedMap, TimelineItem};
+use opencut_inference::LocalTranscribeResponse;
 use opencut_storage::ProjectStore;
 use std::collections::HashMap;
 
@@ -40,6 +41,20 @@ impl CaptionSeg {
         let local = self.map.local_at(src_frames);
         self.dst_frame + local.round() as i64
     }
+}
+
+/// 保存刚识别出来的逐字稿：先按真实声音校准每个字的时间
+pub fn save_fresh_transcript(
+    store: &ProjectStore,
+    asset_id: &str,
+    media: &std::path::Path,
+    resp: &mut LocalTranscribeResponse,
+) -> Result<(), String> {
+    if let Some(env) = crate::cut_snap::EnergyEnvelope::load(media) {
+        crate::word_timing::tighten_word_times(resp, &env);
+    }
+    let json = serde_json::to_string(resp).map_err(|e| e.to_string())?;
+    store_transcript(store, asset_id, &json)
 }
 
 /// 保存素材逐字稿；旧的一份留作备份，用于识别旧工程里没有来源记录的自动字幕
@@ -212,6 +227,17 @@ mod tests {
         assert_ne!(res["isError"], true, "{name}: {res}");
         res
     }
+    #[test]
+    fn added_clips_default_to_the_whole_asset() {
+        let (state, id) = setup(vec![]);
+        call(&state, "add_clip", json!({ "kind": "video", "startFrame": 0, "sourceAssetId": "talk" }));
+        call(&state, "add_clip", json!({ "kind": "video", "startFrame": 600, "sourceAssetId": "other", "durationInFrames": 45 }));
+        call(&state, "add_clip", json!({ "kind": "text", "startFrame": 0, "text": "标题" }));
+        let doc = state.store.load_project(&id).unwrap().unwrap();
+        let durations: Vec<i64> = doc.timelines[0].items.iter().map(|i| i.duration_in_frames).collect();
+        assert_eq!(durations, [600, 45, 90]);
+    }
+
     fn transcribe(state: &McpServerState) {
         call(state, "transcribe_asset_local", json!({ "assetId": "talk" }));
     }

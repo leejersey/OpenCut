@@ -1,6 +1,6 @@
 //! MCP JSON-RPC 2.0 协议分发与 12 个一期核心剪辑/视觉工具实现
 
-use crate::caption_sync::{store_transcript, sync_captions, AutoCaptions, CaptionSeg};
+use crate::caption_sync::{save_fresh_transcript, sync_captions, AutoCaptions, CaptionSeg};
 use crate::clip_ops::{
     change_speed, freeze_frame, main_track_id, reverse_item, ripple_after, set_prop_keyframes, src_length, unreverse_item, SpeedChange,
     SPEED_CURVES,
@@ -99,12 +99,12 @@ pub fn tool_definitions() -> Value {
                     "kind": { "type": "string", "enum": ["video", "audio", "image", "text", "solid"] },
                     "trackId": { "type": "string" },
                     "startFrame": { "type": "integer" },
-                    "durationInFrames": { "type": "integer" },
+                    "durationInFrames": { "type": "integer", "description": "时长（帧）。不传时音视频放整段素材，图片 5 秒，文字 3 秒" },
                     "sourceAssetId": { "type": "string" },
                     "text": { "type": "string" },
                     "label": { "type": "string" }
                 },
-                "required": ["kind", "startFrame", "durationInFrames"]
+                "required": ["kind", "startFrame"]
             }
         },
         {
@@ -581,7 +581,7 @@ pub fn tool_definitions() -> Value {
         },
         {
             "name": "validate_timeline",
-            "description": "【改完必调自查工具】确定性成片技术质检：主轨黑缝 / 开头黑场、同轨重叠、素材缺失、字幕越界 / 超长、残留长气口、切点声音质量、分离原声与画面错位（AV_OUT_OF_SYNC）、混音爆音（AUDIO_CLIPPING）、画面看不见（INVISIBLE_CLIP / OFF_CANVAS / TOO_SMALL / CROP_TOO_MUCH）、关键帧落在片段外、极短碎片（TINY_CLIP）、复合片段缺失 / 为空、视频结束后仍有声音或叠加画面、低帧率素材慢放卡顿。每条问题带 severity（blocker 必须修 / warn 应修 / info 提示）、itemId 与时间。返回 jumpCutFrames 供 view_timeline_frames 视觉抽检。",
+            "description": "【改完必调自查工具】确定性成片技术质检：主轨黑缝 / 开头黑场、同轨重叠、素材缺失、字幕越界 / 超长、残留长气口、没识别出文字但有声音的停顿（UNSCRIPTED_SOUND，默认保留）、切点声音质量、分离原声与画面错位（AV_OUT_OF_SYNC）、混音爆音（AUDIO_CLIPPING）、画面看不见（INVISIBLE_CLIP / OFF_CANVAS / TOO_SMALL / CROP_TOO_MUCH）、关键帧落在片段外、极短碎片（TINY_CLIP）、复合片段缺失 / 为空、视频结束后仍有声音或叠加画面、低帧率素材慢放卡顿。每条问题带 severity（blocker 必须修 / warn 应修 / info 提示）、itemId 与时间。返回 jumpCutFrames 供 view_timeline_frames 视觉抽检。",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -1306,7 +1306,6 @@ fn dispatch_tool(state: &McpServerState, name: &str, args: &Value) -> Result<Val
                 _ => ClipKind::Text,
             };
             let start_frame = args["startFrame"].as_i64().unwrap_or(0).max(0);
-            let duration = args["durationInFrames"].as_i64().unwrap_or(90).max(1);
             let default_track = match kind {
                 ClipKind::Audio => "A1",
                 ClipKind::Text => "C1",
@@ -1316,6 +1315,11 @@ fn dispatch_tool(state: &McpServerState, name: &str, args: &Value) -> Result<Val
 
             let mut doc = load_target_doc(state)?;
             let expected = doc.revision;
+            let source_sec = args["sourceAssetId"]
+                .as_str()
+                .and_then(|id| doc.assets.iter().find(|a| a.id == id))
+                .and_then(|a| a.duration_sec)
+                .filter(|d| *d > 0.0);
             let active_id = doc.active_timeline_id.clone();
             let tl = doc
                 .timelines
@@ -1323,6 +1327,16 @@ fn dispatch_tool(state: &McpServerState, name: &str, args: &Value) -> Result<Val
                 .find(|t| t.id == active_id)
                 .ok_or_else(|| "未找到活跃时间轴".to_string())?;
 
+            // 不写时长时与界面手动添加一致：音视频放整段，图片 5 秒，文字 3 秒
+            let default_sec = match kind {
+                ClipKind::Video | ClipKind::Audio => source_sec.unwrap_or(5.0),
+                ClipKind::Image => 5.0,
+                _ => 3.0,
+            };
+            let duration = args["durationInFrames"]
+                .as_i64()
+                .unwrap_or_else(|| (default_sec * tl.fps.max(1) as f64).round() as i64)
+                .max(1);
             let item = TimelineItem {
                 id: format!("clip_{}", uuid::Uuid::new_v4().simple()),
                 kind,
@@ -1624,9 +1638,9 @@ fn dispatch_tool(state: &McpServerState, name: &str, args: &Value) -> Result<Val
                     .and_then(|raw| serde_json::from_str(&raw).ok())
                     .unwrap_or_default();
                 let media_path = asset.original_file_path.clone().unwrap_or(asset.src.clone());
-                let fresh = transcribe_with_settings(
+                let mut fresh = transcribe_with_settings(
                     &LocalTranscribeRequest {
-                        media_path,
+                        media_path: media_path.clone(),
                         language,
                         model_path: None,
                         max_chars_per_cue: Some(22),
@@ -1634,9 +1648,7 @@ fn dispatch_tool(state: &McpServerState, name: &str, args: &Value) -> Result<Val
                     &settings,
                 )
                 .map_err(|e| e.to_string())?;
-                if let Ok(json_str) = serde_json::to_string(&fresh) {
-                    store_transcript(&state.store, &asset.id, &json_str)?;
-                }
+                save_fresh_transcript(&state.store, &asset.id, std::path::Path::new(&media_path), &mut fresh)?;
                 (fresh, false)
             };
 
@@ -3188,7 +3200,9 @@ fn dispatch_tool(state: &McpServerState, name: &str, args: &Value) -> Result<Val
                 if let Ok(scan) = opencut_export::scan_mix_peaks(&doc) {
                     result["audioPeakDb"] = json!((scan.peak_db as f64 * 10.0).round() / 10.0);
                     let mut added = 0;
-                    for (from, to, db) in scan.clipping_spans.iter().take(8) {
+                    // 导出和预览都有限幅器，略微超过 0 dBFS 听不出来；超出很多才会被压得发扁
+                    const AUDIBLE_LIMIT_DB: f32 = 3.0;
+                    for (from, to, db) in scan.clipping_spans.iter().filter(|s| s.2 as f32 >= AUDIBLE_LIMIT_DB).take(8) {
                         added += 1;
                         if let Some(list) = result["issues"].as_array_mut() {
                             list.push(json!({
@@ -3197,7 +3211,7 @@ fn dispatch_tool(state: &McpServerState, name: &str, args: &Value) -> Result<Val
                                 "frame": from,
                                 "sec": (*from as f64 / fps * 100.0).round() / 100.0,
                                 "finding": format!(
-                                    "{:.1}s–{:.1}s 混音峰值 +{:.1} dB 超过 0 dBFS 会爆音（多轨叠加或音量过大）；降低该处音量、给背景音乐开闪避，或 normalize_loudness",
+                                    "{:.1}s–{:.1}s 混音峰值 +{:.1} dB，超出太多，会被限幅器压得发扁失真（多轨叠加或音量过大）；降低该处音量、给背景音乐开闪避，或 normalize_loudness",
                                     *from as f64 / fps, *to as f64 / fps, db
                                 ),
                             }));

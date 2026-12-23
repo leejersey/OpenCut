@@ -838,17 +838,16 @@ async fn transcribe_media_local(
         .unwrap_or_default();
     let store = Arc::clone(&state.store);
 
-    let resp = tokio::task::spawn_blocking(move || transcribe_with_settings(&req, &settings))
-        .await
-        .map_err(|e| format!("ASR 转写任务异常: {e}"))?
-        .map_err(|e| e.to_string())?;
-
-    if let Some(aid) = asset_id.filter(|s| !s.trim().is_empty()) {
-        if let Ok(raw) = serde_json::to_string(&resp) {
-            opencut_mcp_server::caption_sync::store_transcript(&store, &aid, &raw)?;
+    tokio::task::spawn_blocking(move || {
+        let mut resp = transcribe_with_settings(&req, &settings).map_err(|e| e.to_string())?;
+        if let Some(aid) = asset_id.filter(|s| !s.trim().is_empty()) {
+            let media = PathBuf::from(&req.media_path);
+            opencut_mcp_server::caption_sync::save_fresh_transcript(&store, &aid, &media, &mut resp)?;
         }
-    }
-    Ok(resp)
+        Ok(resp)
+    })
+    .await
+    .map_err(|e| format!("ASR 转写任务异常: {e}"))?
 }
 
 #[tauri::command]

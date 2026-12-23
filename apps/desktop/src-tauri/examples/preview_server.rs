@@ -80,6 +80,7 @@ impl App {
                 let doc = self.current_doc(args)?;
                 Reply::Bytes(preview::audio_bytes(&self.mixer, &doc, arg(args, "startFrame")?, arg(args, "frameCount")?))
             }
+            "load_project" => Reply::Json(json!(self.mcp.store.load_project(&arg::<String>(args, "id")?).map_err(|e| e.to_string())?)),
             // 以下只供测试脚本搭工程用
             "test_import" => Reply::Json(json!(register_import(&path()?, &self.data).map_err(|e| e.to_string())?)),
             "test_still" => {

@@ -222,8 +222,18 @@ impl EnergyEnvelope {
         (local_floor + 8.0).min(speech_level - 15.0)
     }
 
+    /// 这一格是不是在发声。环境声起伏大时单格会冒尖，所以还要看前后 50ms 的平均
+    fn voiced_at(&self, ms: u64, thr: f32) -> bool {
+        if self.db_at(ms) < thr {
+            return false;
+        }
+        let bin = (ms / BIN_MS) as usize;
+        let near = self.db.get(bin.saturating_sub(2)..(bin + 3).min(self.db.len())).unwrap_or(&[]);
+        near.iter().sum::<f32>() >= thr * near.len() as f32
+    }
+
     fn quiet_run_from(&self, t: u64, thr: f32) -> bool {
-        (0..QUIET_RUN_MS / BIN_MS).all(|k| self.db_at(t + k * BIN_MS) < thr)
+        (0..QUIET_RUN_MS / BIN_MS).all(|k| !self.voiced_at(t + k * BIN_MS, thr))
     }
 
     fn argmin(&self, lo: u64, hi: u64) -> u64 {
@@ -266,17 +276,32 @@ impl EnergyEnvelope {
         false
     }
 
-    /// `[lo, hi)` 内是否有发音（任一 10ms 片段高于附近静音门限）
+    /// `[lo, hi)` 内是否有发音
     pub fn has_speech(&self, lo: u64, hi: u64) -> bool {
         let thr = self.threshold_near(lo);
         let mut t = lo;
         while t < hi {
-            if self.db_at(t) >= thr {
+            if self.voiced_at(t, thr) {
                 return true;
             }
             t += BIN_MS;
         }
         false
+    }
+
+    /// `[lo, hi)` 内的各段发声；间隔短于 `min_gap_ms` 的连成一段，不足 40ms 的杂音忽略
+    pub fn voiced_runs(&self, lo: u64, hi: u64, min_gap_ms: u64) -> Vec<(u64, u64)> {
+        let thr = self.threshold_near((lo + hi) / 2);
+        let mut runs: Vec<(u64, u64)> = Vec::new();
+        for t in (lo..hi).step_by(BIN_MS as usize).filter(|t| self.voiced_at(*t, thr)) {
+            let end = (t + BIN_MS).min(hi);
+            match runs.last_mut() {
+                Some(r) if t < r.1 + min_gap_ms => r.1 = end,
+                _ => runs.push((t, end)),
+            }
+        }
+        runs.retain(|r| r.1 - r.0 >= 40);
+        runs
     }
 
     /// `[lo, hi)` 内接近说话音量的总时长：比常见底噪、呼吸声高得多，用来认出没被识别成文字的人声
@@ -290,7 +315,7 @@ impl EnergyEnvelope {
         let thr = self.threshold_near(ms);
         let mut t = ms;
         while t >= BIN_MS && ms - t < max_ms {
-            if self.db_at(t - BIN_MS) >= thr {
+            if self.voiced_at(t - BIN_MS, thr) {
                 break;
             }
             t -= BIN_MS;
@@ -303,7 +328,7 @@ impl EnergyEnvelope {
         let thr = self.threshold_near(ms);
         let mut t = ms;
         while t - ms < max_ms {
-            if self.db_at(t) >= thr {
+            if self.voiced_at(t, thr) {
                 break;
             }
             t += BIN_MS;
@@ -450,6 +475,20 @@ mod tests {
         let bounds = WordBounds::new(vec![(1000, 1200), (1200, 1400), (1400, 1700)]);
         let (_, end) = snap_span(&env, Some(&bounds), 1000, 1200);
         assert!(end <= 1200 + NEIGHBOR_SLACK_MS, "实际 {end}");
+    }
+
+    #[test]
+    fn spiky_room_noise_is_not_speech() {
+        // 人声 -18，环境声平均 -44、每 70ms 冒一次尖
+        let db: Vec<f32> = (0..600)
+            .map(|b| if (100..200).contains(&b) || (300..400).contains(&b) { -18.0 } else if b % 7 == 3 { -33.0 } else { -46.0 })
+            .collect();
+        let env = EnergyEnvelope::from_db(db);
+        assert!(!env.has_speech(2100, 2900));
+        assert!(env.has_speech(1980, 2000) && env.has_speech(3000, 3020));
+        assert_eq!(env.voiced_runs(500, 4500, 120), [(1000, 2000), (3000, 4000)]);
+        assert_eq!(env.silence_after(2000, 2000), 1000);
+        assert_eq!(env.silence_before(3000, 2000), 1000);
     }
 
     #[test]

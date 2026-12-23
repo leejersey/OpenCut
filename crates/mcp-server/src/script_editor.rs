@@ -550,6 +550,72 @@ pub fn apply_word_deletions(
     apply_timeline_script(doc, store, &md, Some(&built.track_id), false, true, 60, true, true)
 }
 
+/// 某个字在成片里能听到的位置：第几个片段、源上从哪到哪
+struct HeardWord {
+    clip: usize,
+    word: usize,
+    start_ms: u64,
+    end_ms: u64,
+}
+
+/// `heard_words` 的结果里属于第 `clip` 个片段的部分
+fn heard_in(heard: &[HeardWord], clip: usize) -> &[HeardWord] {
+    let from = heard.partition_point(|h| h.clip < clip);
+    &heard[from..from + heard[from..].partition_point(|h| h.clip == clip)]
+}
+
+/// 按播放顺序的片段源区间（`None` = 别的素材）→ 每个字能不能听到、算在哪个片段里。
+/// 一个字中间的静音被切掉后，声音会分在前后两个片段里：合起来判断还在不在，在的话只算进声音最多的那段，
+/// 既不漏字也不重字。
+fn heard_words(ranges: &[Option<(u64, u64)>], words: &[TranscriptWord], fps: f64) -> Vec<HeardWord> {
+    // 切点吸附允许越过相邻字的 ASR 边界（再加一帧取整）：只剩这点残留的字视为已被剪掉
+    let residue_ms = NEIGHBOR_SLACK_MS + (1000.0 / fps.max(1.0)).ceil() as u64;
+    let mut pieces: Vec<Vec<HeardWord>> = words.iter().map(|_| Vec::new()).collect();
+    for (clip, range) in ranges.iter().enumerate() {
+        let Some((lo, hi)) = *range else { continue };
+        for (word, w) in words.iter().enumerate() {
+            let (start_ms, end_ms) = (w.start_ms.max(lo), w.end_ms.min(hi));
+            if start_ms >= end_ms {
+                continue;
+            }
+            let (heard, len) = (end_ms - start_ms, w.end_ms - w.start_ms);
+            if heard <= residue_ms && heard * 5 < len * 4 {
+                continue;
+            }
+            pieces[word].push(HeardWord { clip, word, start_ms, end_ms });
+        }
+    }
+
+    let mut out: Vec<HeardWord> = Vec::new();
+    for (w, pieces) in words.iter().zip(pieces) {
+        let mut group: Vec<HeardWord> = Vec::new();
+        let mut settle = |group: &mut Vec<HeardWord>| {
+            let (Some(first), Some(last)) = (group.first(), group.last()) else {
+                return;
+            };
+            let heard: u64 = group.iter().map(|p| p.end_ms - p.start_ms).sum();
+            // 首尾都在，只是中间的静音被切掉
+            let whole = group.len() > 1 && first.start_ms == w.start_ms && last.end_ms == w.end_ms;
+            // 片尾起音已在片内的最后一个字
+            let starts_inside = last.start_ms == w.start_ms && last.end_ms < w.end_ms && heard >= 30;
+            if heard * 2 >= w.end_ms - w.start_ms || whole || starts_inside {
+                out.extend(group.drain(..).max_by_key(|p| p.end_ms - p.start_ms));
+            }
+            group.clear();
+        };
+        for p in pieces {
+            // 紧挨着往后播的才是同一次发音；同一句被放了两遍时各算各的
+            if group.last().is_some_and(|g| p.clip != g.clip + 1 || p.start_ms < g.end_ms) {
+                settle(&mut group);
+            }
+            group.push(p);
+        }
+        settle(&mut group);
+    }
+    out.sort_by_key(|h| (h.clip, h.word));
+    out
+}
+
 /// 把目标轨道上的所有活跃剪辑片段映射为按播放顺序排列的「脚本段落模型」
 pub fn build_timeline_script(
     doc: &ProjectDoc,
@@ -602,8 +668,15 @@ pub fn build_timeline_script(
 
     // 收集当前时间轴播放顺序下实际可听见的全部词
     let mut playable_words: Vec<ScriptWord> = Vec::new();
-    let residue_ms = NEIGHBOR_SLACK_MS + (1000.0 / fps).ceil() as u64;
-    for clip in &clips {
+    let mut heard_by_asset: HashMap<&str, Vec<HeardWord>> = HashMap::new();
+    for (aid, words) in &transcript_cache {
+        let ranges: Vec<Option<(u64, u64)>> = clips
+            .iter()
+            .map(|c| (c.source_asset_id.as_deref() == Some(aid.as_str())).then(|| clip_source_ms(c, fps)))
+            .collect();
+        heard_by_asset.insert(aid.as_str(), heard_words(&ranges, words, fps));
+    }
+    for (clip_idx, clip) in clips.iter().enumerate() {
         let Some(aid) = clip.source_asset_id.as_deref() else {
             continue;
         };
@@ -612,30 +685,11 @@ pub fn build_timeline_script(
         };
         let speed = SpeedMap::new(clip);
         let clip_src_start_ms = ((clip.src_in_frame as f64) / fps * 1000.0).round() as u64;
-        let clip_src_end_ms = (((clip.src_in_frame as f64)
-            + speed.src_offset(clip.duration_in_frames as f64))
-            / fps
-            * 1000.0)
-            .round() as u64;
 
-        for w in words {
-            if w.start_ms >= clip_src_end_ms || w.end_ms <= clip_src_start_ms {
-                continue;
-            }
-            let clamped_s = w.start_ms.max(clip_src_start_ms);
-            let clamped_e = w.end_ms.min(clip_src_end_ms);
-            let overlap_ms = clamped_e.saturating_sub(clamped_s);
-            let word_len_ms = w.end_ms.saturating_sub(w.start_ms).max(1);
-            // 防止 60ms 呼吸余量把刚删掉的邻词尾巴误判为存活，同时保留片尾起音已在片内的最后一个词
-            let starts_inside_near_end =
-                w.start_ms >= clip_src_start_ms && w.end_ms > clip_src_end_ms && overlap_ms >= 30;
-            if overlap_ms * 2 < word_len_ms && !starts_inside_near_end {
-                continue;
-            }
-            // 切点吸附允许越过相邻字的 ASR 边界（再加一帧取整）：很短的字只剩这点残留时，视为已被剪掉
-            if overlap_ms <= residue_ms && overlap_ms * 5 < word_len_ms * 4 {
-                continue;
-            }
+        let heard = heard_by_asset.get(aid).map(Vec::as_slice).unwrap_or_default();
+        for h in heard_in(heard, clip_idx) {
+            let w = &words[h.word];
+            let (clamped_s, clamped_e) = (h.start_ms, h.end_ms);
             let clamped_e = clamped_e.max(clamped_s + 20);
             let rel_s_frames =
                 speed.local_at(clamped_s.saturating_sub(clip_src_start_ms) as f64 / 1000.0 * fps).round() as i64;
@@ -715,11 +769,11 @@ pub fn build_timeline_script(
                 .unwrap_or(false);
             let char_count: usize = cur.iter().map(|x| x.text.chars().count()).sum();
 
+            // 标点跟着前面的字，不单独成段
+            let only_punct = split_leading_punct(&w.text).1.trim().is_empty();
             if !same_asset
-                || !same_clip
-                || effective_gap_ms >= 550
-                || prev_ends_sentence
-                || char_count >= 28
+                || (!only_punct
+                    && (!same_clip || effective_gap_ms >= 550 || prev_ends_sentence || char_count >= 28))
             {
                 flush_row(&mut rows, &mut cur, cur_pause_before_ms);
                 cur_pause_before_ms = effective_gap_ms;
@@ -1343,6 +1397,20 @@ fn has_unscripted_sound(snap: Option<&SnapSources>, asset_id: &str, lo: u64, hi:
         .is_some_and(|env| env.loud_ms(lo, hi) >= 300)
 }
 
+/// 成片里相邻两个字之间，有没有不属于任何台词的明显声音
+fn sound_between(snap: &SnapSources, prev: &ScriptWord, next: &ScriptWord, fps: f64) -> bool {
+    if prev.template_item.id == next.template_item.id {
+        return has_unscripted_sound(Some(snap), &prev.asset_id, prev.end_ms, next.start_ms);
+    }
+    // 中间还夹着没有台词的片段：压缩停顿时只有带声音的才会留下
+    if next.template_item.start_frame > prev.template_item.start_frame + prev.template_item.duration_in_frames {
+        return true;
+    }
+    let (tail_end, head_start) = (clip_source_ms(&prev.template_item, fps).1, clip_source_ms(&next.template_item, fps).0);
+    has_unscripted_sound(Some(snap), &prev.asset_id, prev.end_ms, tail_end)
+        || has_unscripted_sound(Some(snap), &next.asset_id, head_start, next.start_ms)
+}
+
 /// 根据保留词列表与目标最大停顿限制，将连续词合并为平滑的源素材时间区间并写入时间轴 + 同步 C1 字幕
 fn commit_word_sequence_to_timeline(
     tl: &mut Timeline,
@@ -1885,22 +1953,13 @@ pub(crate) fn rebuild_synced_captions(
             continue;
         };
         let words = flatten_response_words(&resp);
-        for seg in segs {
-            let (ks_ms, ke_ms) = (seg.start_ms, seg.end_ms);
-            let span_end = seg.frame_at(ke_ms, fps);
-            for w in &words {
-                if w.start_ms >= ke_ms || w.end_ms <= ks_ms {
-                    continue;
-                }
-                let s = w.start_ms.max(ks_ms);
-                let e = w.end_ms.min(ke_ms);
-                let overlap_ms = e.saturating_sub(s);
-                let word_len_ms = w.end_ms.saturating_sub(w.start_ms).max(1);
-                let starts_inside_near_end =
-                    w.start_ms >= ks_ms && w.end_ms > ke_ms && overlap_ms >= 30;
-                if overlap_ms * 2 < word_len_ms && !starts_inside_near_end {
-                    continue;
-                }
+        let ranges: Vec<Option<(u64, u64)>> = segs.iter().map(|seg| Some((seg.start_ms, seg.end_ms))).collect();
+        let heard = heard_words(&ranges, &words, fps);
+        for (seg_idx, seg) in segs.iter().enumerate() {
+            let span_end = seg.frame_at(seg.end_ms, fps);
+            for h in heard_in(&heard, seg_idx) {
+                let w = &words[h.word];
+                let (s, e) = (h.start_ms, h.end_ms);
                 let e = e.max(s + 30);
                 let f_s = seg.frame_at(s, fps);
                 let f_e = seg.frame_at(e, fps).max(f_s + 1);
@@ -2143,9 +2202,14 @@ pub fn apply_timeline_script(
     }
 
     if preview {
+        // 在副本上真剪一遍：时长要算上保留的停顿和切点吸附，光加台词时长会差很多
+        let applied = apply_timeline_script(
+            &mut doc.clone(), store, timeline_md, requested_track, false, sync_captions, cut_pad_ms, ripple_linked, snap_to_silence,
+        )?;
         return Ok(json!({
             "preview": true,
             "valid": true,
+            "estimatedNewDurationSec": applied["newDurationSec"],
             "trackId": canon.track_id,
             "originalDurationSec": canon.total_duration_sec,
             "keptWordCount": kept_units.len(),
@@ -2308,18 +2372,20 @@ pub fn apply_segment_plan(
     let removed_segments: Vec<usize> = (1..=max_sn).filter(|sn| !kept_set.contains(sn)).collect();
 
     let mut kept_units: Vec<(ScriptWord, Option<u64>)> = Vec::new();
-    let mut est_new_sec = 0.0_f64;
     for sn in &ordered_sns {
         if let Some(row) = row_by_sn.get(sn) {
-            est_new_sec += (row.end_sec - row.start_sec).max(0.0);
             for w in &row.words {
                 kept_units.push((w.clone(), None));
             }
         }
     }
-    let est_new_sec = (est_new_sec * 100.0).round() / 100.0;
 
     if preview {
+        // 在副本上真剪一遍：时长要算上保留的停顿和切点吸附，光加台词时长会差很多
+        let applied = apply_segment_plan(
+            &mut doc.clone(), store, requested_track, expected_stamp, keep_segments, drop_segments, false, sync_captions, cut_pad_ms,
+            ripple_linked, snap_to_silence,
+        )?;
         return Ok(json!({
             "preview": true,
             "mode": "segment_plan",
@@ -2329,8 +2395,8 @@ pub fn apply_segment_plan(
             "keptSegmentCount": ordered_sns.len(),
             "removedSegmentCount": removed_segments.len(),
             "originalDurationSec": canon.total_duration_sec,
-            "estimatedNewDurationSec": est_new_sec,
-            "estimatedSavedSec": ((canon.total_duration_sec - est_new_sec).max(0.0) * 100.0).round() / 100.0,
+            "estimatedNewDurationSec": applied["newDurationSec"],
+            "estimatedSavedSec": applied["savedSec"],
             "keptWordCount": kept_units.len(),
         }));
     }
@@ -2571,6 +2637,7 @@ pub fn clean_timeline_script(
     let mut kept_units: Vec<(ScriptWord, Option<u64>)> = Vec::new();
     let mut removed_fillers: Vec<String> = Vec::new();
     let mut compressed_pauses: usize = 0;
+    let mut after_filler = false;
 
     // 上一个保留下来的字（跨行）：停顿 = 本字开始 - 上一保留字结束；类型由上一字的标点 / 是否换段决定
     let mut prev_kept: Option<(ScriptWord, bool)> = None;
@@ -2578,6 +2645,11 @@ pub fn clean_timeline_script(
         for (idx, w) in row.words.iter().enumerate() {
             if do_fillers && is_fixed_filler(&w.text) {
                 removed_fillers.push(w.text.clone());
+                after_filler = true;
+                continue;
+            }
+            // 「呃，」整个去掉，不留下孤零零的逗号
+            if std::mem::take(&mut after_filler) && matches!(w.text.trim(), "，" | "," | "、") {
                 continue;
             }
             let pause_target = match (pause_rule, prev_kept.as_ref()) {
@@ -3123,25 +3195,28 @@ pub fn validate_active_timeline(doc: &ProjectDoc, tl: &Timeline, store: &Project
     }
 
     // 4. 检查残留超长气口（> 1.1s）：先查 ASR 词间停顿，再查真实音频波形内部藏着的死寂静音（防 Whisper 吞静音漏检）
+    let snap_sources = snap_sources_for(doc);
     let mut reported_pause_secs: Vec<f64> = Vec::new();
     if let Ok(script) = build_timeline_script(doc, tl, store, None, true) {
-        for row in &script.rows {
+        for (k, row) in script.rows.iter().enumerate() {
             if row.pause_before_ms >= 1100 {
                 reported_pause_secs.push(row.start_sec);
+                let prev = k.checked_sub(1).and_then(|p| script.rows[p].words.last());
+                let noisy = prev.zip(row.words.first()).is_some_and(|(p, n)| sound_between(&snap_sources, p, n, fps));
+                let what = if noisy {
+                    "没有识别出文字，但有明显的声音（插话、笑声等），clean_script 会保留它；确认不需要时手动剪掉"
+                } else {
+                    "较长停顿，如追求紧凑节奏可用 clean_script 压缩"
+                };
                 issues.push(json!({
                     "severity": "info",
-                    "code": "LONG_PAUSE_REMAINING",
+                    "code": if noisy { "UNSCRIPTED_SOUND" } else { "LONG_PAUSE_REMAINING" },
                     "sec": row.start_sec,
-                    "finding": format!(
-                        "在 {:.2}s 处存在 {:.2}s 较长停顿，如追求紧凑节奏可用 clean_script 压缩",
-                        row.start_sec,
-                        row.pause_before_ms as f64 / 1000.0
-                    ),
+                    "finding": format!("在 {:.2}s 之前的 {:.2}s {what}", row.start_sec, row.pause_before_ms as f64 / 1000.0),
                 }));
             }
         }
     }
-    let snap_sources = snap_sources_for(doc);
     for clip in tl
         .items
         .iter()
@@ -3312,6 +3387,27 @@ mod tests {
     }
 
     #[test]
+    fn a_word_split_by_a_removed_pause_is_counted_once() {
+        let words: Vec<TranscriptWord> = [("的", 0, 200), ("真", 200, 1300), ("花", 1300, 1500), ("呃", 1500, 1700)]
+            .iter()
+            .map(|w| TranscriptWord { text: w.0.into(), start_ms: w.1, end_ms: w.2 })
+            .collect();
+        let run = |ranges: &[(u64, u64)]| -> Vec<(usize, String)> {
+            let ranges: Vec<_> = ranges.iter().map(|r| Some(*r)).collect();
+            heard_words(&ranges, &words, 30.0).iter().map(|h| (h.clip, words[h.word].text.clone())).collect()
+        };
+        let list = |v: &[(usize, &str)]| v.iter().map(|(c, t)| (*c, t.to_string())).collect::<Vec<_>>();
+        // 「真」中间的静音被切掉：两边各有一截，只算声音多的那边
+        assert_eq!(run(&[(0, 500), (800, 1500)]), list(&[(0, "的"), (1, "真"), (1, "花")]));
+        // 两截加起来不到一半，但首尾都在：字还在
+        assert_eq!(run(&[(0, 400), (1000, 1500)]), list(&[(0, "的"), (1, "真"), (1, "花")]));
+        // 删掉的短字两侧只剩余量：不算
+        assert_eq!(run(&[(0, 1560), (1640, 1900)]), list(&[(0, "的"), (0, "真"), (0, "花")]));
+        // 同一句放两遍：各算一次
+        assert_eq!(run(&[(200, 1300), (200, 1300)]), list(&[(0, "真"), (1, "真")]));
+    }
+
+    #[test]
     fn read_clean_apply_find_and_validate_script_pipeline() {
         let (mut doc, store) = seed_demo_project_and_store();
 
@@ -3357,6 +3453,7 @@ mod tests {
         let apply_res =
             apply_timeline_script(&mut doc, &store, &edited_md, None, false, true, 60, true, true).unwrap();
         assert_eq!(apply_res["applied"], true);
+        assert_eq!(preview_res["estimatedNewDurationSec"], apply_res["newDurationSec"], "预计时长要与实际一致");
         assert!(apply_res["syncedCaptionCount"].as_u64().unwrap() >= 2);
 
         // 4. find_transcript 核实口误已消失，正文仍可精准定位
@@ -4502,7 +4599,7 @@ mod tests {
             Some(&built.stamp),
             Some(&["s4".into(), "s2..s3".into()]),
             Some(&["s3".into()]),
-            true,
+            true, // preview
             true,
             60,
             true,
@@ -4532,6 +4629,7 @@ mod tests {
         assert_eq!(applied["applied"], true);
         assert_eq!(applied["keptSegmentCount"], 2);
         assert_eq!(applied["removedSegmentCount"], 2);
+        assert_eq!(prev["estimatedNewDurationSec"], applied["newDurationSec"], "预计时长要与实际一致");
 
         let after = build_timeline_script(&doc, &doc.timelines[0], &store, None, false).unwrap();
         assert_eq!(after.rows.len(), 2);
