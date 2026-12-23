@@ -61,7 +61,7 @@ pub fn tool_definitions() -> Value {
         },
         {
             "name": "read_project",
-            "description": "读取当前目标工程的完整素材池、时间轴列表与片段状态。",
+            "description": "读取当前目标工程概况：素材池（ID、名称、时长、尺寸）与时间轴列表（画布、帧率、时长、各轨片段数）。片段明细用 read_timeline，台词用 read_script，字幕用 read_captions。",
             "inputSchema": { "type": "object", "properties": {} },
             "annotations": { "readOnlyHint": true, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false }
         },
@@ -295,7 +295,7 @@ pub fn tool_definitions() -> Value {
                 "properties": {
                     "track": { "type": "string", "description": "可选轨道 ID，默认自动选择主口播轨" },
                     "only": { "type": "string", "description": "可选 \"fillers\" | \"silence\" | \"fillers,silence\"，默认 \"fillers,silence\"" },
-                    "silence": { "type": "string", "description": "停顿压缩规则。推荐分档：\"compress:300\"（句内约 150~240ms、短语间 240~390ms、句间 390~690ms）、\"range:300-800\"（基准 300，句间上限 800）；\"max:400\" 为统一封顶（所有停顿一样长，节奏机械，仅在用户要求极致紧凑时使用）" },
+                    "silence": { "type": "string", "description": "停顿压缩规则。推荐分档：\"compress:300\"（句内约 150~240ms、短语间 240~390ms、句间 390~510ms）、\"range:300-800\"（基准 300，句间上限 800）；\"max:400\" 为统一封顶（所有停顿一样长，节奏机械，仅在用户要求极致紧凑时使用）" },
                     "maxPauseSeconds": { "type": "number", "description": "统一封顶的最大停顿秒数（所有停顿压成一样长，节奏机械；一般优先用 silence 分档规则）" },
                     "removeFillers": { "type": "boolean", "description": "是否删除固定无意义口癖词，默认随 only 决定" },
                     "cutPadMs": { "type": "integer", "description": "切口呼吸余量（毫秒，0~200），默认 60" },
@@ -375,6 +375,14 @@ pub fn tool_definitions() -> Value {
             "inputSchema": { "type": "object", "properties": {} }
         },
         {
+            "name": "undo_edit",
+            "description": "撤销自己最近的修改，时间轴回到改之前的样子（剪错、效果变差时用它，不要逐个删片段再重剪）。只能撤销自己的修改；期间工程被用户或别处改过会拒绝。撤销后片段编号以重新读取的为准。",
+            "inputSchema": {
+                "type": "object",
+                "properties": { "steps": { "type": "integer", "description": "撤销几步（每次成功的修改算一步），默认 1，最多 20" } }
+            }
+        },
+        {
             "name": "discard_edit_session",
             "description": "放弃当前草稿，真实工程保持不变。",
             "inputSchema": { "type": "object", "properties": {} }
@@ -386,7 +394,7 @@ pub fn tool_definitions() -> Value {
                 "type": "object",
                 "properties": {
                     "preset": { "type": "string" },
-                    "fontScale": { "type": "number", "description": "字号占画面高度比例，0.03~0.1，默认 0.058" },
+                    "fontScale": { "type": "number", "description": "字号占画面高度比例，0.03~0.1；默认横屏 0.058、竖屏 0.041" },
                     "positionY": { "type": "number", "description": "字幕块垂直中心 0(顶)~1(底)，默认 0.86" },
                     "color": { "type": "string", "description": "文字颜色 #RRGGBB" },
                     "strokeColor": { "type": "string", "description": "描边颜色 #RRGGBB" },
@@ -514,7 +522,7 @@ pub fn tool_definitions() -> Value {
         },
         {
             "name": "refine_cuts",
-            "description": "修复已剪好的口播轨切点：不改变剪辑内容，按源音频能量把每个切点吸附到真实静音，补回被吞掉的字尾/字头（解决切点处声音卡顿、吞字），并联动其他轨道、重建字幕。粗剪后若听到衔接处卡顿/吞字可调用。",
+            "description": "修复已剪好的口播轨切点：不改变剪辑内容，只把切在发音里的切点挪到真实静音，补回被吞掉的字尾/字头，并联动其他轨道、重建字幕。干净的切点不动，一次就修完，重复调用不会有新变化。validate_timeline 报 CUT_IN_SPEECH 时调用。",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -801,6 +809,7 @@ fn save_and_notify(state: &McpServerState, mut doc: ProjectDoc, expected_rev: u6
     if crate::edit_session::update_doc(&project_id, &owner, doc.clone(), &tool)? {
         // 草稿不落盘，只通知界面刷新草稿审阅卡片
         let _ = state.change_tx.send(format!("draft:{project_id}"));
+        remember_undo(&project_id, &owner, &tool, before, &doc);
         return Ok(doc);
     }
     // 工具（Agent / 逐字稿剪辑等）改工程前先存一个版本，20 秒内的连续修改只存一次
@@ -810,6 +819,7 @@ fn save_and_notify(state: &McpServerState, mut doc: ProjectDoc, expected_rev: u6
         .save_project(doc, Some(expected_rev))
         .map_err(|e| e.to_string())?;
     let _ = state.change_tx.send(saved.id.clone());
+    remember_undo(&project_id, &owner, &tool, before, &saved);
     Ok(saved)
 }
 
@@ -823,6 +833,120 @@ fn record_touched(before: Option<&ProjectDoc>, doc: &ProjectDoc, tool: &str) {
         return;
     };
     crate::inspect::record_changes(&doc.id, crate::inspect::diff_touched(old, new, tool));
+}
+
+/// 每个工程最近的工具修改（改之前的样子），供 undo_edit 逐步撤销
+struct UndoStep {
+    owner: String,
+    tool: String,
+    before: ProjectDoc,
+    after: ProjectDoc,
+}
+
+const UNDO_STEPS: usize = 20;
+
+fn undo_steps() -> &'static std::sync::Mutex<std::collections::HashMap<String, Vec<UndoStep>>> {
+    static MAP: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<String, Vec<UndoStep>>>> = std::sync::OnceLock::new();
+    MAP.get_or_init(Default::default)
+}
+
+/// 内容是否相同（不看版本号、更新时间和选中状态）
+fn same_content(a: &ProjectDoc, b: &ProjectDoc) -> bool {
+    let strip = |d: &ProjectDoc| {
+        let mut tls = d.timelines.clone();
+        for t in &mut tls {
+            t.selected_id = None;
+            t.selected_ids.clear();
+        }
+        tls
+    };
+    a.active_timeline_id == b.active_timeline_id && a.assets == b.assets && strip(a) == strip(b)
+}
+
+fn remember_undo(project_id: &str, owner: &str, tool: &str, before: Option<ProjectDoc>, after: &ProjectDoc) {
+    let (Some(before), Ok(mut map)) = (before, undo_steps().lock()) else { return };
+    if same_content(&before, after) {
+        return;
+    }
+    let steps = map.entry(project_id.to_string()).or_default();
+    steps.push(UndoStep { owner: owner.into(), tool: tool.into(), before, after: after.clone() });
+    if steps.len() > UNDO_STEPS {
+        steps.remove(0);
+    }
+}
+
+/// 撤销自己最近的几次修改：直接回到改之前的样子。期间工程被别处改过时拒绝，免得盖掉用户的修改
+fn undo_edits(state: &McpServerState, count: usize) -> Result<Value, String> {
+    let doc = load_target_doc(state)?;
+    let (project_id, owner) = (doc.id.clone(), state.caller.owner());
+    let mut map = undo_steps().lock().map_err(|_| "撤销记录锁异常".to_string())?;
+    let steps = map.entry(project_id.clone()).or_default();
+    let mut target = doc.clone();
+    let mut undone: Vec<String> = Vec::new();
+    while undone.len() < count {
+        let Some(step) = steps.get(steps.len().wrapping_sub(1 + undone.len())) else { break };
+        if step.owner != owner || !same_content(&step.after, &target) {
+            break;
+        }
+        undone.push(step.tool.clone());
+        target = step.before.clone();
+    }
+    if undone.is_empty() {
+        return Err("没有可以撤销的修改：本轮还没改过，或之后工程已在别处被修改".into());
+    }
+    target.revision = doc.revision;
+    let saved = if crate::edit_session::update_doc(&project_id, &owner, target.clone(), "undo_edit")? {
+        let _ = state.change_tx.send(format!("draft:{project_id}"));
+        target
+    } else {
+        let _ = state.store.create_snapshot(&project_id, "tool", Some("undo_edit"), 20);
+        let saved = state.store.save_project(target, Some(doc.revision)).map_err(|e| e.to_string())?;
+        let _ = state.change_tx.send(saved.id.clone());
+        saved
+    };
+    steps.truncate(steps.len() - undone.len());
+    record_touched(Some(&doc), &saved, "undo_edit");
+    Ok(json!({
+        "undone": undone,
+        "remainingUndoSteps": steps.iter().rev().take_while(|s| s.owner == owner).count(),
+        "projectRevision": saved.revision,
+        "note": "时间轴已回到修改前，片段和字幕编号以重新读取的为准",
+    }))
+}
+
+/// 工程概况：不含逐个片段（长工程有几百个，全部返回会占掉大量上下文）
+fn project_overview(doc: &ProjectDoc) -> Value {
+    let timelines: Vec<Value> = doc
+        .timelines
+        .iter()
+        .map(|t| {
+            let mut per_track: std::collections::BTreeMap<&str, usize> = Default::default();
+            for i in &t.items {
+                *per_track.entry(i.track_id.as_str()).or_default() += 1;
+            }
+            let end = t.items.iter().map(|i| i.start_frame + i.duration_in_frames).max().unwrap_or(0);
+            json!({
+                "id": t.id,
+                "name": t.name,
+                "active": t.id == doc.active_timeline_id,
+                "isCompound": t.is_compound,
+                "width": t.width,
+                "height": t.height,
+                "fps": t.fps,
+                "durationInFrames": end,
+                "trackOrder": t.track_order,
+                "itemsPerTrack": per_track,
+            })
+        })
+        .collect();
+    json!({
+        "id": doc.id,
+        "name": doc.name,
+        "revision": doc.revision,
+        "activeTimelineId": doc.active_timeline_id,
+        "assets": doc.assets,
+        "timelines": timelines,
+    })
 }
 
 fn text_result(val: Value) -> Value {
@@ -1244,7 +1368,7 @@ fn dispatch_tool(state: &McpServerState, name: &str, args: &Value) -> Result<Val
 
         "read_project" => {
             let doc = load_target_doc(state)?;
-            Ok(text_result(serde_json::to_value(doc).map_err(|e| e.to_string())?))
+            Ok(text_result(project_overview(&doc)))
         }
 
         "read_timeline" => {
@@ -1320,12 +1444,25 @@ fn dispatch_tool(state: &McpServerState, name: &str, args: &Value) -> Result<Val
                 .and_then(|id| doc.assets.iter().find(|a| a.id == id))
                 .and_then(|a| a.duration_sec)
                 .filter(|d| *d > 0.0);
+            let source_size = args["sourceAssetId"]
+                .as_str()
+                .and_then(|id| doc.assets.iter().find(|a| a.id == id))
+                .and_then(|a| a.width.zip(a.height));
             let active_id = doc.active_timeline_id.clone();
             let tl = doc
                 .timelines
                 .iter_mut()
                 .find(|t| t.id == active_id)
                 .ok_or_else(|| "未找到活跃时间轴".to_string())?;
+            // 第一个画面决定横竖：竖屏素材放进横屏画布会两侧黑边、字幕伸到黑边里（与界面手动添加一致）
+            let visual = |k: ClipKind| matches!(k, ClipKind::Video | ClipKind::Image);
+            if let Some((w, h)) = source_size.filter(|_| visual(kind) && !tl.items.iter().any(|i| visual(i.kind))) {
+                if (w > h && tl.width < tl.height) || (w < h && tl.width > tl.height) {
+                    let was_portrait = tl.height > tl.width;
+                    std::mem::swap(&mut tl.width, &mut tl.height);
+                    tl.caption_style.follow_orientation(was_portrait, !was_portrait);
+                }
+            }
 
             // 不写时长时与界面手动添加一致：音视频放整段，图片 5 秒，文字 3 秒
             let default_sec = match kind {
@@ -2429,9 +2566,10 @@ fn dispatch_tool(state: &McpServerState, name: &str, args: &Value) -> Result<Val
                     }
                 }
             }
+            tl.caption_style.follow_orientation(active.height > active.width, ch > cw);
             let caption_changed = aspect == "9:16" && tl.caption_style.preset == "boxed";
             if caption_changed {
-                tl.caption_style = opencut_core::caption_preset("big-center").unwrap_or_default();
+                tl.caption_style = opencut_core::caption_preset_for("big-center", true).unwrap_or_default();
             }
             let in_place = args["inPlace"].as_bool().unwrap_or(false);
             if in_place {
@@ -2495,6 +2633,8 @@ fn dispatch_tool(state: &McpServerState, name: &str, args: &Value) -> Result<Val
             Ok(text_result(json!({ "committed": true, "projectRevision": saved.revision })))
         }
 
+        "undo_edit" => Ok(text_result(undo_edits(state, args["steps"].as_u64().unwrap_or(1).clamp(1, UNDO_STEPS as u64) as usize)?)),
+
         "discard_edit_session" => {
             let id = state.target_project_id()?;
             crate::edit_session::own(&id, &state.caller.owner())?;
@@ -2513,7 +2653,7 @@ fn dispatch_tool(state: &McpServerState, name: &str, args: &Value) -> Result<Val
                 .find(|t| t.id == active_id)
                 .ok_or_else(|| "未找到活跃时间轴".to_string())?;
             let mut style = match args["preset"].as_str() {
-                Some(p) => opencut_core::caption_preset(p).ok_or_else(|| {
+                Some(p) => opencut_core::caption_preset_for(p, tl.height > tl.width).ok_or_else(|| {
                     format!("不支持的字幕预设 {p}，可选: {}", opencut_core::CAPTION_PRESETS.join(" / "))
                 })?,
                 None => tl.caption_style.clone(),

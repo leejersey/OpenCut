@@ -30,7 +30,7 @@
 | **GPU 合成与导出** | Rust `wgpu` (Metal) + `cosmic-text` + FFmpeg | 多轨 2D 仿射变换、调色、`.cube` 3D LUT、双输入转场、跨平台统一黑体字重映射字幕光栅化与硬编 MP4 原子校验导出 |
 | **音频混音** | `opencut-audio-engine` (48kHz / f32 / Stereo) | 多轨混音、淡入淡出包络、跳剪等功率交叉淡化、自动闪避、EBU R128 响度标准化、WSOLA 保调变速 |
 | **ASR 语音识别** | macOS 原生 Apple `SpeechAnalyzer` (ANE) / Windows `whisper.cpp` / 云端 OpenAI 兼容 API | **macOS 26+** 默认走系统内置神经网络引擎离线识别（~20x 实时速、零下载零体积、经 FFmpeg 兼容 `.mkv`/`.webm` 等全格式）；**Windows** 保留本地 Whisper 与一键模型下载；全平台支持硅基流动 / Groq / OpenAI 云端转写 |
-| **AI Agent & MCP** | 内置 Agent（Anthropic / OpenAI 兼容 API Key）+ 内嵌 `axum` MCP Server + Codex / Antigravity (`agy`) | Streamable HTTP (`5199` + Bearer Token)、51 个剪辑/视觉/ASR 工具、实时步骤面板、完整故事精剪工作流、草稿审批与 `⌘Z` 撤回 |
+| **AI Agent & MCP** | 内置 Agent（Anthropic / OpenAI 兼容 API Key）+ 内嵌 `axum` MCP Server + Codex / Antigravity (`agy`) | Streamable HTTP (`5199` + Bearer Token)、52 个剪辑/视觉/ASR 工具、实时步骤面板、完整故事精剪工作流、草稿审批与 `⌘Z` 撤回 |
 | **工程存储与安全** | `rusqlite` (SQLite bundled + WAL + CAS 乐观锁) | 多工程单一事实源、自动保存、历史版本快照、30 天工程回收站、ASR 逐字稿与配置持久化 |
 
 ---
@@ -99,7 +99,7 @@
 ### 4. AI 导演式剪辑、质量自查与包装
 - **双模式口播剪辑（技能按场景分工）**：
   - **完整故事精剪（`content-edit-guide`，适合直播连麦 / 访谈 / 长口播）**：AI 先通过 `read_script({ includeTimecodes: true })` 从头到尾通读全文，**坚持保完整故事线（起承转合不割裂、绝不剪成局部高光碎片）的减法原则**，先输出覆盖 `00:00` 到结尾的《完整故事脉络 + 冗余删减方案》并算出预计时长，**等你确认或微调后再动手**；确认后用 `apply_script` 轻量段落级大剪（`dropSegments` 减法剔除冗余 / `keepSegments` 顺序保留或金句前置，无需全文回写 `timelineMd`），再接 `clean_script` 清气口与真实波形空白；
-  - **保真去气口粗剪（`talking-head-guide`，适合有稿精录口播）**：分档压缩停顿（保留句内短、句间长的自然节奏）、切点吸附真实静音不吞字、跳剪等功率交叉淡化、删词不回流、字幕跟随重建；`refine_cuts` 一键修复已剪切点。
+  - **保真去气口粗剪（`talking-head-guide`，适合有稿精录口播）**：分档压缩停顿（保留句内短、句间长的自然节奏）、切点吸附真实静音不吞字、跳剪等功率交叉淡化、删词不回流、字幕跟随重建；`refine_cuts` 一次修好切在发音里的切点（干净的切点不动）；找不到真实静音的停顿不硬切。剪错了 AI 用 `undo_edit` 退回再改；定稿后通读字幕改正同音错字，拿不准的列出来请你确认。
 - **改完必自查（确定性规则 + 视觉抽检）**：`validate_timeline` 扫描结构/画面/声音（吞字 `CUT_IN_SPEECH`、连读 `CUT_IN_CONNECTED_SPEECH`、粘连、片段内真实死寂空白 `LONG_SILENCE_IN_CLIP`、混音爆音），机械问题由 `fix_timeline_issues` 一键修平，切点与改动处经 `view_timeline_frames` 拼图验收。
 - **包装**：5 种转场 + 逐片段 `.cube` LUT；关键帧 + 推拉缩放预设 + 跳剪自动推近；字幕样式预设 + 自动避开人脸；自动闪避 / EBU R128 响度标准化 / 背景音乐铺设；横屏转竖屏（裁切窗口跟随人脸）。
 - **说话人识别与高光**：本地 MFCC 聚类区分说话人；按强调词、问句、信息密度、语气能量等可解释打分挑选高光片段，一键生成高光时间轴。
@@ -112,14 +112,14 @@
   - Codex 运行在只读沙箱中且**仅自动放行 OpenCut 本地 MCP 工具**，隔离用户全局无关 MCP 与代码仓扫描；
   - **工程安全护栏**：Agent 执行轮次绑定发起时的目标工程（切换工程不串写）、全链路锁定轨道保护、切工程与退出前自动刷盘；
   - 面板实时展示工具调用步骤、阶段思考摘要与单步耗时（完成后自动折叠），执行中可随时 **■ 停止**；外部 AI 改动通过 `project-updated` 实时同步并**自动压入 `⌘Z` 撤销栈**。
-- **内嵌 `axum` MCP Server（51 个工具）**：
+- **内嵌 `axum` MCP Server（52 个工具）**：
   - 端口亲和 `5199` + `0600` Bearer Token 鉴权，同步提供 `occ mcp` stdio ↔ HTTP 桥接。
 
 | 分类 | MCP 工具 |
 | :--- | :--- |
 | 工程与状态 | `opencut_status`、`list_projects`、`create_project`、`target_project`、`read_project`、`read_timeline` |
 | 媒体与剪辑 | `import_local_media`、`add_clip`、`split_clip`、`update_clip`、`remove_clip`、`ripple_delete_clip`、`add_marker` |
-| ASR 与逐字稿剪辑 | `transcribe_asset_local`、`read_transcript`、`apply_transcript_cuts`、`read_script`、`apply_script`、`clean_script`、`find_transcript`、`refine_cuts` |
+| ASR 与逐字稿剪辑 | `transcribe_asset_local`、`read_transcript`、`apply_transcript_cuts`、`read_script`、`apply_script`、`clean_script`、`find_transcript`、`refine_cuts`、`undo_edit` |
 | 字幕 | `read_captions`、`edit_captions`、`set_caption_style`、`auto_place_captions` |
 | 包装与声音 | `set_transition`、`apply_zoom`、`reframe_timeline`、`normalize_loudness`、`add_background_music`、`set_track_ducking` |
 | 画面创意 | `set_speed`（匀速 / 8 种曲线变速 / 自定义曲线，自动顺延）、`set_keyframes`（位移 / 缩放 / 旋转 / 透明度 / 调色 / 音量动画）、`freeze_frame`、`reverse_clip`、`pack_compound` / `unpack_compound`；`update_clip` 支持四边裁剪 |

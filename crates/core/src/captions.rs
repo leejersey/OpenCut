@@ -95,6 +95,30 @@ pub fn caption_preset(name: &str) -> Option<CaptionStyle> {
     })
 }
 
+/// 竖屏画布更窄：同样按画面高度取字号会把一句话折成三行，字号按比例收小
+const PORTRAIT_FONT_RATIO: f32 = 0.7;
+
+/// 按画布横竖取预设
+pub fn caption_preset_for(name: &str, portrait: bool) -> Option<CaptionStyle> {
+    let mut style = caption_preset(name)?;
+    if portrait {
+        style.font_scale *= PORTRAIT_FONT_RATIO;
+    }
+    Some(style)
+}
+
+impl CaptionStyle {
+    /// 画布横竖变化时换成对应的默认字号；手动改过的字号不动
+    pub fn follow_orientation(&mut self, was_portrait: bool, portrait: bool) {
+        let size = |p: bool| caption_preset_for(&self.preset, p).map(|s| s.font_scale);
+        if let (Some(old), Some(new)) = (size(was_portrait), size(portrait)) {
+            if (self.font_scale - old).abs() < 0.0005 {
+                self.font_scale = new;
+            }
+        }
+    }
+}
+
 /// 解析 #RRGGBB / #RRGGBBAA，失败返回 None
 pub fn parse_hex_color(s: &str) -> Option<[u8; 4]> {
     let h = s.trim().trim_start_matches('#');
@@ -109,6 +133,18 @@ pub fn parse_hex_color(s: &str) -> Option<[u8; 4]> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn default_font_size_follows_the_canvas_orientation() {
+        let mut style = CaptionStyle::default();
+        style.follow_orientation(false, true);
+        assert_eq!(style, caption_preset_for("boxed", true).unwrap());
+        style.follow_orientation(true, false);
+        assert!((style.font_scale - 0.058).abs() < 1e-6);
+        style.font_scale = 0.05;
+        style.follow_orientation(false, true);
+        assert_eq!(style.font_scale, 0.05, "手动改过的字号不动");
+    }
 
     #[test]
     fn presets_and_colors() {

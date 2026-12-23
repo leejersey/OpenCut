@@ -9,7 +9,7 @@ import {
   type TransitionItem,
   type CaptionStyle,
 } from "./types.ts";
-import { captionPreset, captionStyleOf } from "./captions.ts";
+import { captionPresetFor, captionStyleOf, followOrientation } from "./captions.ts";
 import { magnetize } from "./magnetic.ts";
 import { relinkedAsset } from "./relink.ts";
 import { packCompound, unpackCompound } from "./compound.ts";
@@ -196,6 +196,19 @@ function updateActiveTimeline(doc: ProjectDoc, updater: (tl: Timeline) => Timeli
   };
 }
 
+/** 第一个画面决定横竖：竖屏素材放进横屏画布会两侧黑边、字幕伸到黑边里 */
+function fitCanvasToFirstClip(doc: ProjectDoc, tl: Timeline, item: TimelineItem): Timeline {
+  const isVisual = (kind: TimelineItem["kind"]) => kind === "video" || kind === "image";
+  if (!isVisual(item.kind) || tl.items.some((i) => isVisual(i.kind))) return tl;
+  const asset = doc.assets.find((a) => a.id === item.sourceAssetId);
+  if (!asset?.width || !asset.height) return tl;
+  const mismatch =
+    (asset.width > asset.height && tl.width < tl.height) || (asset.width < asset.height && tl.width > tl.height);
+  if (!mismatch) return tl;
+  const wasPortrait = tl.height > tl.width;
+  return { ...tl, width: tl.height, height: tl.width, captionStyle: followOrientation(captionStyleOf(tl), wasPortrait, !wasPortrait) };
+}
+
 function nextTrackId(tl: Timeline, kind: TrackKind): string {
   const prefix = kind === "video" ? "V" : kind === "audio" ? "A" : "C";
   let n = 1;
@@ -357,7 +370,7 @@ function reduceAction(doc: ProjectDoc, action: AtomicAction): ProjectDoc {
           return tl;
         }
         return {
-          ...tl,
+          ...fitCanvasToFirstClip(doc, tl, action.item),
           items: [...tl.items, action.item],
           selectedId: action.item.id,
           selectedIds: [action.item.id],
@@ -383,7 +396,7 @@ function reduceAction(doc: ProjectDoc, action: AtomicAction): ProjectDoc {
           startFrame: Math.max(0, Math.round(action.item.startFrame)),
         };
         return {
-          ...tl,
+          ...fitCanvasToFirstClip(doc, tl, placed),
           trackOrder,
           tracks: { ...tl.tracks, [id]: flags },
           items: [...tl.items, placed],
@@ -544,7 +557,7 @@ function reduceAction(doc: ProjectDoc, action: AtomicAction): ProjectDoc {
 
     case "captionStyle.set":
       return updateActiveTimeline(doc, (tl) => {
-        const base = action.preset ? captionPreset(action.preset) : captionStyleOf(tl);
+        const base = action.preset ? captionPresetFor(action.preset, tl.height > tl.width) : captionStyleOf(tl);
         return { ...tl, captionStyle: { ...base, ...(action.patch ?? {}) } };
       });
 

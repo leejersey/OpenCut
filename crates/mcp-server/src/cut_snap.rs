@@ -249,33 +249,6 @@ impl EnergyEnvelope {
         best.0
     }
 
-    /// `ms` 之后 `max_ms` 内是否存在可下刀的持续静音
-    pub fn quiet_after(&self, ms: u64, max_ms: u64) -> bool {
-        let thr = self.threshold_near(ms);
-        let mut t = ms;
-        while t <= ms + max_ms {
-            if self.quiet_run_from(t, thr) {
-                return true;
-            }
-            t += BIN_MS;
-        }
-        false
-    }
-
-    /// `ms` 之前 `max_ms` 内是否存在可下刀的持续静音
-    pub fn quiet_before(&self, ms: u64, max_ms: u64) -> bool {
-        let thr = self.threshold_near(ms);
-        let lo = ms.saturating_sub(max_ms).max(QUIET_RUN_MS);
-        let mut t = ms;
-        while t >= lo {
-            if self.quiet_run_from(t - QUIET_RUN_MS, thr) {
-                return true;
-            }
-            t -= BIN_MS;
-        }
-        false
-    }
-
     /// `[lo, hi)` 内是否有发音
     pub fn has_speech(&self, lo: u64, hi: u64) -> bool {
         let thr = self.threshold_near(lo);
@@ -392,6 +365,21 @@ impl WordBounds {
         self.words.get(idx).map(|w| w.0)
     }
 
+    /// 大部分落在 `ms` 之后的第一个字的开始时间：切点已经越过它的开头一点点时仍然算在外面
+    fn next_outside(&self, ms: u64) -> Option<u64> {
+        self.words.iter().filter(|w| (w.0 + w.1) / 2 >= ms).map(|w| w.0).min()
+    }
+
+    /// 大部分落在 `ms` 之前的最后一个字的结束时间
+    fn prev_outside(&self, ms: u64) -> Option<u64> {
+        self.words.iter().filter(|w| (w.0 + w.1) / 2 < ms).map(|w| w.1).max()
+    }
+
+    /// `[lo, hi)` 之间有没有字（按中点算）
+    fn any_between(&self, lo: u64, hi: u64) -> bool {
+        self.words.iter().any(|w| (lo..hi).contains(&((w.0 + w.1) / 2)))
+    }
+
     /// `end_ms` 之后（含紧接着）的下一个字的开始时间（+容差），作为结尾搜索上限。
     /// 不少识别结果里相邻字首尾相连，紧接着的字也必须算，否则会越过它把删掉的字带回来
     pub fn next_start_after(&self, end_ms: u64) -> Option<u64> {
@@ -420,6 +408,60 @@ pub fn snap_span(env: &EnergyEnvelope, bounds: Option<&WordBounds>, start_ms: u6
     let new_end = env.snap_end(end_ms, hi).max(end_ms);
     let new_start = env.snap_start(start_ms, lo).min(start_ms);
     (new_start, new_end)
+}
+
+/// 切点一侧所在的素材：声音包络与逐字稿里的字
+#[derive(Clone, Copy)]
+pub struct CutSide<'a> {
+    pub env: &'a EnergyEnvelope,
+    pub bounds: Option<&'a WordBounds>,
+}
+
+impl CutSide<'_> {
+    /// 在 `ms` 结束时，字尾是否被截断
+    pub fn tail_cut(&self, ms: u64) -> bool {
+        self.env.has_speech(ms.saturating_sub(20), ms)
+    }
+
+    /// 从 `ms` 开始时，字头是否被截断
+    pub fn head_cut(&self, ms: u64) -> bool {
+        self.env.has_speech(ms, ms + 20)
+    }
+}
+
+/// 把切在发音里的切点挪到静音处：前段结尾只往后、后段开头只往前，本来干净的一侧不动。
+/// 参数与返回值都是源帧号；挪不到静音处的一侧保持原样。
+/// 两侧来自同一素材、中间没有被删的字时，找不到静音就不切（返回首尾相接的位置）
+pub fn settle_cut(a: CutSide, end_f: i64, b: CutSide, start_f: i64, same_asset: bool, fps: f64) -> (i64, i64) {
+    let ms = |f: i64| (f.max(0) as f64 / fps * 1000.0).round() as u64;
+    let (end_ms, start_ms) = (ms(end_f), ms(start_f));
+    let (tail, head) = (a.tail_cut(end_ms), b.head_cut(start_ms));
+    if (!tail && !head) || (same_asset && end_f == start_f) {
+        return (end_f, start_f);
+    }
+    let forward = same_asset && start_f > end_f;
+    let only_pause = forward && a.bounds.is_some_and(|w| !w.any_between(end_ms, start_ms));
+    let (hi, lo) = if only_pause {
+        (start_ms, end_ms)
+    } else {
+        // 不越过相邻的字，否则会把删掉的内容带回来
+        let hi = a.bounds.and_then(|w| w.next_outside(end_ms)).map_or(u64::MAX, |s| s + NEIGHBOR_SLACK_MS);
+        let lo = b.bounds.and_then(|w| w.prev_outside(start_ms)).map_or(0, |e| e.saturating_sub(NEIGHBOR_SLACK_MS));
+        (hi.min(end_ms + MAX_TAIL_SEARCH_MS), lo.max(start_ms.saturating_sub(MAX_HEAD_SEARCH_MS)))
+    };
+    let new_end = if tail { (end_f + 1..).take_while(|f| ms(*f) <= hi).find(|f| !a.tail_cut(ms(*f))) } else { Some(end_f) };
+    let new_start = if head { (0..start_f).rev().take_while(|f| ms(*f) >= lo).find(|f| !b.head_cut(ms(*f))) } else { Some(start_f) };
+    if only_pause {
+        return match (new_end, new_start) {
+            (Some(e), Some(s)) if e < s => (e, s),
+            _ => (start_f, start_f),
+        };
+    }
+    let (e, s) = (new_end.unwrap_or(end_f), new_start.unwrap_or(start_f));
+    if forward && e > s {
+        return (end_f, start_f);
+    }
+    (e, s)
 }
 
 /// 帧对齐：开头向下取整、结尾向上取整，保证不会因帧网格切进发音
@@ -489,6 +531,35 @@ mod tests {
         assert_eq!(env.voiced_runs(500, 4500, 120), [(1000, 2000), (3000, 4000)]);
         assert_eq!(env.silence_after(2000, 2000), 1000);
         assert_eq!(env.silence_before(3000, 2000), 1000);
+    }
+
+    #[test]
+    fn settling_a_cut_moves_it_to_silence_once() {
+        // 发音 1000~1600、2400~3000；切点在 1400 / 2600
+        let env = env_with_speech(&[(1000, 1600), (2400, 3000)], 6000);
+        let words = WordBounds::new(vec![(1000, 1600), (1900, 2100), (2400, 3000)]);
+        let side = CutSide { env: &env, bounds: Some(&words) };
+        let (e, s) = settle_cut(side, 42, side, 78, true, 30.0);
+        assert!((48..=50).contains(&e) && (70..=72).contains(&s), "{e} {s}");
+        assert_eq!(settle_cut(side, e, side, s, true, 30.0), (e, s), "再修一次不应继续变化");
+    }
+
+    #[test]
+    fn a_pause_without_silence_is_not_cut() {
+        // 整段都有人说话，逐字稿里 1500~2400 没有字
+        let env = env_with_speech(&[(1000, 4000)], 9000);
+        let words = WordBounds::new(vec![(1000, 1500), (2400, 4000)]);
+        let side = CutSide { env: &env, bounds: Some(&words) };
+        assert_eq!(settle_cut(side, 48, side, 69, true, 30.0), (69, 69));
+    }
+
+    #[test]
+    fn settling_never_brings_deleted_words_back() {
+        // 三个字连读，中间的字被删掉：找不到静音就保持原样
+        let env = env_with_speech(&[(1000, 1900)], 6000);
+        let words = WordBounds::new(vec![(1000, 1300), (1300, 1600), (1600, 1900)]);
+        let side = CutSide { env: &env, bounds: Some(&words) };
+        assert_eq!(settle_cut(side, 40, side, 47, true, 30.0), (40, 47));
     }
 
     #[test]

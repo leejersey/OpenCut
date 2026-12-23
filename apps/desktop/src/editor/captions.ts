@@ -22,6 +22,21 @@ const BASE: CaptionStyle = {
   maxWidth: 0.84,
 };
 
+/** 竖屏画布更窄：同样按画面高度取字号会把一句话折成三行，字号按比例收小（与 Rust 一致） */
+const PORTRAIT_FONT_RATIO = 0.7;
+
+/** 按画布横竖取预设 */
+export function captionPresetFor(name: string, portrait: boolean): CaptionStyle {
+  const style = captionPreset(name);
+  return portrait ? { ...style, fontScale: style.fontScale * PORTRAIT_FONT_RATIO } : style;
+}
+
+/** 画布横竖变化时换成对应的默认字号；手动改过的字号不动 */
+export function followOrientation(style: CaptionStyle, wasPortrait: boolean, portrait: boolean): CaptionStyle {
+  const isDefault = Math.abs(style.fontScale - captionPresetFor(style.preset, wasPortrait).fontScale) < 0.0005;
+  return isDefault ? { ...style, fontScale: captionPresetFor(style.preset, portrait).fontScale } : style;
+}
+
 export function captionPreset(name: string): CaptionStyle {
   switch (name) {
     case "clean":

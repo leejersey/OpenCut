@@ -65,6 +65,7 @@ pub fn tool_label(name: &str) -> &'static str {
         "review_edit_session" => "查看草稿",
         "commit_edit_session" => "应用草稿",
         "discard_edit_session" => "放弃草稿",
+        "undo_edit" => "撤销修改",
         "set_caption_style" => "设置字幕样式",
         "auto_place_captions" => "字幕避开人脸",
         "normalize_loudness" => "响度标准化",

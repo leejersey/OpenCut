@@ -238,6 +238,50 @@ mod tests {
         assert_eq!(durations, [600, 45, 90]);
     }
 
+    #[test]
+    fn first_portrait_clip_turns_the_canvas() {
+        let (state, id) = setup(vec![]);
+        let mut doc = state.store.load_project(&id).unwrap().unwrap();
+        (doc.assets[0].width, doc.assets[0].height) = (Some(1080), Some(1920));
+        (doc.assets[1].width, doc.assets[1].height) = (Some(1920), Some(1080));
+        let rev = doc.revision;
+        state.store.save_project(doc, Some(rev)).unwrap();
+        let canvas = || {
+            let d = state.store.load_project(&id).unwrap().unwrap();
+            (d.timelines[0].width, d.timelines[0].height)
+        };
+        assert_eq!(canvas(), (1920, 1080));
+        call(&state, "add_clip", json!({ "kind": "video", "startFrame": 0, "sourceAssetId": "talk" }));
+        assert_eq!(canvas(), (1080, 1920));
+        // 之后加入的画面不再改变画布
+        call(&state, "add_clip", json!({ "kind": "video", "startFrame": 600, "sourceAssetId": "other" }));
+        assert_eq!(canvas(), (1080, 1920));
+    }
+
+    #[test]
+    fn undo_returns_to_the_state_before_the_edit() {
+        let (state, id) = setup(vec![video("a", "talk", 0, 600, 0)]);
+        let items = || state.store.load_project(&id).unwrap().unwrap().timelines[0].items.clone();
+        let original = items();
+        call(&state, "split_clip", json!({ "itemId": "a", "splitFrame": 300 }));
+        let split = items();
+        assert_eq!(split.len(), 2);
+        call(&state, "remove_clip", json!({ "itemId": "a" }));
+        call(&state, "undo_edit", json!({}));
+        assert_eq!(items(), split);
+        call(&state, "undo_edit", json!({ "steps": 5 }));
+        assert_eq!(items(), original);
+        assert_eq!(handle_tool_call(&state, "undo_edit", &json!({}))["isError"], true, "没有更多可撤销的");
+        // 用户在界面里又改过：拒绝，免得盖掉
+        call(&state, "split_clip", json!({ "itemId": "a", "splitFrame": 300 }));
+        let mut doc = state.store.load_project(&id).unwrap().unwrap();
+        doc.timelines[0].items[0].volume = 0.5;
+        let rev = doc.revision;
+        state.store.save_project(doc, Some(rev)).unwrap();
+        assert_eq!(handle_tool_call(&state, "undo_edit", &json!({}))["isError"], true);
+        assert_eq!(items().len(), 2);
+    }
+
     fn transcribe(state: &McpServerState) {
         call(state, "transcribe_asset_local", json!({ "assetId": "talk" }));
     }

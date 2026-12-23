@@ -325,3 +325,18 @@ test("captionStyle.set applies presets and patches, defaulting to boxed", async 
   assert.equal(style.positionY, 0.7);
   assert.equal(style.strokeWidth, 0.14);
 });
+
+test("第一个画面决定画布横竖，之后加入的不再改变", () => {
+  const base = createLocalProjectDoc("画布");
+  const portrait = { ...sampleVideo, id: "asset_portrait", width: 1080, height: 1920 };
+  const size = (doc: typeof base) => {
+    const tl = getActiveTimeline(doc);
+    return [tl.width, tl.height];
+  };
+  const draft = makeDraft(base);
+  draft.addAssetToTimeline(portrait, { trackId: "V1", startFrame: 0 });
+  assert.deepEqual(size(draft.doc), [1080, 1920]);
+  assert.ok(getActiveTimeline(draft.doc).captionStyle!.fontScale < 0.05, "竖屏默认字号收小，一句话不折成三行");
+  draft.addAssetToTimeline(sampleVideo, { trackId: "V1", startFrame: 900 });
+  assert.deepEqual(size(draft.doc), [1080, 1920]);
+});

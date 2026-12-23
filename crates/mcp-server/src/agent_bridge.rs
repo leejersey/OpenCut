@@ -870,13 +870,13 @@ pub(crate) const AGENT_RULES: &str = "【核心 AI 剪辑规范（对齐 OpenCha
              (a) **完整故事精剪 / 长视频、连麦、直播内容分析与删冗余**（或用户要求先分析怎么剪）：优先加载 `content-edit-guide` 技能，先调 `read_script({\"includeTimecodes\": true})` 从头到尾通读全文，**坚持保完整故事线（起承转合不割裂、绝不剪成局部高光碎片）的减法原则**，只识别真正不重要的冷场/跑题/重复车轱辘/失败重拍；用 `apply_script({\"preview\": true, \"dropSegments\": [...]})` 算准预计时长，向用户输出覆盖全片的《完整故事删减方案》并**暂停等待确认**；确认后用 `apply_script({\"dropSegments\": [...]})` 做减法落刀（仅用户要求调序/前置 Hook 时才用 `keepSegments`），再调 `clean_script` 清气口与真实波形空白，最后按需细修口误。\n\
              (b) **保真去气口 / 删口误重拍**（有脚本录制好的口播）：先 `read_script`（未转写先 `transcribe_asset_local`），再用 `clean_script`（`silence: \"compress:300\"` 分档压缩，不要用 `max:` 统一封顶）清理固定语气词与长空白，重读 `read_script` 后用 `apply_script` 删口误重拍。\n\
            - 下刀规则：大段删留/重组优先用 `apply_script` 的 `keepSegments` / `dropSegments`（无需全文回写 `timelineMd`）；局部词级精修只在停顿处下刀、不删与前后字连读的词、重拍只留最后完整一遍、保留新句前换气、严禁编造或改写原台词。\n\
-        2. 字幕校对/同步用 `read_captions` / `edit_captions`；定位口播锚点贴 B-Roll 或文字卡用 `find_transcript`。\n\
+        2. 字幕：口播剪辑定稿后（切点已修好、不再删改）必须用 `read_captions` 分页读完全部字幕，结合上下文把识别错的人名、产品名、术语、同音字用 `edit_captions` 一次批量改正；只改错字，不改说法。拿不准的不要猜，汇报时列出时间点与原文请用户确认；一处没改也要说明已读完。定位口播锚点贴 B-Roll 或文字卡用 `find_transcript`。\n\
         3. 【改完必自查再汇报】完成修改后按顺序自查，最多 3 轮，问题清零（或只剩需要用户决定的）再汇报：\n\
            ① `validate_timeline`：blocker 必须修，warn 应修，info 视情况；\n\
            ② 机械问题（BLACK_GAP / TINY_CLIP / AV_OUT_OF_SYNC / KEYFRAME_OUT_OF_RANGE / AUDIO_AFTER_VIDEO_END / OVERLAY_AFTER_VIDEO_END）直接调 `fix_timeline_issues`；\n\
-           ③ 需要判断的问题按问题码修：`CUT_IN_SPEECH` → `refine_cuts`；`CUT_IN_CONNECTED_SPEECH` → 把删除扩展到完整短语再 `apply_script`；`CUT_PAUSE_TOO_SHORT` → 放宽停顿；`AUDIO_CLIPPING` → 降低该处音量 / 给背景音乐开闪避 / `normalize_loudness`；`TRACK_OVERLAP`、`INVISIBLE_CLIP`、`OFF_CANVAS`、`CROP_TOO_MUCH` 等 → `update_clip` / `set_keyframes` 调整；\n\
+           ③ 需要判断的问题按问题码修：`CUT_IN_SPEECH` → `refine_cuts`（一次修完，不必重复调用）；`CUT_IN_CONNECTED_SPEECH` → 把删除扩展到完整短语再 `apply_script`；`CUT_PAUSE_TOO_SHORT` → 放宽停顿；`AUDIO_CLIPPING` → 降低该处音量 / 给背景音乐开闪避 / `normalize_loudness`；`TRACK_OVERLAP`、`INVISIBLE_CLIP`、`OFF_CANVAS`、`CROP_TOO_MUCH` 等 → `update_clip` / `set_keyframes` 调整；\n\
            ④ 看图验收：有口播剪辑时 `view_timeline_frames({\"cuts\": true})` 抽检切点（按 cutOffset 翻页直到覆盖全部）；做过画面类修改（变速、动画、定格、倒放、裁剪、复合片段、加 B-Roll / 文字）时 `view_timeline_frames({\"changes\": true})` 看改动处（按 remaining 继续直到看完），检查黑屏、画面跑出画布或被裁坏、动画方向幅度、文字被挡或越界；发现问题修复后用 includeReviewed=true 复查；\n\
-           ⑤ 修复后重新 `validate_timeline` 确认。\n\
+           ⑤ 修复后重新 `validate_timeline` 确认；某一步改完反而更差或剪错了，用 `undo_edit` 退回再换做法，不要逐个删片段重来。\n\
         4. 画面创意剪辑：变速 / 慢动作 / 子弹时间用 `set_speed`（rate 匀速或 curve 曲线预设，自动顺延后续内容）；淡入淡出以外的动画（位移、缩放、旋转、透明度、调色、音量渐变）用 `set_keyframes`，镜头推拉优先 `apply_zoom`；结尾或强调瞬间定格用 `freeze_frame`；倒放用 `reverse_clip`；裁边 / 画中画裁剪用 `update_clip` 的 cropLeft/Top/Right/Bottom；需要对一组片段整体加动画 / 调色 / 变速时先 `pack_compound` 再对复合片段操作。时间轴改变时长后要重新 `read_timeline` 取最新帧号。\n\
         5. 【用户友好汇报】：用简洁中文说明做了哪些修改（删改的口播内容、画面效果）、时长变化，以及自查结果（查了什么、发现并修好了什么、还有哪些需要用户确认），不要向用户展示 `[s3]`、`clip_xxx` 等内部 ID 或问题码。\n";
 
@@ -1012,6 +1012,30 @@ pub async fn run_external_agent_turn_with_progress(
     res
 }
 
+async fn agy_supports_settings(bin: &Path) -> bool {
+    let out = Command::new(bin).env("PATH", build_augmented_path(bin)).arg("--help").output().await;
+    out.is_ok_and(|o| [o.stdout, o.stderr].iter().any(|b| String::from_utf8_lossy(b).contains("--settings")))
+}
+
+/// Antigravity 本轮权限：放行 opencut，禁止执行命令、写文件和其他 MCP 服务。
+/// 没有写明的工具在非交互模式下会让整轮直接中止，所以其他服务要逐个列进禁止名单（被禁止时它会换个做法继续）
+fn agy_turn_settings(home: &Path) -> Value {
+    let mut others: std::collections::BTreeSet<String> = Default::default();
+    if let Ok(dir) = std::fs::read_dir(home.join(".gemini/antigravity-cli/mcp")) {
+        others.extend(dir.flatten().filter(|e| e.path().is_dir()).map(|e| e.file_name().to_string_lossy().into_owned()));
+    }
+    for cfg in [".gemini/config/mcp_config.json", ".gemini/antigravity/mcp_config.json"] {
+        let servers = std::fs::read_to_string(home.join(cfg)).ok().and_then(|raw| serde_json::from_str::<Value>(&raw).ok());
+        if let Some(map) = servers.as_ref().and_then(|v| v["mcpServers"].as_object()) {
+            others.extend(map.keys().cloned());
+        }
+    }
+    others.remove("opencut");
+    let mut deny = vec!["command(*)".to_string(), "write_file(*)".to_string()];
+    deny.extend(others.iter().map(|s| format!("mcp({s}/*)")));
+    json!({ "permissions": { "allow": ["mcp(opencut/*)"], "deny": deny } })
+}
+
 async fn run_external_agent_turn_inner(
     state: &McpServerState,
     req: ExternalAgentTurnRequest,
@@ -1070,15 +1094,13 @@ async fn run_external_agent_turn_inner(
             let mut cmd = Command::new(&bin);
             cmd.current_dir(&workdir)
                 .env("PATH", build_augmented_path(&bin))
-                .args([
-                "-p",
-                &full_prompt,
-                "--model",
-                &resolved_slug,
-                "--output-format",
-                "text",
-                "--dangerously-skip-permissions",
-            ]);
+                .args(["-p", &full_prompt, "--model", &resolved_slug, "--output-format", "text"]);
+            // 只对本次运行生效的权限：只能用 opencut 的剪辑工具；旧版 agy 没有该参数时才整体放行
+            if agy_supports_settings(&bin).await {
+                cmd.args(["--settings", &agy_turn_settings(&home_dir()).to_string()]);
+            } else {
+                cmd.arg("--dangerously-skip-permissions");
+            }
             let output = run_cancellable_command(cmd, &running_pid).await?;
             if !output.status.success() {
                 let stderr = String::from_utf8_lossy(&output.stderr);
@@ -1235,6 +1257,18 @@ mod tests {
         assert!(content.contains("5200"));
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn antigravity_turn_only_allows_opencut_tools() {
+        let home = std::env::temp_dir().join(format!("oc_agy_{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(home.join(".gemini/antigravity-cli/mcp/plugin_x")).unwrap();
+        std::fs::create_dir_all(home.join(".gemini/config")).unwrap();
+        std::fs::write(home.join(".gemini/config/mcp_config.json"), r#"{"mcpServers":{"opencut":{},"desktop":{}}}"#).unwrap();
+        let s = agy_turn_settings(&home);
+        std::fs::remove_dir_all(&home).unwrap();
+        assert_eq!(s["permissions"]["allow"], json!(["mcp(opencut/*)"]));
+        assert_eq!(s["permissions"]["deny"], json!(["command(*)", "write_file(*)", "mcp(desktop/*)", "mcp(plugin_x/*)"]));
     }
 
     #[test]
