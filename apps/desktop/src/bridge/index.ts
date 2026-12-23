@@ -511,6 +511,12 @@ export const desktopBridge = {
     return invoke<string>("get_asset_thumbnail", { path });
   },
 
+  /** 视频第一帧画面的时间（秒） */
+  async getVideoFirstFrameSec(path: string): Promise<number> {
+    if (!isTauriRuntime()) return 0;
+    return invoke<number>("get_video_first_frame_sec", { path });
+  },
+
   /** 用导出同一套光栅化画一条文字；style = null 时用普通文字层的默认样式 */
   async renderTextLayer(text: string, style: CaptionStyle | null, width: number, height: number): Promise<RenderedText | null> {
     return invoke<RenderedText | null>("render_text_layer", { text, style, width, height });

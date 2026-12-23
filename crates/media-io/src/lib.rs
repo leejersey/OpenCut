@@ -161,6 +161,17 @@ pub fn detect_ffmpeg_version() -> MediaIoResult<String> {
     Ok(text.lines().next().unwrap_or("ffmpeg").to_string())
 }
 
+/// 第一帧画面在文件时间轴上的时间（秒）；没有画面或读不到时为 0
+pub fn video_first_frame_sec(path: &Path) -> MediaIoResult<f64> {
+    let out = Command::new(resolve_ffprobe_bin())
+        .args(["-v", "error", "-select_streams", "v:0", "-show_entries", "stream=start_time", "-of", "csv=p=0"])
+        .arg(path)
+        .stdin(std::process::Stdio::null())
+        .output()?;
+    let text = String::from_utf8_lossy(&out.stdout);
+    Ok(text.trim().trim_end_matches(',').parse::<f64>().unwrap_or(0.0).max(0.0))
+}
+
 /// 探测媒体文件基础元数据（一期 Phase 2 扩展至完整帧率/时码/流解析）
 pub fn probe_media_file(path: &Path) -> MediaIoResult<MediaProbeInfo> {
     let output = Command::new(resolve_ffprobe_bin())

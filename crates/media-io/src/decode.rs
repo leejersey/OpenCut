@@ -650,4 +650,22 @@ mod align_tests {
         }
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn first_frame_time_reports_late_pictures() {
+        let p = std::env::temp_dir().join(format!("oc_first_{}.mp4", std::process::id()));
+        for (shift, want) in [("0", 0.0), ("0.2/TB", 0.2)] {
+            let ok = std::process::Command::new(crate::resolve_ffmpeg_bin())
+                .args(["-v", "error", "-y", "-f", "lavfi", "-i", "color=red:s=64x64:r=30:d=1", "-f", "lavfi", "-i", "sine=d=1"])
+                .args(["-vf", &format!("setpts=PTS+{shift}"), "-c:v", "mpeg4"])
+                .arg(&p)
+                .status()
+                .unwrap()
+                .success();
+            assert!(ok);
+            let got = crate::video_first_frame_sec(&p).unwrap();
+            assert!((got - want).abs() < 0.04, "{got} vs {want}");
+        }
+        let _ = std::fs::remove_file(&p);
+    }
 }

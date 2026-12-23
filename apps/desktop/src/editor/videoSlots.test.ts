@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { buildClipFromAsset } from "./commands.ts";
-import { planTrackSlots, prerollTarget, SLOTS_PER_TRACK } from "./videoSlots.ts";
+import { clampToPicture, planTrackSlots, prerollTarget, SLOTS_PER_TRACK } from "./videoSlots.ts";
 import { createLocalProjectDoc, type TimelineItem } from "./types.ts";
 
 const doc = createLocalProjectDoc("槽位");
@@ -58,4 +58,11 @@ test("preroll runs only within the lead window and lands on the in-point at the 
   // 入点前没有足够素材：等到虚拟位置 ≥ 0 才开始跑
   const early = prerollTarget(clip("y", 300, 30, 6), 285, 30, 1);
   assert.equal(early.running, false);
+});
+
+test("video never seeks to before its first picture", () => {
+  assert.equal(clampToPicture(0, 0.066, 100), 0.067);
+  assert.equal(clampToPicture(0, 0, 100), 0);
+  assert.equal(clampToPicture(0.5, 0.066, 100), 0.5);
+  assert.equal(clampToPicture(120, 0.066, 100), 100);
 });

@@ -123,3 +123,12 @@ export function prerollTarget(
   const startSec = Math.max(0, clip.srcInFrame / f - PREROLL_RUN_SEC * rate * Math.max(0.25, speed));
   return { sec, running: secToCut <= PREROLL_RUN_SEC && sec >= 0, startSec };
 }
+
+/**
+ * <video> 应定位到的时间：不早于第一帧画面（录屏的画面常比声音晚几十毫秒，停在它之前浏览器显示黑屏；
+ * 导出用第一帧补上这一段，这里一致），也不超过末尾
+ */
+export function clampToPicture(sec: number, firstFrameSec: number, maxSec: number): number {
+  const floor = firstFrameSec > 0 ? firstFrameSec + 0.001 : 0;
+  return Math.max(0, Math.min(Math.max(sec, floor), maxSec));
+}

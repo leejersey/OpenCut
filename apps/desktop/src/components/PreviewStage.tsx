@@ -26,7 +26,7 @@ import { playbackDiag } from "../editor/playbackDiag";
 import { cropClipPath } from "../editor/crop";
 import { rateAt, srcOffset } from "../editor/speedCurve";
 import { AudioMeter } from "./AudioMeter";
-import { planTrackSlots, prerollTarget } from "../editor/videoSlots";
+import { clampToPicture, planTrackSlots, prerollTarget } from "../editor/videoSlots";
 import { resolveTransitions } from "../editor/transitions";
 import { PreviewAudioEngine } from "../audio/previewAudioEngine";
 import {
@@ -84,6 +84,8 @@ interface VideoSlotBinding {
   clip: TimelineItem;
   asset: MediaAsset;
   url: string;
+  /** 第一帧画面的时间（秒） */
+  firstFrameSec: number;
   mode: "active" | "preroll" | "idle";
 }
 
@@ -436,6 +438,24 @@ export const PreviewStage = memo(function PreviewStage({
     gpuFrame !== null &&
     Math.abs(gpuFrameAt - playheadFrame) <= (isPlaying ? Math.max(3, Math.round(timeline.fps / 8)) : 0);
 
+  // 正在用的视频文件的第一帧时间：读到之前按 0 处理，读到后自动重新对位
+  const [firstFrameSec, setFirstFrameSec] = useState<Record<string, number>>({});
+  const requestedFirstFrameRef = useRef(new Set<string>());
+  useEffect(() => {
+    if (!isTauriRuntime()) return;
+    for (const asset of assets) {
+      const path = videoProxyMap[asset.id] ?? editProxyMap[asset.id] ?? (asset.originalFilePath || asset.src);
+      if (asset.kind !== "video" || !path || requestedFirstFrameRef.current.has(path)) continue;
+      requestedFirstFrameRef.current.add(path);
+      desktopBridge
+        .getVideoFirstFrameSec(path)
+        .then((sec) => {
+          if (mountedRef.current && sec > 0) setFirstFrameSec((prev) => ({ ...prev, [path]: sec }));
+        })
+        .catch(() => requestedFirstFrameRef.current.delete(path));
+    }
+  }, [assets, editProxyMap, videoProxyMap]);
+
   // A/B 双缓冲常驻视频槽位规划：按轨道持久化复用 2 个 <video> 节点，彻底消灭剪辑切点间的黑屏闪烁
   // 每条轨道的视频片段（按开始帧排序）：只在时间轴变化时重算，播放中每次提交只做查找
   const videosByTrack = useMemo(() => {
@@ -477,7 +497,7 @@ export const PreviewStage = memo(function PreviewStage({
         if (requiresPlayableVideoProxy(rawPath) && !proxyPath) return null;
         const url = resolveStreamUrl(asset, proxyPath);
         if (!url) return null;
-        return { clip, asset, url, mode };
+        return { clip, asset, url, firstFrameSec: firstFrameSec[proxyPath ?? rawPath] ?? 0, mode };
       };
 
       const prev = trackSlotAllocRef.current.get(trackId) ?? [];
@@ -497,7 +517,7 @@ export const PreviewStage = memo(function PreviewStage({
     });
 
     return result;
-  }, [assetMap, playheadFrame, resolveStreamUrl, timeline.fps, timeline.trackOrder, timeline.tracks, videoProxyMap, editProxyMap, videosByTrack]);
+  }, [assetMap, firstFrameSec, playheadFrame, resolveStreamUrl, timeline.fps, timeline.trackOrder, timeline.tracks, videoProxyMap, editProxyMap, videosByTrack]);
 
   // 时间轴声音统一由 Rust 混音 + Web Audio 排队播放（与导出一致，跳剪点采样级连续），并作为预览主时钟。
   // 只在播放状态 / 倍速 / 工程内容 / 音量变化时同步；起播帧取当下的播放头。
@@ -706,12 +726,13 @@ export const PreviewStage = memo(function PreviewStage({
           lastSyncedClipBySlotRef.current.set(slotKey, `preroll:${item.id}`);
           const maxT =
             Number.isFinite(el.duration) && el.duration > 0 ? Math.max(0, el.duration - 0.03) : Number.POSITIVE_INFINITY;
-          const holdAt = (sec: number) => {
+          const holdAt = (at: number) => {
+            const sec = clampToPicture(at, binding.firstFrameSec, maxT);
             if (!el.paused) el.pause();
             const sig = `${item.id}:${sec.toFixed(2)}`;
             if (el.readyState >= 1 && !el.seeking && lastPrerollTargetRef.current.get(slotKey) !== sig) {
               lastPrerollTargetRef.current.set(slotKey, sig);
-              if (Math.abs(el.currentTime - sec) > 0.05) {
+              if (el.currentTime < binding.firstFrameSec || Math.abs(el.currentTime - sec) > 0.05) {
                 try {
                   el.currentTime = Math.min(maxT, sec);
                 } catch {
@@ -734,7 +755,7 @@ export const PreviewStage = memo(function PreviewStage({
           lastPrerollTargetRef.current.delete(slotKey);
           // 预跑在入点之前：按入点处的瞬时倍速（速度曲线）跑
           const baseRate = Math.max(0.1, Math.min(8, rateAt(item, 0) * playbackSpeed));
-          const target = Math.min(pt.sec, maxT);
+          const target = clampToPicture(pt.sec, binding.firstFrameSec, maxT);
           const drift = target - el.currentTime;
           const secToCut = (item.startFrame - liveFrame) / fps / Math.max(0.25, playbackSpeed);
           const nowMs = performance.now();
@@ -792,8 +813,8 @@ export const PreviewStage = memo(function PreviewStage({
         const maxT =
           Number.isFinite(el.duration) && el.duration > 0
             ? Math.max(0, el.duration - 0.03)
-            : targetSec;
-        const clampedTarget = Math.min(targetSec, maxT);
+            : Math.max(targetSec, binding.firstFrameSec + 0.001);
+        const clampedTarget = clampToPicture(targetSec, binding.firstFrameSec, maxT);
 
         // 声音统一由预览混音输出：视频元素永远静音，只负责画面，因此可以自由微调倍速追时钟而不产生音频重采样
         if (!el.muted) el.muted = true;
@@ -803,8 +824,9 @@ export const PreviewStage = memo(function PreviewStage({
           const liveFrame = audioEngineRef.current?.clockFrame() ?? playheadFrame;
           // 速度曲线：倍速随片段内位置变化，每次同步按当前位置的瞬时倍速设置
           const baseRate = Math.max(0.1, Math.min(8, rateAt(item, liveFrame - item.startFrame) * playbackSpeed));
-          const liveTarget = Math.min(
-            Math.max(0, (item.srcInFrame + srcOffset(item, liveFrame - item.startFrame)) / fps),
+          const liveTarget = clampToPicture(
+            (item.srcInFrame + srcOffset(item, liveFrame - item.startFrame)) / fps,
+            binding.firstFrameSec,
             maxT
           );
           const drift = liveTarget - el.currentTime;
@@ -865,7 +887,8 @@ export const PreviewStage = memo(function PreviewStage({
           if (!el.paused) {
             el.pause();
           }
-          if (el.readyState >= 1 && Math.abs(el.currentTime - clampedTarget) > 0.03) {
+          const beforePicture = el.currentTime < binding.firstFrameSec;
+          if (el.readyState >= 1 && (beforePicture || Math.abs(el.currentTime - clampedTarget) > 0.03)) {
             if (el.seeking) {
               pendingSeekRef.current.set(el, clampedTarget);
             } else {

@@ -404,6 +404,16 @@ async fn get_asset_thumbnail(state: State<'_, AppState>, path: String) -> Result
     .map_err(|e| format!("生成缩略图任务异常: {e}"))?
 }
 
+/// 视频第一帧画面的时间（秒）：录屏常比声音晚几十毫秒，预览停在它之前会是黑屏
+#[tauri::command]
+async fn get_video_first_frame_sec(path: String) -> Result<f64, String> {
+    tokio::task::spawn_blocking(move || {
+        opencut_media_io::video_first_frame_sec(&PathBuf::from(path)).map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| format!("读取视频起始时间任务异常: {e}"))?
+}
+
 /// 一条文字画好后的图：用导出同一套光栅化，裁掉透明边；位置与尺寸为占画面的比例
 #[derive(serde::Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -1204,6 +1214,7 @@ pub fn run() {
             get_asset_waveform,
             get_asset_thumbnail,
             render_text_layer,
+            get_video_first_frame_sec,
             get_asset_playable_audio,
             get_asset_playable_video,
             get_local_asr_status,
