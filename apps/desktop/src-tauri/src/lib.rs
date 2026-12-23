@@ -671,6 +671,22 @@ async fn find_relink_candidates_in(folder: String, targets: Vec<RelinkTarget>) -
         .map_err(|e| format!("查找素材任务异常: {e}"))
 }
 
+/// 批量读取画面实际显示的宽高（已计入旋转），用于校正旧工程里记反的素材尺寸
+#[tauri::command]
+async fn probe_media_sizes(paths: Vec<String>) -> Result<Vec<Option<(u32, u32)>>, String> {
+    tokio::task::spawn_blocking(move || {
+        paths
+            .iter()
+            .map(|p| {
+                let info = opencut_media_io::probe_media_file(std::path::Path::new(p)).ok()?;
+                Some((info.width?, info.height?))
+            })
+            .collect()
+    })
+    .await
+    .map_err(|e| format!("读取素材尺寸任务异常: {e}"))
+}
+
 /// 重新链接前探测新文件（时长 / 分辨率 / 指纹），供前端校验与更新素材信息
 #[tauri::command]
 async fn probe_relink_file(path: String) -> Result<MediaAsset, String> {
@@ -1113,6 +1129,7 @@ pub fn run() {
             delete_snapshot,
             find_relink_candidates_in,
             probe_relink_file,
+            probe_media_sizes,
             get_edit_proxy_statuses,
             delete_edit_proxy,
             cancel_edit_proxy,

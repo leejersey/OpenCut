@@ -685,6 +685,12 @@ export const desktopBridge = {
     return invoke<Array<string | null>>("fingerprint_files", { paths });
   },
 
+  /** 画面实际显示的宽高（已计入旋转） */
+  async probeMediaSizes(paths: string[]): Promise<Array<[number, number] | null>> {
+    if (!isTauriRuntime() || paths.length === 0) return [];
+    return invoke<Array<[number, number] | null>>("probe_media_sizes", { paths });
+  },
+
   /** 探测新文件（时长 / 分辨率 / 指纹） */
   async probeRelinkFile(path: string): Promise<MediaAsset> {
     return invoke<MediaAsset>("probe_relink_file", { path });

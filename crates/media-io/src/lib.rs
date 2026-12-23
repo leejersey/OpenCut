@@ -210,6 +210,12 @@ pub fn probe_media_file(path: &Path) -> MediaIoResult<MediaProbeInfo> {
                     info.has_video = true;
                     info.width = s["width"].as_u64().map(|n| n as u32);
                     info.height = s["height"].as_u64().map(|n| n as u32);
+                    // 手机竖拍的视频按横向存储、另写旋转角度；图片的 EXIF 方向只在帧信息里
+                    let rotation = display_rotation(s)
+                        .or_else(|| (infer_media_kind(path) == Some(MediaKind::Image)).then(|| image_rotation(path)).flatten());
+                    if rotation.is_some_and(is_sideways) {
+                        std::mem::swap(&mut info.width, &mut info.height);
+                    }
                     info.video_codec = s["codec_name"].as_str().map(str::to_string);
                     info.fps = parse_rational_fps(s["avg_frame_rate"].as_str());
                     info.video_duration_sec = stream_duration(s);
@@ -230,6 +236,27 @@ pub fn probe_media_file(path: &Path) -> MediaIoResult<MediaProbeInfo> {
     }
 
     Ok(info)
+}
+
+/// 流 / 帧附带的显示旋转角度
+fn display_rotation(v: &serde_json::Value) -> Option<f64> {
+    v["side_data_list"].as_array()?.iter().find_map(|d| d["rotation"].as_f64())
+}
+
+/// 旋转后宽高互换（90° / 270°）
+fn is_sideways(degrees: f64) -> bool {
+    let d = degrees.rem_euclid(180.0);
+    (45.0..135.0).contains(&d)
+}
+
+fn image_rotation(path: &Path) -> Option<f64> {
+    let out = Command::new(resolve_ffprobe_bin())
+        .args(["-v", "error", "-select_streams", "v:0", "-read_intervals", "%+#1", "-show_entries", "frame_side_data=rotation", "-of", "json"])
+        .arg(path)
+        .output()
+        .ok()?;
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).ok()?;
+    v["frames"].as_array()?.first().and_then(display_rotation)
 }
 
 fn parse_rational_fps(raw: Option<&str>) -> Option<f64> {
@@ -319,6 +346,40 @@ mod tests {
         let out = "[Parsed_ebur128_0 @ 0x1] Summary:\n\n  Integrated loudness:\n    I:         -19.4 LUFS\n    Threshold: -29.6 LUFS\n";
         assert_eq!(parse_ebur128_integrated(out), Some(-19.4));
         assert_eq!(parse_ebur128_integrated("Integrated loudness:\n I: -70.0 LUFS"), None);
+    }
+
+    #[test]
+    fn rotated_media_reports_displayed_size() {
+        let dir = std::env::temp_dir().join(format!("opencut_rot_{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let ff = |args: &[&str], out: &Path| {
+            assert!(Command::new("ffmpeg").args(["-v", "error", "-y"]).args(args).arg(out).status().unwrap().success());
+        };
+        let (base, jpg) = (dir.join("base.mp4"), dir.join("base.jpg"));
+        ff(&["-f", "lavfi", "-i", "testsrc2=s=640x360:r=30:d=0.5", "-c:v", "libx264", "-pix_fmt", "yuv420p"], &base);
+        ff(&["-i", base.to_str().unwrap(), "-frames:v", "1"], &jpg);
+        let size = |p: &Path| {
+            let a = register_local_media(p).unwrap();
+            (a.width.unwrap(), a.height.unwrap())
+        };
+        assert_eq!((size(&base), size(&jpg)), ((640, 360), (640, 360)));
+        for (deg, want) in [("90", (360, 640)), ("-90", (360, 640)), ("180", (640, 360))] {
+            let p = dir.join(format!("r{deg}.mp4"));
+            ff(&["-display_rotation", deg, "-i", base.to_str().unwrap(), "-c", "copy"], &p);
+            assert_eq!(size(&p), want, "旋转 {deg}°");
+        }
+        // 写入 EXIF 方向 6（顺时针 90°）
+        let d = std::fs::read(&jpg).unwrap();
+        let exif = b"Exif\0\0MM\0*\0\0\0\x08\0\x01\x01\x12\0\x03\0\0\0\x01\0\x06\0\0\0\0\0\0";
+        let mut out = d[..2].to_vec();
+        out.extend([0xff, 0xe1]);
+        out.extend(((exif.len() + 2) as u16).to_be_bytes());
+        out.extend(exif);
+        out.extend(&d[2..]);
+        let ex = dir.join("exif.jpg");
+        std::fs::write(&ex, out).unwrap();
+        assert_eq!(size(&ex), (360, 640), "EXIF 方向");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

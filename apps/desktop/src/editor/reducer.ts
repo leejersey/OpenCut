@@ -34,7 +34,10 @@ import { findNextAdjacent } from "./transitions.ts";
 export type AtomicAction =
   | { type: "project.rename"; name: string }
   | { type: "asset.add"; assets: MediaAsset[] }
-  | { type: "asset.remove"; assetId: string }
+  /** 校正素材宽高（旧版本把带旋转信息的竖屏视频记反了）；不进撤销栈 */
+  | { type: "asset.setSizes"; sizes: Record<string, [number, number]> }
+  /** withClips：连同全部时间轴里用到它的片段一起删除；有片段在锁定轨道上时整个操作不生效 */
+  | { type: "asset.remove"; assetId: string; withClips?: boolean }
   /** 补记素材内容指纹（后台自动，不进撤销栈） */
   | { type: "asset.setFingerprints"; fingerprints: Record<string, string> }
   /** 素材重新链接：换成新文件路径（素材 ID 不变，时间轴引用随之生效） */
@@ -248,6 +251,17 @@ function reduceAction(doc: ProjectDoc, action: AtomicAction): ProjectDoc {
       return changed ? { ...doc, assets } : doc;
     }
 
+    case "asset.setSizes": {
+      let changed = false;
+      const assets = doc.assets.map((a) => {
+        const size = action.sizes[a.id];
+        if (!size || (a.width === size[0] && a.height === size[1])) return a;
+        changed = true;
+        return { ...a, width: size[0], height: size[1] };
+      });
+      return changed ? { ...doc, assets } : doc;
+    }
+
     case "asset.relink": {
       const byId = new Map(action.relinks.map((r) => [r.assetId, r]));
       let changed = false;
@@ -263,10 +277,22 @@ function reduceAction(doc: ProjectDoc, action: AtomicAction): ProjectDoc {
     case "asset.remove": {
       const nextAssets = doc.assets.filter((a) => a.id !== action.assetId);
       if (nextAssets.length === doc.assets.length) return doc;
+      const uses = (i: TimelineItem) => i.sourceAssetId === action.assetId;
+      const timelines = action.withClips
+        ? doc.timelines.map((tl) => {
+            const ids = tl.items.filter(uses).map((i) => i.id);
+            if (ids.length === 0) return tl;
+            const next = engineRemove(tl, ids);
+            const selectedIds = tl.selectedIds.filter((id) => next.items.some((i) => i.id === id));
+            return { ...next, selectedIds, selectedId: selectedIds[0] ?? null };
+          })
+        : doc.timelines;
+      if (action.withClips && timelines.some((tl) => tl.items.some(uses))) return doc;
       return {
         ...doc,
         updatedAt: new Date().toISOString(),
         assets: nextAssets,
+        timelines,
       };
     }
 

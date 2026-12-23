@@ -61,6 +61,7 @@ import {
   type ExportSettings,
 } from "./editor/exportPresets";
 import { VersionsModal } from "./components/VersionsModal";
+import { assetUsage, removeAssetWarning } from "./editor/assetUsage";
 import {
   durationMismatchSec,
   localAssetPath,
@@ -602,6 +603,62 @@ export function App() {
     return () => window.removeEventListener("focus", onFocus);
   }, [refreshOfflineAssets]);
 
+  // 校正素材宽高：旧版本把带旋转信息的竖屏视频 / 照片记成了横屏。每个文件每次启动只读一次；
+  // 撤销会带回旧尺寸，所以素材列表变化时用已读到的结果再核对一遍
+  const mediaSizesRef = useRef(new Map<string, [number, number] | null>());
+  useEffect(() => {
+    let cancelled = false;
+    const visuals = doc.assets
+      .filter((a) => a.kind === "video" || a.kind === "image")
+      .map((a) => ({ id: a.id, path: localAssetPath(a) }))
+      .filter((x): x is { id: string; path: string } => Boolean(x.path));
+    const known = mediaSizesRef.current;
+    const unread = [...new Set(visuals.map((x) => x.path).filter((p) => !known.has(p)))];
+    void (async () => {
+      try {
+        const sizes = await desktopBridge.probeMediaSizes(unread);
+        // 读不到的（离线）不记录，重新链接或文件恢复后再读
+        unread.forEach((p, i) => sizes[i] && known.set(p, sizes[i]));
+      } catch {
+        return;
+      }
+      if (cancelled) return;
+      const next: Record<string, [number, number]> = {};
+      for (const { id, path } of visuals) {
+        const size = known.get(path);
+        if (size) next[id] = size;
+      }
+      dispatch({ type: "asset.setSizes", sizes: next });
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [doc.assets, dispatch]);
+
+  const handleRemoveAsset = useCallback(
+    (assetId: string) => {
+      const current = historyRef.current.present;
+      const asset = current.assets.find((a) => a.id === assetId);
+      if (!asset) return;
+      if (agentRunningRef.current) {
+        setStatusMessage("AI 剪辑进行中，时间轴暂时只读（可在 AI 面板点 ■ 停止）");
+        return;
+      }
+      const usage = assetUsage(current, assetId);
+      if (usage.locked > 0) {
+        setStatusMessage(`「${asset.name}」有 ${usage.locked} 个片段在锁定的轨道上，请先解锁轨道再移除`);
+        return;
+      }
+      const warning = removeAssetWarning(asset.name, usage);
+      if (warning && !window.confirm(warning)) return;
+      dispatch({ type: "asset.remove", assetId, withClips: true });
+      setStatusMessage(
+        usage.clips > 0 ? `已移除「${asset.name}」和 ${usage.clips} 个片段（⌘Z 可撤回）` : `已移除「${asset.name}」（⌘Z 可撤回）`
+      );
+    },
+    [dispatch]
+  );
+
   const handleRelinkAsset = useCallback(
     async (asset: MediaAsset) => {
       try {
@@ -1057,6 +1114,8 @@ export function App() {
   // 完整剪映专业版快捷键系统（Mac: ⌘ / Win: Ctrl）
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
+      // 弹窗（导出 / 设置 / 历史版本 / 回收站 / 快捷键）打开时，快捷键不作用于后面的时间轴
+      if (document.querySelector(".modal-backdrop")) return;
       const target = e.target as HTMLElement | null;
       if (
         target &&
@@ -1168,7 +1227,7 @@ export function App() {
       } else if (mod && key === "a") {
         e.preventDefault();
         dispatch({ type: "selectAll" });
-      } else if (mod && key === "d") {
+      } else if (mod && !e.shiftKey && key === "d") {
         if (timeline.selectedId) {
           e.preventDefault();
           dispatch({ type: "item.duplicate", itemId: timeline.selectedId });
@@ -2074,7 +2133,7 @@ export function App() {
               }
               onTranscribeAsset={handleTranscribeAsset}
               onAddTextClip={handleAddTextClip}
-              onRemoveAsset={(assetId) => dispatch({ type: "asset.remove", assetId })}
+              onRemoveAsset={handleRemoveAsset}
               onRevealAsset={(asset) => {
                 if (asset.originalFilePath) {
                   desktopBridge.revealInFileManager(asset.originalFilePath).catch(() => {});
