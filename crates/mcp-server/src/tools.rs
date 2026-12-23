@@ -289,13 +289,13 @@ pub fn tool_definitions() -> Value {
         },
         {
             "name": "clean_script",
-            "description": "机械第一遍口播清理（对齐 OpenChatCut clean_script）：批量删除确定无意义语气词（呃/额/um/uh/er/ah，绝不误删「然后/所以/但是」等语义连接词）并分档压缩长停顿气口（silence=\"compress:300\"：句内短、短语间中、句间长，保留自然节奏层次），单步原子生效并同步 C1 字幕。复杂口误与重拍请在清理后重新 read_script 再用 apply_script 处理。",
+            "description": "机械第一遍口播清理（对齐 OpenChatCut clean_script）：批量删除确定无意义语气词（呃/额/um/uh/er/ah，绝不误删「然后/所以/但是」等语义连接词）并分档压缩长停顿气口（silence=\"compress:160\"：句内短、短语间中、句间长，保留自然节奏层次），单步原子生效并同步 C1 字幕。复杂口误与重拍请在清理后重新 read_script 再用 apply_script 处理。",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "track": { "type": "string", "description": "可选轨道 ID，默认自动选择主口播轨" },
                     "only": { "type": "string", "description": "可选 \"fillers\" | \"silence\" | \"fillers,silence\"，默认 \"fillers,silence\"" },
-                    "silence": { "type": "string", "description": "停顿压缩规则。推荐分档：\"compress:300\"（句内约 150~240ms、短语间 240~390ms、句间 390~510ms）、\"range:300-800\"（基准 300，句间上限 800）；\"max:400\" 为统一封顶（所有停顿一样长，节奏机械，仅在用户要求极致紧凑时使用）" },
+                    "silence": { "type": "string", "description": "停顿压缩规则。默认 \"compress:160\"（单人口播：句内约 80~130ms、短语间 130~210ms、句间 210~270ms，按听感计算，换气与余音都算停顿）；连麦 / 访谈 \"compress:200\"；要更紧凑 \"compress:120\"；课程 / 情绪表达 \"compress:300\"；\"max:400\" 为统一封顶（所有停顿一样长，节奏机械，仅在用户要求极致紧凑时使用）" },
                     "maxPauseSeconds": { "type": "number", "description": "统一封顶的最大停顿秒数（所有停顿压成一样长，节奏机械；一般优先用 silence 分档规则）" },
                     "removeFillers": { "type": "boolean", "description": "是否删除固定无意义口癖词，默认随 only 决定" },
                     "cutPadMs": { "type": "integer", "description": "切口呼吸余量（毫秒，0~200），默认 60" },

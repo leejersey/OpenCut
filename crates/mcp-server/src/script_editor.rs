@@ -1328,7 +1328,7 @@ fn split_spans_on_real_silences(
 ) -> usize {
     let trigger_ms = match rule {
         PauseRule::Cap(cap) => (cap + 120).max(480),
-        PauseRule::Tiered { sentence_max_ms, .. } => (sentence_max_ms + 80).max(750),
+        PauseRule::Tiered { sentence_max_ms, .. } => sentence_max_ms + 100,
     };
     const EDGE_KEEP_MS: u64 = 80;
     const MIN_KEEP_SPAN_MS: u64 = 80;
@@ -1441,6 +1441,50 @@ fn split_spans_on_real_silences(
 
     *spans = out;
     split_count
+}
+
+/// 最后按听感再量一遍：切点两侧从话音落下到下一句响起，超过目标的部分裁掉。
+/// 前面的规划依据逐字稿时间，字尾余音、换气、杂音都会让实际停顿比目标长
+fn tighten_audible_pauses(spans: &mut [PlannedSpan], sources: &SnapSources, rule: PauseRule, fps: f64) {
+    const LOOK_MS: u64 = 3000;
+    const MIN_SIDE_MS: u64 = 50;
+    let ms = |f: i64| (f.max(0) as f64 / fps * 1000.0).round() as u64;
+    for i in 1..spans.len() {
+        let (left, right) = spans.split_at_mut(i);
+        let (a, b) = (&mut left[i - 1], &mut right[0]);
+        if a.passthrough || b.passthrough {
+            continue;
+        }
+        let env = |id: &str| sources.get(id).and_then(|p| EnergyEnvelope::load(p));
+        let (Some(env_a), Some(env_b)) = (env(&a.asset_id), env(&b.asset_id)) else {
+            continue;
+        };
+        let ((a_start, a_end), (b_start, b_end)) = (a.frame_range(fps), b.frame_range(fps));
+        let (end_ms, start_ms) = (ms(a_end), ms(b_start));
+        // 整段都没有话音的不在这里处理，免得裁成空片段
+        let tail = env_a.silence_before(end_ms, LOOK_MS);
+        let head = env_b.silence_after(start_ms, LOOK_MS);
+        if end_ms.saturating_sub(tail) <= ms(a_start) + 80 || start_ms + head + 80 >= ms(b_end) {
+            continue;
+        }
+        let pause = tail + head;
+        let target = a.pause_after_ms.map_or(rule.target_ms(pause, PauseKind::Sentence), |t| t.min(pause));
+        if pause <= target + 40 {
+            continue;
+        }
+        // 两侧按比例各留一点：字尾余音与下一句起音都不能贴着切
+        let keep_tail = (target * 3 / 5).max(MIN_SIDE_MS).min(tail);
+        let keep_head = target.saturating_sub(keep_tail).max(MIN_SIDE_MS).min(head);
+        let keep_tail = target.saturating_sub(keep_head).max(keep_tail).min(tail);
+        if keep_tail < tail {
+            a.src_end_ms = end_ms - tail + keep_tail;
+            a.fixed_end_frame = None;
+        }
+        if keep_head < head {
+            b.src_start_ms = start_ms + head - keep_head;
+            b.fixed_start_frame = None;
+        }
+    }
 }
 
 /// 源上相连的两个旧片段能否合成一段：带动画，或画面 / 音量不同的片段必须各自保留，否则后一段的效果会丢失
@@ -1880,6 +1924,7 @@ fn write_spans_to_timeline(
         snap_planned_spans(&mut spans, store, sources);
         if let Some(rule) = internal_silence_rule {
             split_spans_on_real_silences(&mut spans, sources, rule);
+            tighten_audible_pauses(&mut spans, sources, rule, fps);
         }
         settle_planned_cuts(&mut spans, store, sources, fps, true);
     } else {
@@ -2697,8 +2742,8 @@ pub fn clean_timeline_script(
     let do_silence = only_norm.contains("silence") || silence_rule.is_some() || max_pause_seconds.is_some();
     let pause_rule = if do_silence {
         Some(parse_pause_rule(silence_rule, max_pause_seconds).unwrap_or(PauseRule::Tiered {
-            base_ms: 300,
-            sentence_max_ms: 510,
+            base_ms: 160,
+            sentence_max_ms: 272,
         }))
     } else {
         None
@@ -3118,7 +3163,7 @@ fn check_audio_cut_quality(doc: &ProjectDoc, tl: &Timeline, store: &ProjectStore
                 "severity": "info",
                 "code": "PAUSES_TOO_UNIFORM",
                 "finding": format!(
-                    "{} 个切点的停顿几乎一样长（变异系数 {:.2}），节奏有机械感；改用分档压缩 clean_script(silence=\"compress:300\") 让句间停顿长于句内",
+                    "{} 个切点的停顿几乎一样长（变异系数 {:.2}），节奏有机械感；改用分档压缩 clean_script(silence=\"compress:160\") 让句间停顿长于句内",
                     pauses.len(), cv
                 ),
             }));
@@ -3269,12 +3314,12 @@ pub fn validate_active_timeline(doc: &ProjectDoc, tl: &Timeline, store: &Project
         }
     }
 
-    // 4. 检查残留超长气口（> 1.1s）：先查 ASR 词间停顿，再查真实音频波形内部藏着的死寂静音（防 Whisper 吞静音漏检）
+    // 4. 检查残留超长气口（> 0.8s）：先查 ASR 词间停顿，再查真实音频波形内部藏着的死寂静音（防 Whisper 吞静音漏检）
     let snap_sources = snap_sources_for(doc);
     let mut reported_pause_secs: Vec<f64> = Vec::new();
     if let Ok(script) = build_timeline_script(doc, tl, store, None, true) {
         for (k, row) in script.rows.iter().enumerate() {
-            if row.pause_before_ms >= 1100 {
+            if row.pause_before_ms >= 800 {
                 reported_pause_secs.push(row.start_sec);
                 let prev = k.checked_sub(1).and_then(|p| script.rows[p].words.last());
                 let noisy = prev.zip(row.words.first()).is_some_and(|(p, n)| sound_between(&snap_sources, p, n, fps));
@@ -3313,7 +3358,7 @@ pub fn validate_active_timeline(doc: &ProjectDoc, tl: &Timeline, store: &Project
         let src_start_ms = ((clip.src_in_frame as f64) / fps * 1000.0).round().max(0.0) as u64;
         let src_end_ms = (((clip.src_in_frame as f64) + clip_ops::src_length(clip)) / fps * 1000.0).round() as u64;
         let local_sec = |ms: u64| speed.local_at(ms.saturating_sub(src_start_ms) as f64 / 1000.0 * fps) / fps;
-        for (sil_s, sil_e) in env.find_silences(src_start_ms, src_end_ms, 1200) {
+        for (sil_s, sil_e) in env.find_silences(src_start_ms, src_end_ms, 800) {
             let rel_sec = local_sec(sil_s);
             let tl_sec = (((clip.start_frame as f64) / fps + rel_sec) * 100.0).round() / 100.0;
             if reported_pause_secs.iter().any(|s| (*s - tl_sec).abs() < 0.8) {
@@ -3838,8 +3883,8 @@ mod tests {
     fn compressing_pauses_keeps_sound_the_transcript_missed() {
         let (mut doc, store) = seed_demo_project_and_store();
         let wav = std::env::temp_dir().join(format!("oc_unscripted_{}.wav", uuid::Uuid::new_v4().simple()));
-        // 说话 0.2-2.6 / 4.8-7.6 / 9-13；3.2-4.2 是没识别出来的声音；7.6-9 是真静音
-        let gate = "between(t,0.2,2.6)+between(t,3.2,4.2)+between(t,4.8,7.6)+between(t,9,13)";
+        // 说话 0.2-2.6 / 4.8-7.6 / 9-13；3.2-4.2 是没识别出来的声音；7.6-9 没人说话，中间有一口换气
+        let gate = "between(t,0.2,2.6)+between(t,3.2,4.2)+between(t,4.8,7.6)+0.02*between(t,8,8.6)+between(t,9,13)";
         let ok = std::process::Command::new(opencut_media_io::resolve_ffmpeg_bin())
             .args(["-v", "error", "-y", "-f", "lavfi", "-i"])
             .arg(format!("aevalsrc='0.3*sin(2*PI*300*t)*({gate})':d=16:s=16000"))
@@ -3860,7 +3905,7 @@ mod tests {
         };
         std::fs::remove_file(&wav).ok();
         assert!(heard(96, 126) >= 29, "3.2-4.2s 的声音应保留，实际 {} 帧", heard(96, 126));
-        assert!(heard(228, 270) <= 24, "1.4s 真静音应被压缩，实际 {} 帧", heard(228, 270));
+        assert!(heard(228, 270) <= 17, "1.4s 停顿应压到句间上限 510ms，换气不算说话，实际 {} 帧", heard(228, 270));
     }
 
     /// 每个新片段逐帧核对：播放的源内容与画面缩放都和重剪前同一处内容一致

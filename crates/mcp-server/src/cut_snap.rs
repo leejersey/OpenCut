@@ -20,7 +20,9 @@ const MAX_HEAD_SEARCH_MS: u64 = 300;
 /// 认定为「声音已停」所需的连续静音时长
 const QUIET_RUN_MS: u64 = 30;
 /// 吸附到静音后保留的呼吸余量
-pub const SNAP_PAD_MS: u64 = 20;
+pub const SNAP_PAD_MS: u64 = 60;
+/// 比说话声低这么多就听不出在说话了：句尾余音、换气、环境声都在这条线以下
+const SPEECH_GATE_DB: f32 = 20.0;
 /// 允许越过相邻字 ASR 边界的容差（相邻字的时间戳同样可能偏早）
 pub const NEIGHBOR_SLACK_MS: u64 = 60;
 
@@ -40,7 +42,7 @@ fn saved_envelope_path(path: &Path) -> Option<PathBuf> {
     use std::hash::{Hash, Hasher};
     let meta = std::fs::metadata(path).ok()?;
     let mut h = std::collections::hash_map::DefaultHasher::new();
-    (path, meta.len(), meta.modified().ok()?, BIN_MS, "energy-v1").hash(&mut h);
+    (path, meta.len(), meta.modified().ok()?, BIN_MS, "energy-v2").hash(&mut h);
     Some(crate::tools::data_dir().join("cache").join("energy").join(format!("{:016x}.bin", h.finish())))
 }
 
@@ -87,7 +89,7 @@ impl EnergyEnvelope {
         if self.speech_db - self.floor_db < 12.0 {
             return None;
         }
-        Some((self.floor_db + 8.0).clamp(self.floor_db + 4.0, self.speech_db - 16.0))
+        Some((self.floor_db + 8.0).max(self.speech_db - SPEECH_GATE_DB).min(self.speech_db - 15.0))
     }
 
     /// 扫描 `[start_ms, end_ms)` 内所有真实持续时长 >= `min_silence_ms` 的静音区间。
@@ -203,7 +205,8 @@ impl EnergyEnvelope {
             .unwrap_or(self.floor_db)
     }
 
-    /// 静音门限：以切点附近 ±2s 的局部底噪（房间环境声）为基准 +8dB，且至少比附近说话电平低 15dB。
+    /// 说话与停顿的分界：以切点附近 ±2s 的局部底噪（房间环境声）为基准 +8dB，且比附近说话电平低 15~20dB。
+    /// 安静的录音里只看底噪会把句尾余音和换气都当成说话，停顿量短、留得过长；所以还要看离说话声差多少。
     /// 不用全局底噪：片头片尾的数字静音会把门限拉得过低，导致在有环境声的素材上永远等不到「静音」。
     pub fn threshold_near(&self, ms: u64) -> f32 {
         let lo = ms.saturating_sub(2000) / BIN_MS;
@@ -219,7 +222,9 @@ impl EnergyEnvelope {
         window.sort_by(|a, b| a.total_cmp(b));
         let local_floor = window[window.len() / 10];
         let speech_level = window[window.len() * 9 / 10];
-        (local_floor + 8.0).min(speech_level - 15.0)
+        // 附近大半是停顿时，局部的「说话电平」会偏低，用全片说话电平兜底
+        let speech_level = speech_level.max(self.speech_db - 8.0);
+        (local_floor + 8.0).max(speech_level - SPEECH_GATE_DB).min(speech_level - 15.0)
     }
 
     /// 这一格是不是在发声。环境声起伏大时单格会冒尖，所以还要看前后 50ms 的平均
@@ -251,15 +256,16 @@ impl EnergyEnvelope {
 
     /// `[lo, hi)` 内是否有发音
     pub fn has_speech(&self, lo: u64, hi: u64) -> bool {
-        let thr = self.threshold_near(lo);
-        let mut t = lo;
-        while t < hi {
-            if self.voiced_at(t, thr) {
-                return true;
-            }
-            t += BIN_MS;
-        }
-        false
+        self.voiced_above(lo, hi, self.threshold_near(lo))
+    }
+
+    fn voiced_above(&self, lo: u64, hi: u64, thr: f32) -> bool {
+        (lo..hi).step_by(BIN_MS as usize).any(|t| self.voiced_at(t, thr))
+    }
+
+    /// 切在这里会不会听出吞字：余音正好落在分界线上下时不算，要明显高出才算
+    fn clips_speech(&self, lo: u64, hi: u64) -> bool {
+        self.voiced_above(lo, hi, self.threshold_near(lo) + 4.0)
     }
 
     /// `[lo, hi)` 内的各段发声；间隔短于 `min_gap_ms` 的连成一段，不足 40ms 的杂音忽略
@@ -316,7 +322,7 @@ impl EnergyEnvelope {
         let mut t = asr_end;
         while t <= hi {
             if self.quiet_run_from(t, thr) {
-                return (t + SNAP_PAD_MS).min(hi).max(asr_end);
+                return (t + self.silence_after(t, SNAP_PAD_MS).max(BIN_MS)).min(hi).max(asr_end);
             }
             t += BIN_MS;
         }
@@ -331,7 +337,7 @@ impl EnergyEnvelope {
         let mut t = asr_start + 2 * BIN_MS;
         while t >= lo + QUIET_RUN_MS {
             if self.quiet_run_from(t - QUIET_RUN_MS, thr) {
-                return t.saturating_sub(SNAP_PAD_MS).max(lo).min(asr_start);
+                return (t - self.silence_before(t, SNAP_PAD_MS).max(BIN_MS)).max(lo).min(asr_start);
             }
             t -= BIN_MS;
         }
@@ -420,12 +426,12 @@ pub struct CutSide<'a> {
 impl CutSide<'_> {
     /// 在 `ms` 结束时，字尾是否被截断
     pub fn tail_cut(&self, ms: u64) -> bool {
-        self.env.has_speech(ms.saturating_sub(20), ms)
+        self.env.clips_speech(ms.saturating_sub(20), ms)
     }
 
     /// 从 `ms` 开始时，字头是否被截断
     pub fn head_cut(&self, ms: u64) -> bool {
-        self.env.has_speech(ms, ms + 20)
+        self.env.clips_speech(ms, ms + 20)
     }
 }
 
@@ -435,12 +441,16 @@ impl CutSide<'_> {
 pub fn settle_cut(a: CutSide, end_f: i64, b: CutSide, start_f: i64, same_asset: bool, fps: f64) -> (i64, i64) {
     let ms = |f: i64| (f.max(0) as f64 / fps * 1000.0).round() as u64;
     let (end_ms, start_ms) = (ms(end_f), ms(start_f));
+    let forward = same_asset && start_f > end_f;
+    let only_pause = forward && a.bounds.is_some_and(|w| !w.any_between(end_ms, start_ms));
+    // 只省下一两帧的停顿不值得切一刀
+    if only_pause && start_ms - end_ms <= 70 {
+        return (start_f, start_f);
+    }
     let (tail, head) = (a.tail_cut(end_ms), b.head_cut(start_ms));
     if (!tail && !head) || (same_asset && end_f == start_f) {
         return (end_f, start_f);
     }
-    let forward = same_asset && start_f > end_f;
-    let only_pause = forward && a.bounds.is_some_and(|w| !w.any_between(end_ms, start_ms));
     let (hi, lo) = if only_pause {
         (start_ms, end_ms)
     } else {
@@ -491,9 +501,9 @@ mod tests {
         // 实际发音 1000~1300ms，ASR 说 1000~1180（偏早 120ms）
         let env = env_with_speech(&[(1000, 1300), (2000, 2400)], 4000);
         let end = env.snap_end(1180, 2000);
-        assert!((1300..=1330).contains(&end), "尾音应保留到 ~1300ms，实际 {end}");
+        assert!((1340..=1370).contains(&end), "尾音应保留到收住后再留一点，实际 {end}");
         let start = env.snap_start(2030, 1300);
-        assert!((1970..=2000).contains(&start), "开头应提前到起音前，实际 {start}");
+        assert!((1930..=1960).contains(&start), "开头应提前到起音前，实际 {start}");
     }
 
     #[test]
@@ -560,6 +570,23 @@ mod tests {
         let words = WordBounds::new(vec![(1000, 1300), (1300, 1600), (1600, 1900)]);
         let side = CutSide { env: &env, bounds: Some(&words) };
         assert_eq!(settle_cut(side, 40, side, 47, true, 30.0), (40, 47));
+    }
+
+    #[test]
+    fn room_tail_and_breath_count_as_pause() {
+        // 说话 -20，底噪 -60；句尾余音 200ms 从 -42 降到 -55，中间一口气 -46
+        let db: Vec<f32> = (0..900)
+            .map(|b| match b {
+                100..300 | 420..700 => -20.0,
+                300..320 => -42.0 - (b - 300) as f32 * 0.65,
+                360..380 => -46.0,
+                _ => -60.0,
+            })
+            .collect();
+        let env = EnergyEnvelope::from_db(db);
+        assert_eq!(env.silence_after(3000, 3000), 1200);
+        assert_eq!(env.silence_before(4200, 3000), 1200);
+        assert_eq!(env.find_silences(1000, 7000, 400), [(3000, 4200)]);
     }
 
     #[test]

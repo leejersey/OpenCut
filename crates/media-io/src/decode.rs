@@ -117,7 +117,8 @@ pub fn parse_ebur128_integrated(text: &str) -> Option<f64> {
 
 /// 计算音频能量包络：每 `bin_ms` 毫秒一个 RMS 值（dBFS），用于把剪辑切点吸附到真实静音处
 pub fn compute_energy_envelope(path: &Path, bin_ms: u32) -> MediaIoResult<Vec<f32>> {
-    const SR: u32 = 8_000;
+    // s / sh / x / q 这类声母的能量大多在 4kHz 以上：采样率再低就会被当成静音
+    const SR: u32 = 16_000;
     let samples = extract_pcm_f32(path, SR, 1)?;
     let per_bin = ((SR as u64 * bin_ms.max(1) as u64) / 1000).max(1) as usize;
     Ok(samples
