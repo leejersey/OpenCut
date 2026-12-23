@@ -16,6 +16,12 @@ export const LOOKAHEAD_SEC = 2.5;
 /** 切点前多久开始真正播放预跑（覆盖系统播放器起播延迟并留出对齐时间） */
 export const PREROLL_RUN_SEC = 1.0;
 
+/**
+ * 片段播完后，它的槽位至少保留这么久才装下一段。换素材会立刻清空该 <video> 的画面，
+ * 而切换显示要等下一次屏幕合成才生效：在切点同时做这两件事，屏幕上会闪一帧黑
+ */
+export const RELEASE_HOLD_SEC = 0.2;
+
 export type SlotMode = "active" | "preroll" | "idle";
 
 export interface PlannedSlot {
@@ -95,10 +101,17 @@ export function planTrackSlots(
       k -= 1;
     }
   }
-  // 3) 其余放进空闲槽：优先空槽，其次装着已不需要片段的槽
+  // 3) 其余放进空闲槽：优先空槽，其次装着已不需要片段的槽；刚下场的槽先不动（预跑晚一点安排即可）
+  const justLeft = (s: PlannedSlot) => {
+    const c = byId.get(s.clipId);
+    const since = c ? frame - (c.startFrame + c.durationInFrames) : -1;
+    return since >= 0 && since < RELEASE_HOLD_SEC * Math.max(1, fps);
+  };
   for (const w of pending) {
     let at = slots.findIndex((s, i) => !used.has(i) && s === null);
-    if (at < 0) at = slots.findIndex((s, i) => !used.has(i) && (s === null || !wantedIds.has(s.clipId)));
+    if (at < 0) at = slots.findIndex((s, i) => !used.has(i) && s !== null && !wantedIds.has(s.clipId) && !justLeft(s));
+    // 当前片段必须马上有槽
+    if (at < 0 && w.mode === "active") at = slots.findIndex((s, i) => !used.has(i) && s !== null && !wantedIds.has(s.clipId));
     if (at < 0) continue;
     place(w.clip, w.mode, at);
   }

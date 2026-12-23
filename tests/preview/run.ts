@@ -209,7 +209,7 @@ async function main() {
       const say = (t: string) => lines.push(t);
       const dir = join(shots, pass.name);
       mkdirSync(dir, { recursive: true });
-      writeFileSync(join(web, `plan_${pass.name}.json`), JSON.stringify({ doc, editProxyMap: pass.proxies, seeks, plays: argv.includes("--no-play") ? [] : [[0, end - 2]], late: argv.includes("--late"), trace: argv.includes("--trace") }));
+      writeFileSync(join(web, `plan_${pass.name}.json`), JSON.stringify({ doc, editProxyMap: pass.proxies, seeks, plays: argv.includes("--no-play") ? [] : opt("--play") ? opt("--play")!.split(",").map((r) => r.split("-").map(Number)) : [[0, end - 2]], late: argv.includes("--late"), trace: argv.includes("--trace") }));
       const t0 = Date.now();
       const host = spawn(hostBin, [`http://127.0.0.1:${port}/web/page.html?plan=${encodeURIComponent(`plan_${pass.name}.json`)}`, dir], { stdio: ["ignore", "pipe", "inherit"] });
       const guard = setTimeout(() => host.kill(), 180_000);
@@ -225,8 +225,6 @@ async function main() {
       clearTimeout(guard);
 
       const problems: Array<{ shot: Shot; why: string; score: number }> = [];
-      const flashes: typeof problems = [];
-      let lastDark: { p: (typeof problems)[number]; counted: boolean } | null = null;
       const scores: number[] = [];
       for (const s of got) {
         const img = readFileSync(join(dir, `${s.snap}.rgba`));
@@ -236,13 +234,7 @@ async function main() {
           for (let f = Math.max(0, s.from - PLAY_SLACK); f <= Math.min(exportFrames - 1, s.to + PLAY_SLACK); f += 1)
             exportCells(f).forEach((v, k) => (floor[k] = Math.min(floor[k], v)));
           const dark = shown.reduce((n, v, k) => n + (v < 8 && floor[k] > 24 ? 1 : 0), 0);
-          if (dark > 0) {
-            // 连续两张都黑才算问题；单张闪黑可能只是截图恰好落在切换瞬间，列为提示
-            const p = { shot: s, why: `${dark}/${shown.length} 块画面是黑的`, score: 255 };
-            if (lastDark) problems.push(...(lastDark.counted ? [] : [lastDark.p]), p);
-            else flashes.push(p);
-            lastDark = { p, counted: lastDark !== null };
-          } else lastDark = null;
+          if (dark > 0) problems.push({ shot: s, why: `闪黑：${dark}/${shown.length} 块画面是黑的`, score: 255 });
           continue;
         }
         const best = diff(img, 4, exportAt(s.from));
@@ -267,7 +259,7 @@ async function main() {
       say(
         `\n[${pass.name}] 停住 ${got.length - played} 处、播放中抽查 ${played} 处，${problems.length} 处不一致，${errors.length} 个错误（${((Date.now() - t0) / 1000).toFixed(0)}s，色差中位 ${scores[scores.length >> 1]?.toFixed(1)}）`
       );
-      for (const p of flashes) say(`  提示 播到 ${p.shot.from}~${p.shot.to} 帧 [${describe(p.shot.from)}] 单张 ${p.why}`);
+      if (argv.includes("--trace")) writeFileSync(join(WORK, `trace_${pass.name}.json`), JSON.stringify({ got, dark: problems.map((p) => p.shot.snap) }));
       for (const e of new Set(errors)) say(`  错误 ${e.slice(0, 300)}`);
       for (const [k, p] of problems.entries()) {
         const at = p.shot.from === p.shot.to ? `${p.shot.from}` : `${p.shot.from}~${p.shot.to}`;

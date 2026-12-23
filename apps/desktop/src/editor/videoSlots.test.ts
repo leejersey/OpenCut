@@ -26,10 +26,15 @@ test("crossing a cut flips the preroll slot to active without moving clips", () 
   const before = planTrackSlots(jumpCuts, 29, 30, [null, null, null]);
   const ids = before.map((s) => s?.clipId ?? null);
   const after = planTrackSlots(jumpCuts, 30, 30, ids);
-  // c1 留在原槽直接转为当前（不换槽、不 seek）；c0 腾出的槽立刻装下一个片段 c3，让它有最长的预跑时间
-  assert.deepEqual(after.map((s) => s && `${s.clipId}:${s.mode}`), ["c3:preroll", "c1:active", "c2:preroll"]);
-  const later = planTrackSlots(jumpCuts, 35, 30, after.map((s) => s?.clipId ?? null));
-  assert.deepEqual(later, after, "切点之间槽位稳定不变");
+  // c1 留在原槽直接转为当前（不换槽、不 seek）；c0 刚下场，它的槽先不动（立刻换素材会闪一帧黑）
+  const show = (slots: typeof after) => slots.map((s) => s && `${s.clipId}:${s.mode}`);
+  assert.deepEqual(show(after), ["c0:idle", "c1:active", "c2:preroll"]);
+  const ids2 = after.map((s) => s?.clipId ?? null);
+  assert.deepEqual(planTrackSlots(jumpCuts, 35, 30, ids2), after, "保留期内槽位稳定不变");
+  // 0.2 秒后装下一个片段 c3，离它开始还有 1.8 秒，足够预跑
+  assert.deepEqual(show(planTrackSlots(jumpCuts, 36, 30, ids2)), ["c3:preroll", "c1:active", "c2:preroll"]);
+  // 跳到没有预备好的片段时，当前片段不等保留期
+  assert.equal(planTrackSlots(jumpCuts, 151, 30, ["c4", "c2", "c3"]).filter((s) => s?.mode === "active")[0]?.clipId, "c5");
 });
 
 test("in-place continuous splits reuse the same slot and need no preroll", () => {

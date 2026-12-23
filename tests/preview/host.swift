@@ -48,6 +48,16 @@ final class Host: NSObject, NSApplicationDelegate, WKScriptMessageHandlerWithRep
         switch kind {
         case "snap":
             let name = body["name"] as? String ?? "frame"
+            if body["screen"] as? Bool == true {
+                guard let cg = onScreen() else { return replyHandler(nil, "取不到窗口画面") }
+                do {
+                    try rgba(cg).write(to: out.appendingPathComponent("\(name).rgba"))
+                    replyHandler(true, nil)
+                } catch {
+                    replyHandler(nil, "\(error)")
+                }
+                return
+            }
             let cfg = WKSnapshotConfiguration()
             cfg.afterScreenUpdates = body["fresh"] as? Bool ?? true
             web.takeSnapshot(with: cfg) { image, error in
@@ -71,6 +81,15 @@ final class Host: NSObject, NSApplicationDelegate, WKScriptMessageHandlerWithRep
         default:
             replyHandler(nil, "未知消息 \(kind)")
         }
+    }
+
+    /// 系统合成器里本窗口此刻的画面（即屏幕上实际显示的；只取自己的窗口，不需要录屏权限）
+    func onScreen() -> CGImage? {
+        typealias Capture = @convention(c) (CGRect, UInt32, UInt32, UInt32) -> Unmanaged<CGImage>?
+        guard let f = dlsym(UnsafeMutableRawPointer(bitPattern: -2), "CGWindowListCreateImage") else { return nil }
+        let includingWindow: UInt32 = 1 << 3
+        let ignoreFraming: UInt32 = 1 << 0
+        return unsafeBitCast(f, to: Capture.self)(.null, includingWindow, UInt32(window.windowNumber), ignoreFraming)?.takeRetainedValue()
     }
 
     /// 缩到比对用的小图，统一换算到 sRGB

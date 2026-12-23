@@ -92,7 +92,7 @@ async function settle(): Promise<boolean> {
   const deadline = performance.now() + 5000;
   let quiet = 0;
   while (performance.now() < deadline) {
-    const videos = [...document.querySelectorAll("video")].filter((v) => v.style.opacity !== "0");
+    const videos = [...document.querySelectorAll("video")].filter((v) => Number(v.style.opacity || 1) > 0.01);
     const images = [...document.querySelectorAll("img")];
     const ready =
       pending === 0 && videos.every((v) => !v.seeking && v.readyState >= 2) && images.every((i) => i.complete && i.naturalWidth > 0);
@@ -102,6 +102,11 @@ async function settle(): Promise<boolean> {
   }
   return false;
 }
+
+const videoState = () =>
+  [...document.querySelectorAll("video")].map(
+    (v) => `${v.style.opacity || 1}${v.paused ? "停" : "播"}${v.seeking ? "找" : ""} t=${v.currentTime.toFixed(3)} rs${v.readyState} ${decodeURIComponent(v.src).split("/").pop()?.slice(0, 9)}`
+  );
 
 async function main() {
   await loadEngine();
@@ -118,8 +123,7 @@ async function main() {
     await host({ kind: "snap", name });
     await log({ snap: name, mode: "seek", from: frame, to: frame, settled });
     if (plan.trace) {
-      const videos = [...document.querySelectorAll("video")].map((v) => `${v.style.opacity || 1} t=${v.currentTime.toFixed(4)} rs=${v.readyState} ${v.videoWidth}x${v.videoHeight} ${decodeURIComponent(v.src).split("/").pop()?.slice(0, 16)}`);
-      await log({ late: frame, videos });
+      await log({ late: frame, videos: videoState() });
     }
     if (plan.late) {
       const state = [...document.querySelectorAll("video")].map((v) => `${v.style.opacity || 1}:${v.currentTime.toFixed(4)}:rs${v.readyState}:${v.style.zIndex}`);
@@ -137,9 +141,12 @@ async function main() {
     while (live.playing && live.frame < to && performance.now() < deadline) {
       const name = `play_${String(n++).padStart(4, "0")}`;
       const before = live.frame;
-      await host({ kind: "snap", name });
-      await log({ snap: name, mode: "play", from: before, to: live.frame, settled: true });
-      await sleep(25);
+      const t0 = performance.now();
+      const state = plan.trace ? videoState() : undefined;
+      // 取屏幕合成器里的画面：网页截图会等画面就绪，拍不到切换瞬间的闪黑
+      await host({ kind: "snap", name, screen: true });
+      await log({ snap: name, mode: "play", from: before, to: live.frame, settled: true, ms: Math.round(performance.now() - t0), state });
+      await sleep(4);
     }
     if (live.frame < to) await log({ error: `播放卡住：从 ${from} 播到 ${live.frame} 就停了（应到 ${to}）` });
     live.play(false);
