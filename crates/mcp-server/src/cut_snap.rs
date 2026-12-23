@@ -22,7 +22,7 @@ const QUIET_RUN_MS: u64 = 30;
 /// 吸附到静音后保留的呼吸余量
 pub const SNAP_PAD_MS: u64 = 20;
 /// 允许越过相邻字 ASR 边界的容差（相邻字的时间戳同样可能偏早）
-const NEIGHBOR_SLACK_MS: u64 = 60;
+pub const NEIGHBOR_SLACK_MS: u64 = 60;
 
 pub struct EnergyEnvelope {
     db: Vec<f32>,
@@ -241,6 +241,12 @@ impl EnergyEnvelope {
         false
     }
 
+    /// `[lo, hi)` 内接近说话音量的总时长：比常见底噪、呼吸声高得多，用来认出没被识别成文字的人声
+    pub fn loud_ms(&self, lo: u64, hi: u64) -> u64 {
+        let thr = (self.speech_db - 14.0).max(self.floor_db + 10.0);
+        (lo / BIN_MS..hi / BIN_MS).filter(|b| self.db.get(*b as usize).is_some_and(|v| *v >= thr)).count() as u64 * BIN_MS
+    }
+
     /// 从 `ms` 往前，到最近一次发音结束之间的静音时长（最多看 `max_ms`）
     pub fn silence_before(&self, ms: u64, max_ms: u64) -> u64 {
         let thr = self.threshold_near(ms);
@@ -323,10 +329,10 @@ impl WordBounds {
         self.words.get(idx).map(|w| w.0)
     }
 
-    /// 严格在 `end_ms` 之后开始的下一个字的开始时间（+容差），作为结尾搜索上限
+    /// `end_ms` 之后（含紧接着）的下一个字的开始时间（+容差），作为结尾搜索上限。
+    /// 不少识别结果里相邻字首尾相连，紧接着的字也必须算，否则会越过它把删掉的字带回来
     pub fn next_start_after(&self, end_ms: u64) -> Option<u64> {
-        let idx = self.words.partition_point(|w| w.0 <= end_ms);
-        self.words.get(idx).map(|w| w.0 + NEIGHBOR_SLACK_MS)
+        self.next_word_start(end_ms).map(|s| s + NEIGHBOR_SLACK_MS)
     }
 
     /// 严格在 `start_ms` 之前结束的上一个字的结束时间（-容差），作为开头搜索下限
@@ -398,6 +404,14 @@ mod tests {
         let (_, end) = snap_span(&env, Some(&bounds), 1000, 1180);
         assert!(end <= 1250 + NEIGHBOR_SLACK_MS, "不得越过下一个字，实际 {end}");
         assert!((1230..=1260).contains(&end), "应切在能量谷底，实际 {end}");
+    }
+
+    #[test]
+    fn snapping_stops_at_a_word_that_follows_without_a_gap() {
+        let env = env_with_speech(&[(1000, 1700)], 4000);
+        let bounds = WordBounds::new(vec![(1000, 1200), (1200, 1400), (1400, 1700)]);
+        let (_, end) = snap_span(&env, Some(&bounds), 1000, 1200);
+        assert!(end <= 1200 + NEIGHBOR_SLACK_MS, "实际 {end}");
     }
 
     #[test]

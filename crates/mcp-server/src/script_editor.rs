@@ -10,7 +10,7 @@
 //! 4. **改完必自查**：`validate_timeline` 提供确定性技术质检（黑缝/重叠/缺文件/字幕越界/超长行/残留长气口）
 //!    并输出跳剪切点帧列表供 `view_timeline_frames` 看图复核。
 
-use crate::cut_snap::{frames_covering, snap_span, EnergyEnvelope, WordBounds, SNAP_PAD_MS};
+use crate::cut_snap::{frames_covering, snap_span, EnergyEnvelope, WordBounds, NEIGHBOR_SLACK_MS, SNAP_PAD_MS};
 use crate::caption_sync::{sync_captions, AutoCaptions, CaptionMapping, CaptionSeg};
 use crate::ripple::{carry_transitions, clear_captions_in_span, is_caption_item, ripple_linked_items, RippleMap, RippleSeg};
 use opencut_core::{
@@ -58,6 +58,13 @@ pub struct BuiltScript {
     pub rows: Vec<ScriptSegRow>,
     pub show_silence: bool,
     pub total_duration_sec: f64,
+}
+
+impl BuiltScript {
+    /// 按播放顺序能听到的全部字
+    fn played(&self) -> Vec<&ScriptWord> {
+        self.rows.iter().flat_map(|r| r.words.iter()).collect()
+    }
 }
 
 fn is_cjk(ch: char) -> bool {
@@ -449,7 +456,7 @@ pub fn apply_transcript_edits(
         .find(|t| t.id == active_id)
         .ok_or_else(|| "未找到活跃时间轴".to_string())?;
     let (clip_count, new_duration_sec, synced) =
-        commit_word_sequence_to_timeline(tl, store, &built.track_id, &kept, 60, true, true, Some(&snap_sources), None)?;
+        commit_word_sequence_to_timeline(tl, store, &built.track_id, &built.played(), &kept, 60, true, true, Some(&snap_sources), None)?;
     Ok(json!({
         "applied": true,
         "trackId": built.track_id,
@@ -583,6 +590,7 @@ pub fn build_timeline_script(
 
     // 收集当前时间轴播放顺序下实际可听见的全部词
     let mut playable_words: Vec<ScriptWord> = Vec::new();
+    let residue_ms = NEIGHBOR_SLACK_MS + (1000.0 / fps).ceil() as u64;
     for clip in &clips {
         let Some(aid) = clip.source_asset_id.as_deref() else {
             continue;
@@ -610,6 +618,10 @@ pub fn build_timeline_script(
             let starts_inside_near_end =
                 w.start_ms >= clip_src_start_ms && w.end_ms > clip_src_end_ms && overlap_ms >= 30;
             if overlap_ms * 2 < word_len_ms && !starts_inside_near_end {
+                continue;
+            }
+            // 切点吸附允许越过相邻字的 ASR 边界（再加一帧取整）：很短的字只剩这点残留时，视为已被剪掉
+            if overlap_ms <= residue_ms && overlap_ms * 5 < word_len_ms * 4 {
                 continue;
             }
             let clamped_e = clamped_e.max(clamped_s + 20);
@@ -991,6 +1003,11 @@ struct PlannedSpan {
     /// 吸附得到的真实发音起止（无能量包络时为 None）
     speech_start_ms: Option<u64>,
     speech_end_ms: Option<u64>,
+    /// 沿用旧时间轴上的入点 / 出点（源帧）：那里本来就是切点或片段边缘，不再吸附、不重新取整
+    fixed_start_frame: Option<i64>,
+    fixed_end_frame: Option<i64>,
+    /// 口播轨上没有台词的片段（空镜、图片、无转写的视频等）：原样保留，只随前后内容移动
+    passthrough: bool,
     label: String,
 }
 
@@ -1008,9 +1025,56 @@ impl PlannedSpan {
             pause_after_ms: None,
             speech_start_ms: None,
             speech_end_ms: None,
+            fixed_start_frame: None,
+            fixed_end_frame: None,
+            passthrough: false,
             label: label.unwrap_or_else(|| "口播片段".into()),
         }
     }
+
+    fn passthrough(item: &TimelineItem, fps: f64) -> Self {
+        let (start_ms, end_ms) = clip_source_ms(item, fps);
+        Self {
+            template: item.clone(),
+            asset_id: item.source_asset_id.clone().unwrap_or_default(),
+            src_start_ms: start_ms,
+            src_end_ms: end_ms,
+            first_word_start_ms: start_ms,
+            last_word_end_ms: end_ms,
+            pause_after_ms: None,
+            speech_start_ms: None,
+            speech_end_ms: None,
+            fixed_start_frame: None,
+            fixed_end_frame: None,
+            passthrough: true,
+            label: String::new(),
+        }
+    }
+}
+
+/// 口播轨上可以带台词的片段（重剪时整体替换）
+fn is_speech_clip(i: &TimelineItem, track_id: &str) -> bool {
+    i.track_id == track_id
+        && !i.disabled
+        && matches!(i.kind, ClipKind::Video | ClipKind::Audio)
+        && i.source_asset_id.is_some()
+}
+
+/// 口播轨上的非口播画面（图片、复合片段、动画等）：占着时间，重剪时必须跟着前后内容一起移动
+fn is_still_clip(i: &TimelineItem, track_id: &str) -> bool {
+    i.track_id == track_id
+        && !i.disabled
+        && matches!(i.kind, ClipKind::Image | ClipKind::Solid | ClipKind::MotionGraphic | ClipKind::Sequence)
+}
+
+fn src_out_frame(i: &TimelineItem) -> i64 {
+    (i.src_in_frame as f64 + clip_ops::src_length(i)).round() as i64
+}
+
+/// 片段播放的源区间（毫秒）
+fn clip_source_ms(i: &TimelineItem, fps: f64) -> (u64, u64) {
+    let ms = |f: i64| (f.max(0) as f64 / fps * 1000.0).round() as u64;
+    (ms(i.src_in_frame), ms(src_out_frame(i)))
 }
 
 /// 切点吸附所需的素材路径（asset_id → 本地文件）；None 表示不吸附
@@ -1030,7 +1094,7 @@ pub(crate) fn snap_sources_for(doc: &ProjectDoc) -> SnapSources {
 /// 按源音频能量把各段首尾吸附到真实静音（修正 ASR 时间戳偏早导致的吞字），并消除相邻段在源上的重叠
 fn snap_planned_spans(spans: &mut [PlannedSpan], store: &ProjectStore, sources: &SnapSources) {
     let mut bounds_cache: HashMap<String, Option<WordBounds>> = HashMap::new();
-    for sp in spans.iter_mut() {
+    for sp in spans.iter_mut().filter(|sp| !sp.passthrough) {
         let Some(path) = sources.get(&sp.asset_id) else {
             continue;
         };
@@ -1056,8 +1120,13 @@ fn snap_planned_spans(spans: &mut [PlannedSpan], store: &ProjectStore, sources: 
             .as_ref()
             .and_then(|b| b.next_start_after(sp.last_word_end_ms))
             .unwrap_or(u64::MAX);
-        sp.src_start_ms = sp.src_start_ms.min(ns).max(lo.min(ns));
-        sp.src_end_ms = sp.src_end_ms.max(ne).min(hi.max(ne));
+        if sp.fixed_start_frame.is_none() {
+            sp.src_start_ms = sp.src_start_ms.min(ns).max(lo.min(ns));
+        }
+        if sp.fixed_end_frame.is_none() {
+            // 有意保留的停顿可以比吸附结果更长，但不越过下一个字
+            sp.src_end_ms = sp.src_end_ms.max(ne).min(hi.max(ne));
+        }
         sp.speech_start_ms = Some(ns + SNAP_PAD_MS.min(sp.first_word_start_ms.saturating_sub(ns)));
         sp.speech_end_ms = Some(ne.saturating_sub(SNAP_PAD_MS).max(sp.last_word_end_ms));
     }
@@ -1074,7 +1143,7 @@ fn apply_precise_pauses(spans: &mut [PlannedSpan]) {
         let Some(target) = a.pause_after_ms else {
             continue;
         };
-        if a.asset_id != b.asset_id || b.first_word_start_ms <= a.last_word_end_ms {
+        if b.passthrough || a.asset_id != b.asset_id || b.first_word_start_ms <= a.last_word_end_ms {
             continue;
         }
         let (Some(real_end), Some(real_start)) = (a.speech_end_ms, b.speech_start_ms) else {
@@ -1100,11 +1169,14 @@ fn dedupe_adjacent_overlap(spans: &mut [PlannedSpan]) {
     for i in 1..spans.len() {
         let (prev, cur) = spans.split_at_mut(i);
         let (a, b) = (&prev[i - 1], &mut cur[0]);
-        if a.asset_id == b.asset_id
+        if !a.passthrough
+            && !b.passthrough
+            && a.asset_id == b.asset_id
             && b.src_start_ms < a.src_end_ms
             && b.src_start_ms >= a.src_start_ms
         {
             b.src_start_ms = a.src_end_ms;
+            b.fixed_start_frame = None;
             b.src_end_ms = b.src_end_ms.max(b.src_start_ms + 40);
         }
     }
@@ -1128,6 +1200,10 @@ fn split_spans_on_real_silences(
     let mut split_count: usize = 0;
 
     for sp in spans.drain(..) {
+        if sp.passthrough {
+            out.push(sp);
+            continue;
+        }
         let Some(path) = sources.get(&sp.asset_id) else {
             out.push(sp);
             continue;
@@ -1169,6 +1245,10 @@ fn split_spans_on_real_silences(
                     let mut piece = sp.clone();
                     piece.src_start_ms = cur_start;
                     piece.src_end_ms = trim_end;
+                    piece.fixed_end_frame = None;
+                    if cur_start != sp.src_start_ms {
+                        piece.fixed_start_frame = None;
+                    }
                     piece.first_word_start_ms = piece.first_word_start_ms.clamp(cur_start, trim_end);
                     piece.last_word_end_ms = piece.last_word_end_ms.clamp(cur_start, trim_end);
                     produced.push(piece);
@@ -1190,6 +1270,10 @@ fn split_spans_on_real_silences(
                 let mut left_piece = sp.clone();
                 left_piece.src_start_ms = cur_start;
                 left_piece.src_end_ms = left_end;
+                left_piece.fixed_end_frame = None;
+                if cur_start != sp.src_start_ms {
+                    left_piece.fixed_start_frame = None;
+                }
                 left_piece.first_word_start_ms = left_piece.first_word_start_ms.clamp(cur_start, left_end);
                 left_piece.last_word_end_ms = left_end.saturating_sub(half).max(cur_start);
                 left_piece.pause_after_ms = Some(keep);
@@ -1202,6 +1286,9 @@ fn split_spans_on_real_silences(
         if orig_end > cur_start + MIN_KEEP_SPAN_MS {
             let mut tail = sp.clone();
             tail.src_start_ms = cur_start;
+            if cur_start != sp.src_start_ms {
+                tail.fixed_start_frame = None;
+            }
             tail.src_end_ms = orig_end;
             tail.first_word_start_ms = tail.first_word_start_ms.clamp(cur_start, orig_end);
             tail.last_word_end_ms = tail.last_word_end_ms.clamp(cur_start, orig_end);
@@ -1232,11 +1319,24 @@ fn can_merge(a: &TimelineItem, b: &TimelineItem) -> bool {
             && (a.playback_rate - b.playback_rate).abs() < 0.001)
 }
 
+/// `[lo, hi)` 内有没有不属于任何台词的明显声音（没识别出来的话、笑声等）。
+/// 去掉两头各一小段：前一个字的尾音、后一个字的起音常落在 ASR 时间之外。
+fn has_unscripted_sound(snap: Option<&SnapSources>, asset_id: &str, lo: u64, hi: u64) -> bool {
+    let (lo, hi) = (lo + 250, hi.saturating_sub(150));
+    if hi <= lo {
+        return false;
+    }
+    snap.and_then(|s| s.get(asset_id))
+        .and_then(|p| EnergyEnvelope::load(p))
+        .is_some_and(|env| env.loud_ms(lo, hi) >= 300)
+}
+
 /// 根据保留词列表与目标最大停顿限制，将连续词合并为平滑的源素材时间区间并写入时间轴 + 同步 C1 字幕
 fn commit_word_sequence_to_timeline(
     tl: &mut Timeline,
     store: &ProjectStore,
     track_id: &str,
+    played: &[&ScriptWord], // 重剪前按播放顺序能听到的全部字
     kept_units: &[(ScriptWord, Option<u64>)], // (word, 可选紧随其前的最大保留停顿 ms)
     cut_pad_ms: u64,
     sync_captions: bool,
@@ -1248,7 +1348,42 @@ fn commit_word_sequence_to_timeline(
         return Err("计算后的保留口播为空，已拒绝清空整条轨道".to_string());
     }
 
+    let fps = tl.fps.max(1) as f64;
     let mut spans: Vec<PlannedSpan> = Vec::new();
+    let played_at: HashMap<(&str, u64), usize> =
+        played.iter().enumerate().map(|(i, w)| ((w.template_item.id.as_str(), w.start_ms), i)).collect();
+    let kept_at: Vec<Option<usize>> = kept_units
+        .iter()
+        .map(|(w, _)| played_at.get(&(w.template_item.id.as_str(), w.start_ms)).copied())
+        .collect();
+    let mut wordless = wordless_clips(tl, track_id, played, &kept_at, snap, internal_silence_rule);
+    let take_wordless = |wordless: &mut HashMap<usize, Vec<TimelineItem>>, slot: usize| -> Vec<PlannedSpan> {
+        wordless.remove(&slot).unwrap_or_default().iter().map(|i| PlannedSpan::passthrough(i, fps)).collect()
+    };
+    // 某个字之后 / 之前，在旧时间轴上直到相邻字或片段边缘为止能听到的位置；bool = 到的是片段边缘
+    let heard_until = |i: usize| -> (u64, bool) {
+        let w = played[i];
+        match played.get(i + 1).filter(|n| n.template_item.id == w.template_item.id) {
+            Some(n) => (n.start_ms.max(w.end_ms), false),
+            None => (clip_source_ms(&w.template_item, fps).1.max(w.end_ms), true),
+        }
+    };
+    let heard_from = |i: usize| -> (u64, bool) {
+        let w = played[i];
+        match i.checked_sub(1).map(|k| played[k]).filter(|n| n.template_item.id == w.template_item.id) {
+            Some(n) => (n.end_ms.min(w.start_ms), false),
+            None => (clip_source_ms(&w.template_item, fps).0.min(w.start_ms), true),
+        }
+    };
+    // 片头片尾：没有压缩停顿、或停顿本就在 `max:` 上限之内时，保持原样
+    let keeps_edge = |ms: u64| match internal_silence_rule {
+        None => true,
+        Some(PauseRule::Cap(cap)) => ms <= cap,
+        Some(PauseRule::Tiered { .. }) => false,
+    };
+    let kept_set: HashSet<usize> = kept_at.iter().flatten().copied().collect();
+    spans.extend(take_wordless(&mut wordless, 0));
+
     // 源上全部 ASR 字（含已删除的）：切口余量 / 压缩停顿都不得伸进相邻的字，避免把删掉的口癖带回来
     let mut bounds_cache: HashMap<String, Option<WordBounds>> = HashMap::new();
 
@@ -1271,7 +1406,170 @@ fn commit_word_sequence_to_timeline(
         let mut s_ms = w.start_ms.saturating_sub(cut_pad_ms).max(floor_ms.min(w.start_ms));
         let e_ms = (w.end_ms + cut_pad_ms).min(ceil_ms.max(w.end_ms));
 
-        if let Some(last) = spans.last_mut() {
+        if idx == 0 {
+            let mut sp = PlannedSpan::for_word(w, s_ms, e_ms, idx);
+            // 片头：第一个字没被删就保留它前面原有的内容；压缩停顿时只在有声音时保留
+            if let Some(i) = kept_at[0] {
+                let (from, at_edge) = heard_from(i);
+                let sound = has_unscripted_sound(snap, &w.asset_id, from, w.start_ms);
+                if at_edge && (sound || (i == 0 && keeps_edge(w.start_ms - from))) {
+                    sp.src_start_ms = from;
+                    sp.fixed_start_frame = Some(w.template_item.src_in_frame);
+                }
+            }
+            spans.push(sp);
+            continue;
+        }
+
+        let prev = &kept_units[idx - 1].0;
+        let inserted = take_wordless(&mut wordless, idx);
+        if let (Some(ip), Some(iw)) = (kept_at[idx - 1], kept_at[idx]) {
+            let last = spans.last_mut().expect("前一个字已写入");
+            let (until, until_edge) = heard_until(ip);
+            let (from, from_edge) = heard_from(iw);
+            let same_clip = prev.template_item.id == w.template_item.id;
+            let untouched = iw == ip + 1;
+            let tail = until - prev.end_ms;
+            // 同一片段内相邻两字之间只有一段停顿，全部算在前一侧
+            let head = if untouched && same_clip { 0 } else { w.start_ms - from };
+            let tail_sound = has_unscripted_sound(snap, &prev.asset_id, prev.end_ms, until);
+            let head_sound = head > 0 && has_unscripted_sound(snap, &w.asset_id, from, w.start_ms);
+            let gap = tail + head;
+            let kind = pause_kind(&prev.text, false);
+
+            // 两字之间没有删过东西：原来怎么播还怎么播，除非明确要求压缩这处停顿
+            if untouched {
+                let cap = max_pause_before_ms.or_else(|| internal_silence_rule.map(|r| r.target_ms(gap, PauseKind::Sentence)));
+                let keep_sound = internal_silence_rule.is_some() && (tail_sound || head_sound);
+                let cap = cap.filter(|c| gap > c + 40 && !keep_sound);
+                let contiguous = same_clip
+                    || (inserted.is_empty()
+                        && prev.asset_id == w.asset_id
+                        && src_out_frame(&prev.template_item) == w.template_item.src_in_frame);
+                let mergeable = same_clip
+                    || (can_merge(&last.template, &w.template_item)
+                        && !tl.transitions.iter().any(|t| {
+                            t.outgoing_item_id == prev.template_item.id && t.incoming_item_id == w.template_item.id
+                        }));
+                match cap {
+                    None if contiguous && mergeable => {
+                        last.src_end_ms = last.src_end_ms.max(e_ms);
+                        last.last_word_end_ms = last.last_word_end_ms.max(w.end_ms);
+                        continue;
+                    }
+                    None => {
+                        last.src_end_ms = until;
+                        last.fixed_end_frame = Some(src_out_frame(&prev.template_item));
+                        let mut sp = PlannedSpan::for_word(w, from, e_ms, idx);
+                        sp.fixed_start_frame = Some(w.template_item.src_in_frame);
+                        spans.extend(inserted);
+                        spans.push(sp);
+                        continue;
+                    }
+                    Some(cap) if !contiguous => {
+                        // 停顿横跨一个旧切点：两侧各留一半，某侧不够时由另一侧补
+                        let after = tail.min(cap - head.min(cap / 2));
+                        let before = head.min(cap - after);
+                        last.src_end_ms = prev.end_ms + after;
+                        spans.extend(inserted);
+                        spans.push(PlannedSpan::for_word(w, w.start_ms - before, e_ms, idx));
+                        continue;
+                    }
+                    // 源上连续的停顿：走下面按真实发音边界压缩的逻辑
+                    Some(_) => {}
+                }
+            } else {
+                // 中间删了字（或调了顺序）：被删内容两侧的停顿只留较长的一侧，免得两段停顿叠在一起。
+                // 停顿可能横跨旧切点：另一半在被删字所在的片段里，要一起算
+                let beyond_tail = (ip + 1 < played.len() && until_edge && !kept_set.contains(&(ip + 1))).then(|| {
+                    let x = played[ip + 1];
+                    (x, heard_from(ip + 1).0, x.start_ms)
+                });
+                let beyond_head = (iw > 0 && from_edge && !kept_set.contains(&(iw - 1))).then(|| {
+                    let y = played[iw - 1];
+                    (y, y.end_ms, heard_until(iw - 1).0)
+                });
+                // 调换顺序时，前一个字还在：这段停顿跟着前一个字走，不重复算
+                let head = if !from_edge && kept_set.contains(&(iw - 1)) { 0 } else { head };
+                let head_sound = head > 0 && head_sound;
+                let len = |b: &Option<(&ScriptWord, u64, u64)>| b.as_ref().map_or(0, |(_, lo, hi)| hi - lo);
+                let sound = |b: &Option<(&ScriptWord, u64, u64)>| {
+                    b.as_ref().is_some_and(|(x, lo, hi)| has_unscripted_sound(snap, &x.asset_id, *lo, *hi))
+                };
+                let (tail_all, head_all) = (tail + len(&beyond_tail), head + len(&beyond_head));
+                let (tail_sound, head_sound) = (tail_sound || sound(&beyond_tail), head_sound || sound(&beyond_head));
+                let longer = tail_all.max(head_all);
+                let budget = match (internal_silence_rule, max_pause_before_ms) {
+                    (Some(rule), _) => rule.target_ms(longer, kind),
+                    (None, Some(cap)) => longer.min(*cap),
+                    (None, None) => longer,
+                };
+                let keep_tail = if tail_sound { tail_all } else if tail_all >= head_all { budget } else { cut_pad_ms.min(tail) };
+                let keep_head = if head_sound { head_all } else if tail_all < head_all { budget } else { cut_pad_ms.min(head) };
+                let settle = |asset: &str, from: u64, to: u64| -> u64 {
+                    // 被删的字尾音常比 ASR 时间长：等它真正收住再接上
+                    snap.and_then(|s| s.get(asset))
+                        .and_then(|p| EnergyEnvelope::load(p))
+                        .map_or(from + ((to - from) / 3).min(150), |e| e.snap_end(from, to))
+                        .min(to)
+                };
+                let slice = |x: &ScriptWord, start_ms: u64, end_ms: u64| {
+                    let mut sp = PlannedSpan::for_word(x, start_ms, end_ms, idx);
+                    sp.first_word_start_ms = start_ms;
+                    sp.last_word_end_ms = end_ms;
+                    let frame = |ms: u64| (ms as f64 / 1000.0 * fps).round() as i64;
+                    sp.fixed_start_frame = Some(frame(start_ms));
+                    sp.fixed_end_frame = Some(frame(end_ms));
+                    sp
+                };
+
+                // 前一侧
+                let near = keep_tail.min(tail);
+                if near == tail && until_edge {
+                    last.src_end_ms = until;
+                    last.fixed_end_frame = Some(src_out_frame(&prev.template_item));
+                } else {
+                    // 被删的字可能比 ASR 时间早一点起音，留全时稍微提前收口
+                    let guard = if near == tail { (tail / 4).min(40) } else { 0 };
+                    last.src_end_ms = prev.end_ms + near - guard;
+                }
+                spans.extend(inserted);
+                if let Some((x, lo, hi)) = beyond_tail {
+                    let end = (lo + keep_tail - near).min(hi.saturating_sub(((hi - lo) / 4).min(40)));
+                    if end >= lo + 80 {
+                        spans.push(slice(x, lo, end));
+                    }
+                }
+                // 后一侧
+                let near = keep_head.min(head);
+                if let Some((y, lo, hi)) = beyond_head {
+                    let start = (hi - (keep_head - near)).max(settle(&y.asset_id, lo, hi));
+                    if hi >= start + 80 {
+                        spans.push(slice(y, start, hi));
+                    }
+                }
+                let mut sp = PlannedSpan::for_word(w, w.start_ms - near, e_ms, idx);
+                if near == head && from_edge {
+                    sp.fixed_start_frame = Some(w.template_item.src_in_frame);
+                } else if !from_edge && head > 0 {
+                    sp.src_start_ms = sp.src_start_ms.max(settle(&w.asset_id, from, w.start_ms));
+                }
+                spans.push(sp);
+                continue;
+            }
+        } else if let Some(last) = spans.last_mut() {
+            // 恢复被剪掉的字：两侧保留的字沿用原来能听到的停顿
+            if let Some(ip) = kept_at[idx - 1] {
+                last.src_end_ms = last.src_end_ms.max(heard_until(ip).0);
+            }
+            if let Some(iw) = kept_at[idx] {
+                s_ms = s_ms.min(heard_from(iw).0);
+            }
+        }
+
+        let has_inserted = !inserted.is_empty();
+        spans.extend(inserted);
+        if let Some(last) = spans.last_mut().filter(|_| !has_inserted) {
             let same_asset = last.asset_id == w.asset_id;
             let mergeable = can_merge(&last.template, &w.template_item)
                 && !tl.transitions.iter().any(|t| {
@@ -1339,6 +1637,17 @@ fn commit_word_sequence_to_timeline(
         spans.push(PlannedSpan::for_word(w, s_ms, e_ms, idx));
     }
 
+    // 片尾：同片头
+    if let (Some((w, _)), Some(Some(i)), Some(last)) = (kept_units.last(), kept_at.last(), spans.last_mut()) {
+        let (until, at_edge) = heard_until(*i);
+        let sound = has_unscripted_sound(snap, &w.asset_id, w.end_ms, until);
+        if at_edge && (sound || (i + 1 == played.len() && keeps_edge(until - w.end_ms))) {
+            last.src_end_ms = until;
+            last.fixed_end_frame = Some(src_out_frame(&w.template_item));
+        }
+    }
+    spans.extend(take_wordless(&mut wordless, kept_units.len()));
+
     write_spans_to_timeline(
         tl,
         store,
@@ -1349,6 +1658,48 @@ fn commit_word_sequence_to_timeline(
         snap,
         internal_silence_rule,
     )
+}
+
+/// 口播轨上没有台词的片段 → 应插在第几个保留字之前（`kept_at.len()` = 最后）。
+/// 跟着旧时间轴上它前面最近的、仍保留的字；压缩停顿时，整段都是静音的口播素材按停顿处理，不再保留。
+fn wordless_clips(
+    tl: &Timeline,
+    track_id: &str,
+    played: &[&ScriptWord],
+    kept_at: &[Option<usize>],
+    snap: Option<&SnapSources>,
+    rule: Option<PauseRule>,
+) -> HashMap<usize, Vec<TimelineItem>> {
+    let fps = tl.fps.max(1) as f64;
+    let spoken: HashSet<&str> = played.iter().map(|w| w.template_item.id.as_str()).collect();
+    let talking_assets: HashSet<&str> = played.iter().map(|w| w.asset_id.as_str()).collect();
+    let mut clips: Vec<&TimelineItem> = tl
+        .items
+        .iter()
+        .filter(|i| (is_speech_clip(i, track_id) && !spoken.contains(i.id.as_str())) || is_still_clip(i, track_id))
+        .collect();
+    clips.sort_by_key(|i| i.start_frame);
+
+    let mut out: HashMap<usize, Vec<TimelineItem>> = HashMap::new();
+    for clip in clips {
+        let asset = clip.source_asset_id.as_deref().unwrap_or_default();
+        if let Some(rule) = rule.filter(|_| is_speech_clip(clip, track_id) && talking_assets.contains(asset)) {
+            let (lo, hi) = clip_source_ms(clip, fps);
+            let dur = hi - lo;
+            if rule.target_ms(dur, PauseKind::Sentence) + 80 < dur && !has_unscripted_sound(snap, asset, lo, hi) {
+                continue;
+            }
+        }
+        let before = played.iter().take_while(|w| w.template_item.start_frame < clip.start_frame).count();
+        let slot = kept_at
+            .iter()
+            .enumerate()
+            .filter_map(|(k, at)| at.filter(|at| *at < before).map(|at| (at, k + 1)))
+            .max()
+            .map_or(0, |(_, slot)| slot);
+        out.entry(slot).or_default().push(clip.clone());
+    }
+    out
 }
 
 /// 把规划好的源区间写回口播轨（吸附切点 → 真实波形内部长静音切除 → 帧对齐 → 替换口播轨 → 联动其他轨道 → 重建字幕）
@@ -1374,16 +1725,14 @@ fn write_spans_to_timeline(
         dedupe_adjacent_overlap(&mut spans);
     }
 
+    let carried: HashSet<String> = spans.iter().filter(|s| s.passthrough).map(|s| s.template.id.clone()).collect();
+    let replaced = |i: &TimelineItem| is_speech_clip(i, track_id) || carried.contains(&i.id);
+
     // 保留该轨道原有的最早起始帧（通常为 0）
     let track_origin = tl
         .items
         .iter()
-        .filter(|i| {
-            i.track_id == track_id
-                && !i.disabled
-                && matches!(i.kind, ClipKind::Video | ClipKind::Audio)
-                && i.source_asset_id.is_some()
-        })
+        .filter(|i| replaced(i))
         .map(|i| i.start_frame)
         .min()
         .unwrap_or(0);
@@ -1392,12 +1741,7 @@ fn write_spans_to_timeline(
     let old_speech_clips: Vec<TimelineItem> = tl
         .items
         .iter()
-        .filter(|i| {
-            i.track_id == track_id
-                && !i.disabled
-                && matches!(i.kind, ClipKind::Video | ClipKind::Audio)
-                && i.source_asset_id.is_some()
-        })
+        .filter(|i| replaced(i))
         .cloned()
         .collect();
     let old_span_end = old_speech_clips
@@ -1415,9 +1759,24 @@ fn write_spans_to_timeline(
     let mut origin: HashMap<String, String> = HashMap::with_capacity(spans.len());
 
     for (idx, sp) in spans.iter().enumerate() {
+        if sp.passthrough {
+            let mut clip = sp.template.clone();
+            clip.start_frame = cursor_frame;
+            ripple_segs.push(RippleSeg::for_piece(&sp.template, 0, &clip));
+            cursor_frame += clip.duration_in_frames;
+            origin.insert(clip.id.clone(), clip.id.clone());
+            new_clips.push(clip);
+            prev_src_frames = None;
+            continue;
+        }
         // 帧对齐：开头向下、结尾向上取整，绝不因帧网格切进发音；
         // 与上一段在源上首尾相接时共用同一帧边界，避免重复播放一帧
         let (mut src_in_frame, mut src_frames) = frames_covering(sp.src_start_ms, sp.src_end_ms, fps);
+        if sp.fixed_start_frame.is_some() || sp.fixed_end_frame.is_some() {
+            let end = sp.fixed_end_frame.unwrap_or(src_in_frame + src_frames);
+            src_in_frame = sp.fixed_start_frame.unwrap_or(src_in_frame);
+            src_frames = (end - src_in_frame).max(1);
+        }
         if let Some((prev_asset, prev_start_f, prev_end_f)) = prev_src_frames.as_ref() {
             if *prev_asset == sp.asset_id && src_in_frame < *prev_end_f && src_in_frame >= *prev_start_f {
                 let end_f = src_in_frame + src_frames;
@@ -1449,12 +1808,7 @@ fn write_spans_to_timeline(
     }
 
     // 替换目标轨道上的所有未禁用音视频片段
-    tl.items.retain(|i| {
-        !(i.track_id == track_id
-            && !i.disabled
-            && matches!(i.kind, ClipKind::Video | ClipKind::Audio)
-            && i.source_asset_id.is_some())
-    });
+    tl.items.retain(|i| !replaced(i));
     let first_id = new_clips.first().map(|c| c.id.clone());
     tl.items.extend(new_clips.iter().cloned());
     tl.selected_id = first_id.clone();
@@ -1747,6 +2101,7 @@ pub fn apply_timeline_script(
         tl,
         store,
         &canon.track_id,
+        &canon.played(),
         &kept_units,
         cut_pad_ms,
         sync_captions,
@@ -1926,6 +2281,7 @@ pub fn apply_segment_plan(
         tl,
         store,
         &canon.track_id,
+        &canon.played(),
         &kept_units,
         cut_pad_ms,
         sync_captions,
@@ -2063,12 +2419,7 @@ pub fn refine_timeline_cuts(
     let mut clips: Vec<TimelineItem> = tl
         .items
         .iter()
-        .filter(|i| {
-            i.track_id == track_id
-                && !i.disabled
-                && matches!(i.kind, ClipKind::Video | ClipKind::Audio)
-                && i.source_asset_id.is_some()
-        })
+        .filter(|i| is_speech_clip(i, &track_id) || is_still_clip(i, &track_id))
         .cloned()
         .collect();
     if clips.is_empty() {
@@ -2082,6 +2433,9 @@ pub fn refine_timeline_cuts(
         .map(|c| {
             let in_ms = ((c.src_in_frame as f64) / fps * 1000.0).round().max(0.0) as u64;
             let out_ms = (((c.src_in_frame as f64) + clip_ops::src_length(c)) / fps * 1000.0).round() as u64;
+            if is_still_clip(c, &track_id) {
+                return PlannedSpan::passthrough(c, fps);
+            }
             PlannedSpan {
                 template: c.clone(),
                 asset_id: c.source_asset_id.clone().unwrap_or_default(),
@@ -2092,6 +2446,9 @@ pub fn refine_timeline_cuts(
                 pause_after_ms: None,
                 speech_start_ms: None,
                 speech_end_ms: None,
+                fixed_start_frame: None,
+                fixed_end_frame: None,
+                passthrough: false,
                 label: c.label.clone().unwrap_or_else(|| "口播片段".into()),
             }
         })
@@ -2186,6 +2543,7 @@ pub fn clean_timeline_script(
         tl,
         store,
         &canon.track_id,
+        &canon.played(),
         &kept_units,
         cut_pad_ms,
         sync_captions,
@@ -3011,6 +3369,175 @@ mod tests {
         assert!(text.starts_with("现在开始"), "段落顺序已调整: {text}");
         assert!(text.contains("大家好欢迎来到"), "「欢迎」已恢复: {text}");
         assert!(!text.contains("念错了"));
+    }
+
+    fn track_sec(doc: &ProjectDoc) -> f64 {
+        doc.timelines[0].items.iter().filter(|i| i.track_id == "V1").map(|i| i.duration_in_frames).sum::<i64>() as f64 / 30.0
+    }
+
+    fn delete_word(doc: &mut ProjectDoc, store: &ProjectStore, text: &str) {
+        let built = build_timeline_script(doc, &doc.timelines[0], store, None, false).unwrap();
+        let (sn, i) = built
+            .rows
+            .iter()
+            .find_map(|r| r.words.iter().position(|w| w.text == text).map(|i| (r.sn, i)))
+            .unwrap_or_else(|| panic!("没有「{text}」"));
+        let mut edits = TranscriptEdits::default();
+        edits.deleted.insert(sn, HashSet::from([i]));
+        apply_transcript_edits(doc, store, None, &built.stamp, &edits).unwrap();
+    }
+
+    fn clean(doc: &mut ProjectDoc, store: &ProjectStore, only: Option<&str>, silence: Option<&str>) {
+        clean_timeline_script(doc, store, None, only, silence, None, None, 60, true, true, true).unwrap();
+    }
+
+    #[test]
+    fn deleting_one_word_removes_only_that_word() {
+        let (mut doc, store) = seed_demo_project_and_store();
+        let before = track_sec(&doc);
+        delete_word(&mut doc, &store, "欢迎"); // 0.5s，前后没有停顿
+        let cut = before - track_sec(&doc);
+        assert!((cut - 0.5).abs() < 0.1, "只应少 0.5s，实际少 {cut:.2}s");
+
+        // 再删一个：上一次的切点和其他停顿都不变
+        let before = track_sec(&doc);
+        delete_word(&mut doc, &store, "正式"); // 0.8s
+        let cut = before - track_sec(&doc);
+        assert!((cut - 0.8).abs() < 0.1, "只应少 0.8s，实际少 {cut:.2}s");
+    }
+
+    #[test]
+    fn deleting_a_word_after_cleaning_keeps_the_tightened_pauses() {
+        let (mut doc, store) = seed_demo_project_and_store();
+        clean(&mut doc, &store, None, Some("compress:300"));
+        let before = track_sec(&doc);
+        delete_word(&mut doc, &store, "分享"); // 0.8s
+        let cut = before - track_sec(&doc);
+        assert!((cut - 0.8).abs() < 0.1, "只应少 0.8s，实际少 {cut:.2}s");
+        // 重复清理不会越剪越短
+        let before = track_sec(&doc);
+        clean(&mut doc, &store, None, Some("compress:300"));
+        assert!((before - track_sec(&doc)).abs() < 0.15, "{before} → {}", track_sec(&doc));
+    }
+
+    #[test]
+    fn fillers_only_and_high_pause_cap_leave_pauses_alone() {
+        for (only, silence) in [(Some("fillers"), None), (None, Some("max:60000"))] {
+            let (mut doc, store) = seed_demo_project_and_store();
+            let before = track_sec(&doc);
+            clean(&mut doc, &store, only, silence);
+            let cut = before - track_sec(&doc);
+            assert!((cut - 0.4).abs() < 0.1, "只应少掉「呃」的 0.4s，实际 {cut:.2}s ({only:?} {silence:?})");
+        }
+    }
+
+    #[test]
+    fn recut_keeps_clips_without_words_in_place() {
+        let (mut doc, store) = seed_demo_project_and_store();
+        // 口播在 3.3s 处切开，中间插 2s 无转写视频 + 1s 图片
+        let tl = &mut doc.timelines[0];
+        let main = tl.items.remove(0);
+        let (mut a, mut b) = (main.clone(), main.clone());
+        a.duration_in_frames = 100;
+        b.id = "clip_b".into();
+        b.src_in_frame = 100;
+        b.start_frame = 190;
+        b.duration_in_frames = 380;
+        let mut broll = main.clone();
+        broll.id = "broll".into();
+        broll.source_asset_id = Some("asset_silent".into());
+        broll.start_frame = 100;
+        broll.duration_in_frames = 60;
+        let mut photo = broll.clone();
+        photo.id = "photo".into();
+        photo.kind = ClipKind::Image;
+        photo.start_frame = 160;
+        photo.duration_in_frames = 30;
+        tl.items.extend([a, broll, photo, b]);
+        let before = track_sec(&doc);
+        delete_word(&mut doc, &store, "欢迎");
+        clean(&mut doc, &store, Some("fillers"), None);
+        let cut = before - track_sec(&doc);
+        assert!((cut - 0.9).abs() < 0.15, "只应少 0.9s，实际 {cut:.2}s");
+        let mut v: Vec<&TimelineItem> = doc.timelines[0].items.iter().filter(|i| i.track_id == "V1").collect();
+        v.sort_by_key(|i| i.start_frame);
+        for w in v.windows(2) {
+            assert_eq!(w[0].start_frame + w[0].duration_in_frames, w[1].start_frame, "首尾相接，无重叠");
+        }
+        let at = v.iter().position(|i| i.id == "broll").expect("空镜保留");
+        assert_eq!((v[at].duration_in_frames, v[at + 1].id.as_str()), (60, "photo"));
+        assert_eq!((v[at - 1].src_in_frame + v[at - 1].duration_in_frames, v[at + 2].src_in_frame), (100, 100));
+    }
+
+    #[test]
+    fn residue_of_a_deleted_short_word_is_not_listed_again() {
+        let (mut doc, store) = seed_demo_project_and_store();
+        // 「欢迎」当作 130ms 的短字：前一段多留了 70ms
+        let raw = store.get_kv("transcript:v2:asset_demo_1").unwrap().unwrap();
+        let mut tr: LocalTranscribeResponse = serde_json::from_str(&raw).unwrap();
+        tr.segments[0].words[2].end_ms = 1130;
+        tr.segments[0].words[3].start_ms = 1130;
+        store.set_kv("transcript:v2:asset_demo_1", &serde_json::to_string(&tr).unwrap()).unwrap();
+        let tl = &mut doc.timelines[0];
+        tl.items[0].duration_in_frames = 32; // 0-1067ms
+        let mut b = tl.items[0].clone();
+        b.id = "b".into();
+        b.start_frame = 32;
+        b.src_in_frame = 34;
+        b.duration_in_frames = 440;
+        tl.items.push(b);
+        let built = build_timeline_script(&doc, &doc.timelines[0], &store, None, false).unwrap();
+        assert!(!built.markdown.contains("欢迎"), "{}", built.markdown);
+        assert!(built.markdown.contains("大家好") && built.markdown.contains("来到"), "{}", built.markdown);
+    }
+
+    #[test]
+    fn restoring_a_deleted_word_brings_back_the_original_length() {
+        let (mut doc, store) = seed_demo_project_and_store();
+        let before = track_sec(&doc);
+        delete_word(&mut doc, &store, "呃");
+        let view = transcript_view(&doc, &doc.timelines[0], &store, None).unwrap();
+        let (sn, after) = view["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find_map(|r| {
+                let g = r["removed"].as_array().unwrap().iter().find(|g| g["words"][0]["text"] == "呃")?;
+                Some((r["sn"].as_u64().unwrap() as usize, g["afterIndex"].as_i64().unwrap()))
+            })
+            .unwrap();
+        let edits = TranscriptEdits { restores: vec![(sn, after, 4800, 5200)], ..Default::default() };
+        apply_transcript_edits(&mut doc, &store, None, view["stamp"].as_str().unwrap(), &edits).unwrap();
+        assert!((before - track_sec(&doc)).abs() < 0.1, "{before} → {}", track_sec(&doc));
+    }
+
+    #[test]
+    fn compressing_pauses_keeps_sound_the_transcript_missed() {
+        let (mut doc, store) = seed_demo_project_and_store();
+        let wav = std::env::temp_dir().join(format!("oc_unscripted_{}.wav", uuid::Uuid::new_v4().simple()));
+        // 说话 0.2-2.6 / 4.8-7.6 / 9-13；3.2-4.2 是没识别出来的声音；7.6-9 是真静音
+        let gate = "between(t,0.2,2.6)+between(t,3.2,4.2)+between(t,4.8,7.6)+between(t,9,13)";
+        let ok = std::process::Command::new(opencut_media_io::resolve_ffmpeg_bin())
+            .args(["-v", "error", "-y", "-f", "lavfi", "-i"])
+            .arg(format!("aevalsrc='0.3*sin(2*PI*300*t)*({gate})':d=16:s=16000"))
+            .arg(&wav)
+            .status()
+            .unwrap()
+            .success();
+        assert!(ok);
+        doc.assets[0].original_file_path = Some(wav.to_string_lossy().into_owned());
+        clean(&mut doc, &store, None, Some("compress:300"));
+        let heard = |lo: i64, hi: i64| -> i64 {
+            doc.timelines[0]
+                .items
+                .iter()
+                .filter(|i| i.track_id == "V1")
+                .map(|i| ((i.src_in_frame + i.duration_in_frames).min(hi) - i.src_in_frame.max(lo)).max(0))
+                .sum()
+        };
+        std::fs::remove_file(&wav).ok();
+        assert!(heard(96, 126) >= 29, "3.2-4.2s 的声音应保留，实际 {} 帧", heard(96, 126));
+        assert!(heard(228, 270) <= 24, "1.4s 真静音应被压缩，实际 {} 帧", heard(228, 270));
     }
 
     /// 每个新片段逐帧核对：播放的源内容与画面缩放都和重剪前同一处内容一致
