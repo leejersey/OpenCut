@@ -30,6 +30,7 @@ bytemuck = { version = "1", features = ["derive"] }
 chrono = { version = "0.4", features = ["serde"] }
 clap = { version = "4", features = ["derive"] }
 cosmic-text = "0.14"
+jieba-rs = "0.12"
 dirs = "6"
 png = "0.18"
 pollster = "0.4"

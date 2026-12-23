@@ -11,6 +11,7 @@
 //!    并输出跳剪切点帧列表供 `view_timeline_frames` 看图复核。
 
 use crate::cut_snap::{frames_covering, snap_span, EnergyEnvelope, WordBounds, NEIGHBOR_SLACK_MS, SNAP_PAD_MS};
+use crate::caption_break::{plan_lines, split_leading_punct, text_width, CaptionToken, MIN_SHOW_SEC};
 use crate::caption_sync::{sync_captions, AutoCaptions, CaptionMapping, CaptionSeg};
 use crate::ripple::{carry_transitions, clear_captions_in_span, is_caption_item, ripple_linked_items, RippleMap, RippleSeg};
 use opencut_core::{
@@ -79,7 +80,10 @@ pub fn join_words(tokens: &[&str]) -> String {
             continue;
         }
         if let (Some(prev_ch), Some(next_ch)) = (out.chars().last(), t.chars().next()) {
-            let need_space = !(is_cjk(prev_ch) && is_cjk(next_ch))
+            // 全角标点自带间距，后面不再加空格
+            let full_width_punct = matches!(prev_ch, '，' | '。' | '！' | '？' | '、' | '；' | '：' | '…' | '”' | '）' | '》');
+            let need_space = !full_width_punct
+                && !(is_cjk(prev_ch) && is_cjk(next_ch))
                 && !matches!(
                     next_ch,
                     '，' | '。' | '！' | '？' | '、' | '；' | '：' | ',' | '.' | '!' | '?' | ';' | ':'
@@ -289,11 +293,18 @@ pub fn transcript_view(
 ) -> Result<Value, String> {
     let built = build_timeline_script(doc, tl, store, requested_track, false)?;
     let mut source_words: HashMap<String, Vec<TranscriptWord>> = HashMap::new();
-    let mut words_of = |asset: &str| -> Vec<TranscriptWord> {
-        source_words
-            .entry(asset.to_string())
-            .or_insert_with(|| load_transcript_words(store, asset).map(|r| flatten_response_words(&r)).unwrap_or_default())
-            .clone()
+    let mut speakers = HashMap::new();
+    for r in &built.rows {
+        if !source_words.contains_key(&r.asset_id) {
+            let words = load_transcript_words(store, &r.asset_id).map(|r| flatten_response_words(&r)).unwrap_or_default();
+            source_words.insert(r.asset_id.clone(), words);
+            speakers.insert(r.asset_id.clone(), crate::highlights::load_speakers(store, &r.asset_id));
+        }
+    }
+    // 源上开始时间不早于 `ms` 的字（逐字稿按开始时间递增）
+    let words_from = |asset: &str, ms: u64| -> &[TranscriptWord] {
+        let all = source_words.get(asset).map_or(&[][..], |w| w.as_slice());
+        &all[all.partition_point(|w| w.start_ms < ms)..]
     };
     // 扁平的保留字序列：(行下标, 行内下标, 字)
     let flat: Vec<(usize, usize, &ScriptWord)> = built
@@ -310,19 +321,20 @@ pub fn transcript_view(
         })
     };
     for (k, (ri, wi, w)) in flat.iter().enumerate() {
-        let src = words_of(&w.asset_id);
         let prev = if k > 0 { Some(flat[k - 1].2) } else { None };
         let between: Vec<&TranscriptWord> = match prev {
             // 与上一个保留字同素材且源上向前推进：两者之间缺的字就是被剪掉的
-            Some(p) if p.asset_id == w.asset_id && w.start_ms > p.end_ms => src
+            Some(p) if p.asset_id == w.asset_id && w.start_ms > p.end_ms => words_from(&w.asset_id, p.end_ms.saturating_sub(5))
                 .iter()
-                .filter(|s| s.start_ms + 5 >= p.end_ms && s.end_ms <= w.start_ms + 5 && s.start_ms < w.start_ms)
+                .take_while(|s| s.start_ms < w.start_ms)
+                .filter(|s| s.end_ms <= w.start_ms + 5)
                 .take(MAX_REMOVED_PER_GAP)
                 .collect(),
             // 本素材第一次出现：开头被剪掉的一小段
-            p if p.is_none_or(|p| p.asset_id != w.asset_id) => src
+            p if p.is_none_or(|p| p.asset_id != w.asset_id) => words_from(&w.asset_id, w.start_ms.saturating_sub(EDGE_REMOVED_WINDOW_MS))
                 .iter()
-                .filter(|s| s.end_ms <= w.start_ms + 5 && s.start_ms < w.start_ms && s.start_ms + EDGE_REMOVED_WINDOW_MS >= w.start_ms)
+                .take_while(|s| s.start_ms < w.start_ms)
+                .filter(|s| s.end_ms <= w.start_ms + 5)
                 .collect(),
             _ => Vec::new(),
         };
@@ -332,9 +344,9 @@ pub fn transcript_view(
         // 最后一个保留字之后被剪掉的结尾
         let next_same = flat.get(k + 1).is_some_and(|n| n.2.asset_id == w.asset_id);
         if !next_same {
-            let tail: Vec<&TranscriptWord> = src
+            let tail: Vec<&TranscriptWord> = words_from(&w.asset_id, w.end_ms.saturating_sub(5))
                 .iter()
-                .filter(|s| s.start_ms + 5 >= w.end_ms && s.start_ms <= w.end_ms + EDGE_REMOVED_WINDOW_MS)
+                .take_while(|s| s.start_ms <= w.end_ms + EDGE_REMOVED_WINDOW_MS)
                 .collect();
             if !tail.is_empty() {
                 removed[*ri].push(gap_json(*wi as i64, tail, &w.asset_id));
@@ -346,9 +358,9 @@ pub fn transcript_view(
         .iter()
         .enumerate()
         .map(|(ri, r)| {
-            let speaker = crate::highlights::load_speakers(store, &r.asset_id).and_then(|spans| {
+            let speaker = speakers.get(&r.asset_id).and_then(|s| s.as_ref()).and_then(|spans| {
                 let first = r.words.first()?;
-                crate::highlights::speaker_at(&spans, (first.start_ms + first.end_ms) / 2).map(str::to_string)
+                crate::highlights::speaker_at(spans, (first.start_ms + first.end_ms) / 2).map(str::to_string)
             });
             json!({
                 "sn": r.sn,
@@ -1851,8 +1863,18 @@ pub(crate) fn rebuild_synced_captions(
     let mut taken: Vec<(i64, i64)> =
         tl.items.iter().filter(|i| is_caption_item(i)).map(|i| (i.start_frame, i.start_frame + i.duration_in_frames)).collect();
     taken.sort_unstable();
-    // (起, 止, 切段标识, 词, 素材)
-    let mut mapped_words: Vec<(i64, i64, usize, String, &String)> = Vec::new();
+    struct Placed<'a> {
+        start: i64,
+        end: i64,
+        /// 所在片段在新时间轴上的起点（唯一），以及该片段的结束帧
+        span: i64,
+        span_end: i64,
+        src_start_ms: u64,
+        src_end_ms: u64,
+        text: String,
+        asset: &'a String,
+    }
+    let mut mapped: Vec<Placed> = Vec::new();
     // 按素材 ID 排序遍历，保证结果与 HashMap 迭代顺序无关
     let mut assets: Vec<&String> = mapping_by_asset.keys().collect();
     assets.sort();
@@ -1865,8 +1887,7 @@ pub(crate) fn rebuild_synced_captions(
         let words = flatten_response_words(&resp);
         for seg in segs {
             let (ks_ms, ke_ms) = (seg.start_ms, seg.end_ms);
-            // 每段在新时间轴上的起点唯一，直接作为切段标识
-            let span_id = seg.dst_frame.max(0) as usize;
+            let span_end = seg.frame_at(ke_ms, fps);
             for w in &words {
                 if w.start_ms >= ke_ms || w.end_ms <= ks_ms {
                     continue;
@@ -1887,29 +1908,99 @@ pub(crate) fn rebuild_synced_captions(
                 if taken.iter().any(|(a, b)| mid >= *a && mid < *b) {
                     continue;
                 }
-                mapped_words.push((f_s, f_e, span_id, w.text.clone(), aid));
+                mapped.push(Placed {
+                    start: f_s,
+                    end: f_e,
+                    span: seg.dst_frame,
+                    span_end,
+                    src_start_ms: w.start_ms,
+                    src_end_ms: w.end_ms,
+                    text: w.text.clone(),
+                    asset: aid,
+                });
             }
         }
     }
 
-    if mapped_words.is_empty() {
+    if mapped.is_empty() {
         return 0;
     }
-    mapped_words.sort_by_key(|x| (x.0, x.2, x.1));
+    mapped.sort_by_key(|w| (w.start, w.span, w.end));
 
-    // 聚合成每条 <= 18 字、停顿 >= 0.45s 或跨越剪辑切点必断行的清晰字幕
-    // （调用方已用 clear_captions_in_span 只清除受影响区间的旧字幕）
-
+    // 标点跟着前面的字走，不占时间；前面没有字可跟的直接去掉
     let gap_break_frames = (0.45 * fps).round() as i64;
-    let mut cur: Vec<(i64, i64, usize, String, &String)> = Vec::new();
-    let mut count = 0_usize;
-
-    let mut push_cue = |tl: &mut Timeline, cur: &mut Vec<(i64, i64, usize, String, &String)>| {
-        if cur.is_empty() {
-            return;
+    let mut words: Vec<Placed> = Vec::with_capacity(mapped.len());
+    for mut w in mapped {
+        let (punct, rest) = split_leading_punct(&w.text);
+        if !punct.is_empty() {
+            if let Some(prev) = words.last_mut().filter(|p| p.asset == w.asset && w.start - p.end < gap_break_frames) {
+                if split_leading_punct(&prev.text.chars().last().map(String::from).unwrap_or_default()).0.is_empty() {
+                    prev.text = format!("{}{punct}", prev.text.trim_end());
+                }
+            }
         }
-        let mut start_f = cur.first().unwrap().0;
-        let mut end_f = cur.last().unwrap().1.max(start_f + 6);
+        if rest.trim().is_empty() {
+            continue;
+        }
+        w.text = rest.to_string();
+        words.push(w);
+    }
+
+    // 必须分开的地方：换素材、停顿 >= 0.45s、中间隔着人工字幕、切点两侧在源里不相邻（内容已经跳走）
+    let mut runs: Vec<Vec<Placed>> = Vec::new();
+    for w in words {
+        let joins = runs.last().and_then(|r| r.last()).is_some_and(|p| {
+            let same_flow = p.span == w.span
+                || (w.src_start_ms + 5 >= p.src_end_ms && w.src_start_ms - p.src_end_ms.min(w.src_start_ms) <= 1500);
+            let around_kept = taken.iter().any(|(a, _)| *a >= p.start && *a < w.end);
+            p.asset == w.asset && same_flow && !around_kept && w.start - p.end < gap_break_frames
+        });
+        if joins {
+            runs.last_mut().unwrap().push(w);
+        } else {
+            runs.push(vec![w]);
+        }
+    }
+
+    struct Cue<'a> {
+        start: i64,
+        end: i64,
+        limit: i64,
+        text: String,
+        asset: &'a String,
+    }
+    let mut cues: Vec<Cue> = Vec::new();
+    for run in &runs {
+        let tokens: Vec<CaptionToken> = run
+            .iter()
+            .enumerate()
+            .map(|(k, w)| CaptionToken {
+                text: w.text.clone(),
+                start_frame: w.start,
+                end_frame: w.end,
+                cut_before: k > 0 && run[k - 1].span != w.span,
+            })
+            .collect();
+        for r in plan_lines(&tokens, fps) {
+            let line = &run[r];
+            let toks: Vec<&str> = line.iter().map(|w| w.text.as_str()).collect();
+            let text = join_words(&toks);
+            if !text.trim().is_empty() {
+                let last = line.last().unwrap();
+                cues.push(Cue { start: line[0].start, end: last.end, limit: last.span_end.max(last.end), text, asset: line[0].asset });
+            }
+        }
+    }
+
+    let min_show = (MIN_SHOW_SEC * fps).round() as i64;
+    let mut prev_end = i64::MIN;
+    let mut count = 0_usize;
+    for k in 0..cues.len() {
+        let next_start = cues.get(k + 1).map_or(i64::MAX, |c| c.start);
+        let cue = &cues[k];
+        // 太短的补足显示时长，但不超出所在片段，也不碰到下一条
+        let mut start_f = cue.start.max(prev_end);
+        let mut end_f = cue.end.max((start_f + min_show).min(cue.limit)).min(next_start);
         // 首尾的词只有少半落在保留字幕里时，边缘让给保留的字幕
         for (a, b) in &taken {
             if *a <= start_f && *b > start_f && *b < end_f {
@@ -1918,59 +2009,33 @@ pub(crate) fn rebuild_synced_captions(
                 end_f = *a;
             }
         }
-        let toks: Vec<&str> = cur.iter().map(|x| x.3.as_str()).collect();
-        let text = join_words(&toks);
-        if text.trim().is_empty() {
-            cur.clear();
-            return;
-        }
+        let end_f = end_f.max(start_f + 1);
+        prev_end = end_f;
         tl.items.push(TimelineItem {
             id: format!("clip_{}", uuid::Uuid::new_v4().simple()),
             kind: ClipKind::Text,
             track_id: "C1".into(),
             start_frame: start_f,
-            duration_in_frames: (end_f - start_f).max(1),
+            duration_in_frames: end_f - start_f,
             src_in_frame: 0,
             playback_rate: 1.0,
             source_asset_id: None,
-            text: Some(text.clone()),
+            text: Some(cue.text.clone()),
             transform: ClipTransform::default(),
             filters: ClipFilters::default(),
             volume: 1.0,
             fade_in_frames: 0,
             fade_out_frames: 0,
             disabled: false,
-            label: Some(text.chars().take(18).collect()),
+            label: Some(cue.text.chars().take(18).collect()),
             link_group: None,
             audio_detached: false,
             preserve_pitch: true,
             reversed_from: None,
-            caption_source: Some(CaptionSource { asset_id: cur[0].4.clone(), text: text.clone() }),
+            caption_source: Some(CaptionSource { asset_id: cue.asset.clone(), text: cue.text.clone() }),
         });
         count += 1;
-        cur.clear();
-    };
-
-    for item in mapped_words {
-        if let Some(prev) = cur.last() {
-            let char_len: usize = cur.iter().map(|x| x.3.chars().count()).sum();
-            let ends_punct = prev
-                .3
-                .chars()
-                .last()
-                .map(|c| matches!(c, '。' | '！' | '？' | '，' | '.' | '!' | '?' | ','))
-                .unwrap_or(false);
-            let crossed_cut = item.2 != prev.2;
-            let gap_too_long = item.0 - prev.1 >= gap_break_frames;
-            let around_kept = taken.iter().any(|(a, _)| *a >= prev.0 && *a < item.1);
-            if crossed_cut || around_kept || item.4 != prev.4 || gap_too_long || char_len >= 18 || (ends_punct && char_len >= 10) {
-                push_cue(tl, &mut cur);
-            }
-        }
-        cur.push(item);
     }
-    push_cue(tl, &mut cur);
-
     count
 }
 
@@ -2633,7 +2698,8 @@ pub fn find_in_transcript(
 }
 
 /// 读取当前时间轴 C1 字幕条目（对齐 OpenChatCut `read_captions`）
-pub fn read_captions_summary(tl: &Timeline) -> Value {
+/// `offset` / `limit` 分页，`from_frame` / `to_frame` 只取与该范围重叠的，`only_too_long` 只取超长的
+pub fn read_captions_summary(tl: &Timeline, args: &Value) -> Value {
     let fps = tl.fps.max(1) as f64;
     let mut caps: Vec<&TimelineItem> = tl
         .items
@@ -2642,13 +2708,26 @@ pub fn read_captions_summary(tl: &Timeline) -> Value {
         .collect();
     caps.sort_by_key(|c| c.start_frame);
 
-    let list: Vec<Value> = caps
-        .iter()
+    let too_long = |c: &TimelineItem| text_width(c.text.as_deref().unwrap_or("")) > 22.0;
+    let total = caps.len();
+    let too_long_count = caps.iter().filter(|c| too_long(c)).count();
+    let (from, to) = (args["fromFrame"].as_i64().unwrap_or(i64::MIN), args["toFrame"].as_i64().unwrap_or(i64::MAX));
+    let only_long = args["onlyTooLong"].as_bool().unwrap_or(false);
+    let matched: Vec<(usize, &TimelineItem)> = caps
+        .into_iter()
         .enumerate()
+        .filter(|(_, c)| c.start_frame < to && c.start_frame + c.duration_in_frames > from && (!only_long || too_long(c)))
+        .collect();
+    let offset = args["offset"].as_u64().unwrap_or(0) as usize;
+    let limit = args["limit"].as_u64().unwrap_or(150).clamp(1, 300) as usize;
+
+    let list: Vec<Value> = matched
+        .iter()
+        .skip(offset)
+        .take(limit)
         .map(|(idx, c)| {
             let text = c.text.as_deref().unwrap_or("");
-            let chars = text.chars().count();
-            json!({
+            let mut row = json!({
                 "index": idx + 1,
                 "itemId": c.id,
                 "startFrame": c.start_frame,
@@ -2656,18 +2735,30 @@ pub fn read_captions_summary(tl: &Timeline) -> Value {
                 "startSec": ((c.start_frame as f64 / fps) * 100.0).round() / 100.0,
                 "endSec": (((c.start_frame + c.duration_in_frames) as f64 / fps) * 100.0).round() / 100.0,
                 "text": text,
-                "charCount": chars,
-                "tooLong": chars > 22,
-                "disabled": c.disabled,
-            })
+            });
+            if too_long(c) {
+                row["tooLong"] = json!(true);
+                row["charCount"] = json!(text.chars().count());
+            }
+            if c.disabled {
+                row["disabled"] = json!(true);
+            }
+            row
         })
         .collect();
 
-    json!({
+    let end = offset + list.len();
+    let mut out = json!({
         "captionsHidden": tl.captions_hidden,
-        "captionCount": list.len(),
+        "captionCount": total,
+        "tooLongCount": too_long_count,
+        "matchedCount": matched.len(),
         "captions": list,
-    })
+    });
+    if end < matched.len() {
+        out["nextOffset"] = json!(end);
+    }
+    out
 }
 
 /// 批量同步或编辑 C1 字幕（对齐 OpenChatCut `edit_captions`）
@@ -2942,7 +3033,7 @@ pub fn validate_active_timeline(doc: &ProjectDoc, tl: &Timeline, store: &Project
             }
             if clip.track_id == "C1" && clip.kind == ClipKind::Text {
                 caption_count += 1;
-                let char_len = clip.text.as_deref().unwrap_or("").chars().count();
+                let char_len = text_width(clip.text.as_deref().unwrap_or("")).round() as usize;
                 if char_len > 24 {
                     issues.push(json!({
                         "severity": "warn",

@@ -35,6 +35,33 @@ fn envelope_cache() -> &'static Mutex<HashMap<PathBuf, Arc<EnergyEnvelope>>> {
     CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+/// 音量包络的磁盘缓存位置：文件大小或修改时间变了就是另一份
+fn saved_envelope_path(path: &Path) -> Option<PathBuf> {
+    use std::hash::{Hash, Hasher};
+    let meta = std::fs::metadata(path).ok()?;
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    (path, meta.len(), meta.modified().ok()?, BIN_MS, "energy-v1").hash(&mut h);
+    Some(crate::tools::data_dir().join("cache").join("energy").join(format!("{:016x}.bin", h.finish())))
+}
+
+/// 每格存成 0.01 dB 精度的 i16
+fn read_saved_envelope(path: &Path) -> Option<Vec<f32>> {
+    let bytes = std::fs::read(path).ok()?;
+    (!bytes.is_empty() && bytes.len() % 2 == 0)
+        .then(|| bytes.chunks_exact(2).map(|b| i16::from_le_bytes([b[0], b[1]]) as f32 / 100.0).collect())
+}
+
+fn save_envelope(path: &Path, db: &[f32]) {
+    let bytes: Vec<u8> = db.iter().flat_map(|v| ((v * 100.0).round() as i16).to_le_bytes()).collect();
+    // 先写临时文件再改名，中途退出不会留下半份；写不成也只是下次重新计算
+    let tmp = path.with_extension(format!("tmp{}", std::process::id()));
+    let _ = path
+        .parent()
+        .map_or(Ok(()), std::fs::create_dir_all)
+        .and_then(|_| std::fs::write(&tmp, bytes))
+        .and_then(|_| std::fs::rename(&tmp, path));
+}
+
 impl EnergyEnvelope {
     pub fn from_db(db: Vec<f32>) -> Self {
         let mut sorted: Vec<f32> = db.iter().copied().filter(|v| v.is_finite()).collect();
@@ -126,7 +153,18 @@ impl EnergyEnvelope {
         if let Some(env) = envelope_cache().lock().ok()?.get(path) {
             return Some(Arc::clone(env));
         }
-        let db = compute_energy_envelope(path, BIN_MS as u32).ok()?;
+        let saved = saved_envelope_path(path);
+        let db = match saved.as_deref().and_then(read_saved_envelope) {
+            Some(db) => db,
+            None => {
+                let db = compute_energy_envelope(path, BIN_MS as u32).ok()?;
+                // 短素材解码很快，不值得落盘
+                if let Some(p) = saved.filter(|_| db.len() as u64 * BIN_MS >= 60_000) {
+                    save_envelope(&p, &db);
+                }
+                db
+            }
+        };
         let env = Arc::new(Self::from_db(db));
         envelope_cache()
             .lock()

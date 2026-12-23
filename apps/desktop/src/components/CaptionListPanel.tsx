@@ -10,6 +10,7 @@ import {
   replaceInCaptions,
   splitCaptionText,
 } from "../editor/transcriptView";
+import { LazyRow, LazyRows } from "./LazyRows";
 import { formatTimecode, type Timeline, type TimelineItem } from "../editor/types";
 
 interface CaptionListPanelProps {
@@ -216,7 +217,25 @@ export const CaptionListPanel = memo(function CaptionListPanel({
   playheadRef.current = playheadFrame;
   const getPlayhead = useCallback(() => playheadRef.current, []);
 
-  const handleTiming = (itemId: string, start: number, end: number) => {
+  // 传给每一行的回调保持不变，播放时只有当前行重新渲染
+  const latest = useRef({ items, onSetTiming, onSplit, onMergeNext, onSeek, onUpdateText, onDelete });
+  latest.current = { items, onSetTiming, onSplit, onMergeNext, onSeek, onUpdateText, onDelete };
+  const handleSeek = useCallback((frame: number) => latest.current.onSeek(frame), []);
+  const handleText = useCallback((itemId: string, text: string) => latest.current.onUpdateText(itemId, text), []);
+  const handleDelete = useCallback((itemId: string) => latest.current.onDelete(itemId), []);
+  const handleSplit = useCallback((it: TimelineItem, frame: number) => {
+    const ratio = (frame - it.startFrame) / Math.max(1, it.durationInFrames);
+    const [left, right] = splitCaptionText(it.text ?? "", ratio);
+    latest.current.onSplit(it.id, frame, left, right || left);
+  }, []);
+  const handleMerge = useCallback((it: TimelineItem, next: TimelineItem) => {
+    const text = joinCaptionText(it.text ?? "", next.text ?? "");
+    latest.current.onMergeNext(it.id, next.id, text, next.startFrame + next.durationInFrames);
+  }, []);
+  const nextOf = useMemo(() => new Map(items.map((it, i) => [it.id, items[i + 1] ?? null])), [items]);
+
+  const handleTiming = useCallback((itemId: string, start: number, end: number) => {
+    const { items, onSetTiming } = latest.current;
     const t = clampCaptionTiming(items, itemId, start, end);
     if (!t) {
       setTimingError({ id: itemId, msg: "时间无效：结束要晚于开始，且不能与相邻字幕重叠" });
@@ -224,7 +243,7 @@ export const CaptionListPanel = memo(function CaptionListPanel({
     }
     setTimingError(null);
     onSetTiming(itemId, t.startFrame, t.durationInFrames);
-  };
+  }, []);
 
   return (
     <div className="caption-list-panel">
@@ -261,35 +280,29 @@ export const CaptionListPanel = memo(function CaptionListPanel({
         </button>
       </div>
       {typeof pattern === "string" && <div className="cap-error cap-error-bar">{pattern}</div>}
-      <div className="tr-body">
+      <LazyRows className="tr-body">
         {items.length === 0 && <div className="tr-empty">字幕轨还没有字幕：转写素材或导入 SRT 后在这里逐条校对。</div>}
         {shown.map((item) => {
-          const idx = items.indexOf(item);
           return (
-            <CaptionRow
-              key={item.id}
-              item={item}
-              next={items[idx + 1] ?? null}
-              fps={fps}
-              current={item.id === currentId}
-              getPlayhead={getPlayhead}
-              timingError={timingError?.id === item.id ? timingError.msg : null}
-              onSeek={onSeek}
-              onUpdateText={onUpdateText}
-              onDelete={onDelete}
-              onTiming={handleTiming}
-              onSplit={(it, frame) => {
-                const ratio = (frame - it.startFrame) / Math.max(1, it.durationInFrames);
-                const [left, right] = splitCaptionText(it.text ?? "", ratio);
-                onSplit(it.id, frame, left, right || left);
-              }}
-              onMergeNext={(it, next) =>
-                onMergeNext(it.id, next.id, joinCaptionText(it.text ?? "", next.text ?? ""), next.startFrame + next.durationInFrames)
-              }
-            />
+            <LazyRow key={item.id} estimatePx={36} force={item.id === currentId}>
+              <CaptionRow
+                item={item}
+                next={nextOf.get(item.id) ?? null}
+                fps={fps}
+                current={item.id === currentId}
+                getPlayhead={getPlayhead}
+                timingError={timingError?.id === item.id ? timingError.msg : null}
+                onSeek={handleSeek}
+                onUpdateText={handleText}
+                onDelete={handleDelete}
+                onTiming={handleTiming}
+                onSplit={handleSplit}
+                onMergeNext={handleMerge}
+              />
+            </LazyRow>
           );
         })}
-      </div>
+      </LazyRows>
       <div className="tr-hint">
         共 {items.length} 条{find ? ` · 匹配 ${shown.length} 条` : ""} · Enter 保存 · Esc 取消 · ⏱ 改时间 · ✂ 拆分 · ⤵ 合并
       </div>

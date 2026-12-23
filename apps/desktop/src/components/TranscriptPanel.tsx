@@ -13,6 +13,7 @@ import {
   type TranscriptView,
 } from "../editor/transcriptView";
 import type { Timeline } from "../editor/types";
+import { LazyRow, LazyRows } from "./LazyRows";
 
 interface TranscriptPanelProps {
   timeline: Timeline;
@@ -20,6 +21,13 @@ interface TranscriptPanelProps {
   loadView: () => Promise<TranscriptView>;
   onSeek: (frame: number) => void;
   onApplyEdits: (stamp: string, edits: TranscriptEditPayload) => Promise<void>;
+}
+
+/** 还没渲染的行大约多高：面板一行约 26 个字、行高约 25px */
+function estimateRowPx(row: TranscriptRowView, showRemoved: boolean): number {
+  const chars = (ws: Array<{ text: string }>) => ws.reduce((n, w) => n + w.text.length, 0);
+  const removed = showRemoved ? (row.removed ?? []).reduce((n, g) => n + chars(g.words), 0) : 0;
+  return Math.ceil((chars(row.words) + removed + 2) / 26) * 25 + 10 + (row.pauseBeforeMs >= 800 ? 22 : 0);
 }
 
 /** 一行逐字稿：只在当前字 / 选中 / 匹配变化时重渲染 */
@@ -331,7 +339,7 @@ export const TranscriptPanel = memo(function TranscriptPanel({
         </button>
       </div>
 
-      <div className="tr-body" onDragEnd={() => setDragOverSn(null)}>
+      <LazyRows className="tr-body" onDragEnd={() => setDragOverSn(null)}>
         {error && <div className="tr-empty">{error.includes("转写") || error.includes("口播") ? error : `读取逐字稿失败：${error}`}</div>}
         {!error && !view && <div className="tr-empty">{loading ? "读取逐字稿…" : "暂无逐字稿"}</div>}
         {view && view.rows.length === 0 && (
@@ -340,23 +348,24 @@ export const TranscriptPanel = memo(function TranscriptPanel({
         {view?.rows.map((row) => {
           const [csn, ci] = currentKey ? currentKey.split(":").map(Number) : [-1, -1];
           return (
-            <TranscriptRow
-              key={row.sn}
-              row={row}
-              currentIdx={csn === row.sn ? ci : -1}
-              selectedKeys={(selectedBySn.get(row.sn) ?? []).join(",")}
-              matchMask={(matchedBySn.get(row.sn) ?? []).join(",")}
-              showRemoved={showRemoved}
-              dragOver={dragOverSn === row.sn && dragSn !== row.sn}
-              onWordClick={onWordClick}
-              onRowDragStart={setDragSn}
-              onRowDragOver={setDragOverSn}
-              onRowDrop={onRowDrop}
-              currentRef={currentRef}
-            />
+            <LazyRow key={row.sn} estimatePx={estimateRowPx(row, showRemoved)} force={csn === row.sn}>
+              <TranscriptRow
+                row={row}
+                currentIdx={csn === row.sn ? ci : -1}
+                selectedKeys={(selectedBySn.get(row.sn) ?? []).join(",")}
+                matchMask={(matchedBySn.get(row.sn) ?? []).join(",")}
+                showRemoved={showRemoved}
+                dragOver={dragOverSn === row.sn && dragSn !== row.sn}
+                onWordClick={onWordClick}
+                onRowDragStart={setDragSn}
+                onRowDragOver={setDragOverSn}
+                onRowDrop={onRowDrop}
+                currentRef={currentRef}
+              />
+            </LazyRow>
           );
         })}
-      </div>
+      </LazyRows>
       <div className="tr-hint">点字跳转 · ⇧ 连选 · ⌘ 多选 · ⌫ 删除 · 点灰色原文选中后「恢复」· 拖 ⋮⋮ 调整段落顺序</div>
     </div>
   );

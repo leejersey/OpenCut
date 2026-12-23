@@ -8,6 +8,7 @@ pub mod agent_bridge;
 pub mod auth;
 pub mod builtin_agent;
 pub mod caller;
+mod caption_break;
 pub mod caption_sync;
 pub mod clip_ops;
 pub mod cut_snap;

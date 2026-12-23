@@ -67,8 +67,18 @@ pub fn tool_definitions() -> Value {
         },
         {
             "name": "read_timeline",
-            "description": "读取当前目标工程主时间轴的轨道、片段与转场明细。kind=sequence 的片段是复合片段，compounds 字段列出其内部内容摘要。",
-            "inputSchema": { "type": "object", "properties": {} },
+            "description": "读取当前目标工程主时间轴的轨道、转场与片段明细（按开始帧排序，取默认值的字段省略）。片段分页返回：有 nextOffset 时用它继续读；长工程优先用 fromFrame/toFrame、trackId 只读需要的部分。C1 字幕默认不列出（只给条数），用 read_captions 读，或传 includeCaptions / trackId=C1。kind=sequence 的片段是复合片段，compounds 字段列出其内部内容摘要。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "offset": { "type": "integer", "description": "从第几个片段开始，默认 0" },
+                    "limit": { "type": "integer", "description": "最多返回几个片段，默认 100，上限 300" },
+                    "fromFrame": { "type": "integer", "description": "只返回与 [fromFrame, toFrame) 重叠的片段" },
+                    "toFrame": { "type": "integer" },
+                    "trackId": { "type": "string", "description": "只返回该轨道的片段，如 V1 / A1 / C1" },
+                    "includeCaptions": { "type": "boolean", "description": "同时列出 C1 字幕，默认 false" }
+                }
+            },
             "annotations": { "readOnlyHint": true, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false }
         },
         {
@@ -530,8 +540,17 @@ pub fn tool_definitions() -> Value {
         },
         {
             "name": "read_captions",
-            "description": "读取当前时间轴 C1 字幕轨的全部字幕条目（含 itemId、时间码、字数与是否超长提示），用于字幕校对与审片。",
-            "inputSchema": { "type": "object", "properties": {} },
+            "description": "读取当前时间轴 C1 字幕轨的全部字幕条目（含 itemId、时间码；超长的带 tooLong 与字数），用于字幕校对与审片。分页返回：有 nextOffset 时用它继续读。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "offset": { "type": "integer", "description": "从第几条开始，默认 0" },
+                    "limit": { "type": "integer", "description": "最多返回几条，默认 150，上限 300" },
+                    "fromFrame": { "type": "integer", "description": "只返回与 [fromFrame, toFrame) 重叠的字幕" },
+                    "toFrame": { "type": "integer" },
+                    "onlyTooLong": { "type": "boolean", "description": "只返回超长的字幕" }
+                }
+            },
             "annotations": { "readOnlyHint": true, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false }
         },
         {
@@ -833,7 +852,76 @@ fn doc_asset(doc: &ProjectDoc, item: &TimelineItem) -> Result<opencut_core::Medi
 }
 
 /// OpenCut 数据目录（同桌面端：OPENCUT_DATA_DIR 或 ~/.opencut）
-fn data_dir() -> PathBuf {
+/// 单页片段 JSON 的字符上限（带大量关键帧的片段会很大，光限制个数不够）
+const TIMELINE_PAGE_CHARS: usize = 30_000;
+
+/// 片段 → JSON，省略取默认值的字段
+fn compact_item(item: &TimelineItem) -> Result<Value, String> {
+    let mut v = serde_json::to_value(item).map_err(|e| e.to_string())?;
+    let defaults = [
+        ("disabled", json!(false)),
+        ("fadeInFrames", json!(0)),
+        ("fadeOutFrames", json!(0)),
+        ("playbackRate", json!(1.0)),
+        ("preservePitch", json!(true)),
+        ("volume", json!(1.0)),
+        ("filters", serde_json::to_value(opencut_core::ClipFilters::default()).map_err(|e| e.to_string())?),
+        ("transform", serde_json::to_value(opencut_core::ClipTransform::default()).map_err(|e| e.to_string())?),
+    ];
+    if let Some(map) = v.as_object_mut() {
+        map.retain(|k, val| !val.is_null() && !defaults.iter().any(|(dk, dv)| dk == k && dv == val));
+        map.remove("captionSource");
+    }
+    Ok(v)
+}
+
+/// 时间轴概况 + 一页片段
+fn timeline_page(tl: &opencut_core::Timeline, args: &Value) -> Result<Value, String> {
+    let track = args["trackId"].as_str().filter(|t| !t.is_empty());
+    let with_captions = args["includeCaptions"].as_bool().unwrap_or(false) || track == Some("C1");
+    let (from, to) = (args["fromFrame"].as_i64().unwrap_or(i64::MIN), args["toFrame"].as_i64().unwrap_or(i64::MAX));
+    let mut items: Vec<&TimelineItem> = tl
+        .items
+        .iter()
+        .filter(|i| track.is_none_or(|t| i.track_id == t))
+        .filter(|i| with_captions || !crate::ripple::is_caption_item(i))
+        .filter(|i| i.start_frame < to && i.start_frame + i.duration_in_frames > from)
+        .collect();
+    items.sort_by(|a, b| (a.start_frame, &a.track_id, &a.id).cmp(&(b.start_frame, &b.track_id, &b.id)));
+
+    let offset = args["offset"].as_u64().unwrap_or(0) as usize;
+    let limit = args["limit"].as_u64().unwrap_or(100).clamp(1, 300) as usize;
+    let (mut page, mut chars) = (Vec::new(), 0usize);
+    for item in items.iter().skip(offset).take(limit) {
+        let v = compact_item(item)?;
+        chars += v.to_string().chars().count();
+        if !page.is_empty() && chars > TIMELINE_PAGE_CHARS {
+            break;
+        }
+        page.push(v);
+    }
+
+    let mut head = tl.clone();
+    head.items = Vec::new();
+    let mut out = serde_json::to_value(&head).map_err(|e| e.to_string())?;
+    let next = offset + page.len();
+    out["items"] = json!(page);
+    out["itemCount"] = json!(tl.items.len());
+    out["matchedCount"] = json!(items.len());
+    out["durationInFrames"] = json!(tl.items.iter().map(|i| i.start_frame + i.duration_in_frames).max().unwrap_or(0));
+    if next < items.len() {
+        out["nextOffset"] = json!(next);
+    }
+    if !with_captions {
+        let captions = tl.items.iter().filter(|i| crate::ripple::is_caption_item(i)).count();
+        if captions > 0 {
+            out["captionsNotListed"] = json!(captions);
+        }
+    }
+    Ok(out)
+}
+
+pub(crate) fn data_dir() -> PathBuf {
     if let Ok(custom) = std::env::var("OPENCUT_DATA_DIR") {
         return PathBuf::from(custom);
     }
@@ -1167,7 +1255,7 @@ fn dispatch_tool(state: &McpServerState, name: &str, args: &Value) -> Result<Val
                 .find(|t| t.id == doc.active_timeline_id)
                 .or_else(|| doc.timelines.first())
                 .ok_or_else(|| "工程中不存在时间轴".to_string())?;
-            let mut out = serde_json::to_value(tl).map_err(|e| e.to_string())?;
+            let mut out = timeline_page(tl, args)?;
             // 复合片段：附上内部内容摘要（子时间轴本身不在这里展开）
             let compounds: Vec<Value> = tl
                 .items
@@ -3058,7 +3146,7 @@ fn dispatch_tool(state: &McpServerState, name: &str, args: &Value) -> Result<Val
                 .iter()
                 .find(|t| t.id == doc.active_timeline_id)
                 .ok_or_else(|| "未找到活跃时间轴".to_string())?;
-            Ok(text_result(read_captions_summary(tl)))
+            Ok(text_result(read_captions_summary(tl, args)))
         }
 
         "edit_captions" => {

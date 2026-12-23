@@ -9,6 +9,7 @@ anyhow.workspace = true
 axum.workspace = true
 base64.workspace = true
 dirs.workspace = true
+jieba-rs.workspace = true
 opencut-core.workspace = true
 opencut-export.workspace = true
 opencut-gpu-engine.workspace = true
