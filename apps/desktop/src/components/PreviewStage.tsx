@@ -18,7 +18,8 @@ import {
   IconVolume,
   IconVolumeMute,
 } from "./Icons";
-import { captionCss, captionStyleOf } from "../editor/captions";
+import { captionCss, captionPreset, captionStyleOf } from "../editor/captions";
+import { TextLayerCache, textLayerRequest, upcomingTextItems, type RenderedText } from "../editor/textLayers";
 import { evalFilters, evalTransform, setPropValue, valueAt } from "../editor/keyframes";
 import { PROXY_MODES, type ProxyMode } from "../editor/proxies";
 import { playbackDiag } from "../editor/playbackDiag";
@@ -282,6 +283,47 @@ export const PreviewStage = memo(function PreviewStage({
     [activeItems]
   );
 
+  // 文字直接用导出同一套光栅化画好的图，预览与导出的换行 / 字号 / 底框 / emoji 完全一致；
+  // 提前 3 秒画好，播放时不用等
+  const [, setTextLayerTick] = useState(0);
+  const textCacheRef = useRef<TextLayerCache | null>(null);
+  if (!textCacheRef.current) {
+    textCacheRef.current = new TextLayerCache(
+      (r) => desktopBridge.renderTextLayer(r.text, r.style, r.width, r.height),
+      () => mountedRef.current && setTextLayerTick((n) => n + 1)
+    );
+  }
+  const textAheadFrom = Math.floor(playheadFrame / Math.max(1, timeline.fps));
+  const textItemKey = textOverlays.map((i) => i.id).join(",");
+  useEffect(() => {
+    if (!isTauriRuntime()) return;
+    const from = textAheadFrom * Math.max(1, timeline.fps);
+    const soon = upcomingTextItems(timeline.items, from, timeline.fps * 4);
+    // 正在显示的最先画
+    const wanted = [...textOverlays, ...soon.filter((i) => !textOverlays.some((t) => t.id === i.id))];
+    textCacheRef.current?.want(wanted.flatMap((i) => textLayerRequest(i, timeline) ?? []));
+    // textOverlays 每帧都是新数组，只看其中有哪些条目
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [timeline, textAheadFrom, textItemKey]);
+
+  // 正在改字 / 调样式时新图还没画好：先留着这条文字的上一张，避免闪烁
+  const lastTextLayerRef = useRef(new Map<string, RenderedText>());
+  const textLayerFor = (item: TimelineItem): RenderedText | null | "failed" => {
+    if (!isTauriRuntime()) return "failed";
+    const req = textLayerRequest(item, timeline);
+    if (!req) return null;
+    const hit = textCacheRef.current?.get(req.key);
+    if (hit === undefined) return lastTextLayerRef.current.get(item.id) ?? null;
+    if (hit && hit !== "failed") lastTextLayerRef.current.set(item.id, hit);
+    else lastTextLayerRef.current.delete(item.id);
+    return hit;
+  };
+  useEffect(() => {
+    const showing = new Set(textOverlays.map((i) => i.id));
+    for (const id of lastTextLayerRef.current.keys()) if (!showing.has(id)) lastTextLayerRef.current.delete(id);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [textItemKey]);
+
   const resolveStreamUrl = useCallback(
     (asset: MediaAsset | null | undefined, overridePath?: string): string => {
       if (!asset) return "";
@@ -387,8 +429,6 @@ export const PreviewStage = memo(function PreviewStage({
     isTauriRuntime() &&
     !effectiveUseGpu &&
     (activeTransitions.length > 0 ||
-      // 暂停在有字幕的画面上：显示精绘帧，所见即导出
-      (!isPlaying && activeItems.some((i) => i.kind === "text" && i.trackId === "C1")) ||
       visualLayers.some((i) => Boolean(i.filters.lutPath) && (i.filters.lutStrength ?? 1) > 0.001));
   // 精绘帧落后播放头太多时（播放中渲染跟不上）先显示底层视频，避免画面冻住
   const showGpuOverlay =
@@ -1338,23 +1378,43 @@ export const PreviewStage = memo(function PreviewStage({
           {/* 精绘帧已包含字幕光栅化，叠加层显示时不再重复绘制 DOM 字幕 */}
           {!(effectiveUseGpu && gpuFrame) &&
             !showGpuOverlay &&
-            textOverlays.map((item) => (
-              <div
-                key={item.id}
-                className="preview-text-overlay"
-                style={
-                  item.trackId === "C1"
-                    ? {
-                        // C1 字幕按时间轴字幕样式绘制（字号按画布实际高度换算，与导出一致）
-                        ...captionCss(captionStyleOf(timeline), canvasDisplayWidth * (timeline.height / Math.max(1, timeline.width))),
-                        opacity: mediaStyle(item).opacity ?? 1,
-                      }
-                    : mediaStyle(item)
-                }
-              >
-                {item.text || item.label || "文字层"}
-              </div>
-            ))}
+            textOverlays.map((item) => {
+              const style = { ...mediaStyle(item), zIndex: 30, pointerEvents: "none" as const };
+              const layer = textLayerFor(item);
+              if (layer === "failed") {
+                return (
+                  <div key={item.id} className="preview-media" style={style}>
+                    <div
+                      className="preview-text-overlay"
+                      style={captionCss(
+                        item.trackId === "C1" ? captionStyleOf(timeline) : captionPreset("boxed"),
+                        canvasDisplayWidth * (timeline.height / Math.max(1, timeline.width))
+                      )}
+                    >
+                      {item.text ?? item.label ?? ""}
+                    </div>
+                  </div>
+                );
+              }
+              if (!layer) return null;
+              return (
+                <div key={item.id} className="preview-media" style={style}>
+                  <img
+                    src={layer.dataUrl}
+                    alt={item.text ?? item.label ?? ""}
+                    draggable={false}
+                    style={{
+                      position: "absolute",
+                      left: `${layer.left * 100}%`,
+                      top: `${layer.top * 100}%`,
+                      width: `${layer.width * 100}%`,
+                      height: `${layer.height * 100}%`,
+                      maxWidth: "none",
+                    }}
+                  />
+                </div>
+              );
+            })}
 
           {/* 所见即拖：选中画面直接拖拽定位与四角缩放控制框 */}
           {selectedActiveVisual && !previewingDraft && (

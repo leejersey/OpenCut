@@ -11,7 +11,7 @@ pub mod text_raster;
 pub use compositor::{CompositeLayerInput, GpuCompositor, RenderedTimelineFrame, FULL_CLIP_RECT};
 pub use lut::CubeLut3D;
 pub use shaders::{inspect_openchatcut_glsl, GlslShaderReflection, GlslUniformDecl};
-pub use text_raster::{rasterize_caption, rasterize_text_overlay};
+pub use text_raster::{crop_to_visible, rasterize_caption, rasterize_text_overlay};
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;

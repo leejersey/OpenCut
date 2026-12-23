@@ -1,8 +1,10 @@
 import { convertFileSrc, invoke } from "@tauri-apps/api/core";
 import { open, save } from "@tauri-apps/plugin-dialog";
 import type { ProxyStatus } from "../editor/proxies";
+import type { RenderedText } from "../editor/textLayers";
 import type { SnapshotInfo } from "../editor/versions";
 import {
+  type CaptionStyle,
   createLocalProjectDoc,
   type MediaAsset,
   type ProjectDoc,
@@ -507,6 +509,11 @@ export const desktopBridge = {
   async getAssetThumbnail(path: string): Promise<string | null> {
     if (!isTauriRuntime()) return null;
     return invoke<string>("get_asset_thumbnail", { path });
+  },
+
+  /** 用导出同一套光栅化画一条文字；style = null 时用普通文字层的默认样式 */
+  async renderTextLayer(text: string, style: CaptionStyle | null, width: number, height: number): Promise<RenderedText | null> {
+    return invoke<RenderedText | null>("render_text_layer", { text, style, width, height });
   },
 
   async getAssetPlayableAudio(path: string): Promise<string | null> {

@@ -404,6 +404,49 @@ async fn get_asset_thumbnail(state: State<'_, AppState>, path: String) -> Result
     .map_err(|e| format!("生成缩略图任务异常: {e}"))?
 }
 
+/// 一条文字画好后的图：用导出同一套光栅化，裁掉透明边；位置与尺寸为占画面的比例
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct RenderedText {
+    data_url: String,
+    left: f32,
+    top: f32,
+    width: f32,
+    height: f32,
+}
+
+/// 预览用文字图层。`style` 为空 = 普通文字层的默认样式；文字全透明时返回 None
+#[tauri::command]
+async fn render_text_layer(
+    text: String,
+    style: Option<opencut_core::CaptionStyle>,
+    width: u32,
+    height: u32,
+) -> Result<Option<RenderedText>, String> {
+    use base64::Engine;
+    tokio::task::spawn_blocking(move || {
+        let (w, h) = (width.clamp(2, 4096), height.clamp(2, 4096));
+        let frame = match &style {
+            Some(style) => opencut_gpu_engine::rasterize_caption(w, h, &text, style),
+            None => opencut_gpu_engine::rasterize_text_overlay(w, h, &text),
+        };
+        let Some((x, y, cropped)) = opencut_gpu_engine::crop_to_visible(&frame) else {
+            return Ok(None);
+        };
+        let png = opencut_media_io::encode_rgba_to_png(&cropped).map_err(|e| e.to_string())?;
+        let encoded = base64::engine::general_purpose::STANDARD.encode(&png);
+        Ok(Some(RenderedText {
+            data_url: format!("data:image/png;base64,{encoded}"),
+            left: x as f32 / w as f32,
+            top: y as f32 / h as f32,
+            width: cropped.width as f32 / w as f32,
+            height: cropped.height as f32 / h as f32,
+        }))
+    })
+    .await
+    .map_err(|e| format!("绘制文字任务异常: {e}"))?
+}
+
 #[tauri::command]
 async fn get_asset_playable_audio(
     state: State<'_, AppState>,
@@ -1160,6 +1203,7 @@ pub fn run() {
             run_project_tool,
             get_asset_waveform,
             get_asset_thumbnail,
+            render_text_layer,
             get_asset_playable_audio,
             get_asset_playable_video,
             get_local_asr_status,

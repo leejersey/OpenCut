@@ -52,7 +52,8 @@ export function hexToCss(hex: string | null | undefined, fallback = "transparent
 }
 
 /**
- * DOM 预览字幕的 CSS：字号按画布实际高度换算；外描边用一圈 text-shadow 模拟（与光栅化的圆形膨胀一致）
+ * 后备样式：没有桌面引擎（纯网页）或画图失败时才用，正常预览直接显示导出同款的文字图。
+ * 字号按画布实际高度换算；外描边用一圈 text-shadow 模拟（与光栅化的圆形膨胀一致）
  */
 export function captionCss(style: CaptionStyle, canvasHeightPx: number): Record<string, string | number> {
   const fontPx = Math.max(8, canvasHeightPx * style.fontScale);
@@ -73,6 +74,7 @@ export function captionCss(style: CaptionStyle, canvasHeightPx: number): Record<
   return {
     top: `${(style.positionY * 100).toFixed(2)}%`,
     bottom: "auto",
+    boxSizing: "content-box",
     transform: "translateY(-50%)",
     maxWidth: `${(style.maxWidth * 100).toFixed(1)}%`,
     fontFamily: '"PingFang SC", "Hiragino Sans GB", "Heiti SC", "Microsoft YaHei", -apple-system, BlinkMacSystemFont, sans-serif',
