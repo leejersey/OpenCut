@@ -25,6 +25,12 @@ impl DerivativeCache {
         })
     }
 
+    /// 生成中的临时文件：每次独立命名。同一素材被同时请求时，若共用一个文件名，
+    /// 后来的 ffmpeg 会清空重写前一个刚改名交付、正在播放的文件
+    fn temp_path(&self, key: &str, suffix: &str) -> PathBuf {
+        self.root_dir.join(format!("{key}_{}.{suffix}", uuid::Uuid::new_v4().simple()))
+    }
+
     pub fn root_dir(&self) -> &Path {
         &self.root_dir
     }
@@ -60,7 +66,7 @@ impl DerivativeCache {
         }
         let peaks = compute_waveform_peaks(path, buckets)?;
         if let Ok(json) = serde_json::to_string(&peaks) {
-            let tmp = self.root_dir.join(format!("{key}.json.tmp"));
+            let tmp = self.temp_path(&key, "json.tmp");
             let _ = std::fs::write(&tmp, json);
             let _ = std::fs::rename(&tmp, &file);
         }
@@ -116,7 +122,7 @@ impl DerivativeCache {
             }
         }
         let png_bytes = encode_rgba_to_png(&frame)?;
-        let tmp = self.root_dir.join(format!("{key}.png.tmp"));
+        let tmp = self.temp_path(&key, "png.tmp");
         std::fs::write(&tmp, png_bytes)?;
         std::fs::rename(&tmp, &file)?;
         let _ = self.enforce_lru_budget();
@@ -173,7 +179,7 @@ impl DerivativeCache {
         if file.exists() {
             return Ok(file);
         }
-        let tmp = self.root_dir.join(format!("{key}_audio.tmp.m4a"));
+        let tmp = self.temp_path(&key, "audio.tmp.m4a");
         let file_url = format!("file:{}", path.display());
         let output = Command::new(resolve_ffmpeg_bin())
             .args([
@@ -226,7 +232,7 @@ impl DerivativeCache {
         if file.exists() {
             return Ok(file);
         }
-        let tmp = self.root_dir.join(format!("{key}_video.tmp.mp4"));
+        let tmp = self.temp_path(&key, "video.tmp.mp4");
         let file_url = format!("file:{}", path.display());
         let ffmpeg = resolve_ffmpeg_bin();
 
@@ -363,5 +369,41 @@ impl DerivativeCache {
             }
         }
         Ok(evicted)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn concurrent_requests_never_rewrite_a_delivered_video() {
+        let dir = std::env::temp_dir().join(format!("oc_cache_race_{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let src = dir.join("in.mkv");
+        let made = Command::new(resolve_ffmpeg_bin())
+            .args(["-v", "error", "-y", "-f", "lavfi", "-i", "testsrc2=s=640x360:r=30:d=8"])
+            .args(["-c:v", "h264_videotoolbox", "-allow_sw", "1", "-b:v", "20M"])
+            .arg(&src)
+            .status()
+            .is_ok_and(|s| s.success());
+        if made {
+            let cache = DerivativeCache::new(dir.join("cache")).unwrap();
+            std::thread::scope(|s| {
+                for i in 0..6 {
+                    let (cache, src) = (&cache, &src);
+                    s.spawn(move || {
+                        std::thread::sleep(std::time::Duration::from_millis(i * 8));
+                        let out = cache.get_or_build_playable_video(src).unwrap();
+                        // 交付之后就必须一直是完整文件
+                        for _ in 0..3 {
+                            let info = probe_media_file(&out).unwrap();
+                            assert!((info.duration_sec.unwrap() - 8.0).abs() < 0.1);
+                        }
+                    });
+                }
+            });
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

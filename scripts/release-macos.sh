@@ -12,6 +12,8 @@ echo "[release-macos] 1/3 运行前后端全量校验..."
 npm test
 npm run build
 cargo test --workspace --offline
+# 预览与导出画面逐处比对（系统 WebKit，约 1 分钟）
+npm run test:preview
 
 echo "[release-macos] 2/3 准备 ffmpeg 并执行 Tauri 2 macOS 构建..."
 ./scripts/build-ffmpeg-macos.sh

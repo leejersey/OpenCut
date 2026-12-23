@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { buildClipFromAsset } from "./commands.ts";
-import { clampToPicture, planTrackSlots, prerollTarget, SLOTS_PER_TRACK } from "./videoSlots.ts";
+import { clampToPicture, planTrackSlots, prerollTarget, SLOTS_PER_TRACK, PAUSED_SEEK_TOLERANCE_SEC, pausedSourceSec } from "./videoSlots.ts";
 import { createLocalProjectDoc, type TimelineItem } from "./types.ts";
 
 const doc = createLocalProjectDoc("槽位");
@@ -65,4 +65,16 @@ test("video never seeks to before its first picture", () => {
   assert.equal(clampToPicture(0, 0, 100), 0);
   assert.equal(clampToPicture(0.5, 0.066, 100), 0.5);
   assert.equal(clampToPicture(120, 0.066, 100), 100);
+});
+
+test("停住时定位到帧的中间：取到的帧与导出相同，相邻帧一定会重新定位", () => {
+  const fps = 30;
+  for (let n = 0; n < 2000; n += 1) {
+    // 浏览器显示时间不晚于定位点的最后一帧
+    assert.equal(Math.floor(pausedSourceSec(n, fps) * fps), n);
+    // 倍速 / 曲线产生的小数位置按最近的帧取（与导出解码器一致）
+    assert.equal(Math.floor(pausedSourceSec(n + 0.3, fps) * fps), n);
+    assert.equal(Math.floor(pausedSourceSec(n + 0.6, fps) * fps), n + 1);
+  }
+  assert.ok(pausedSourceSec(11, 120) - pausedSourceSec(10, 120) > PAUSED_SEEK_TOLERANCE_SEC);
 });

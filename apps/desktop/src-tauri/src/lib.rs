@@ -29,6 +29,8 @@ use std::sync::{Arc, Mutex};
 use tauri::{Emitter, State};
 use tokio::sync::broadcast;
 
+pub mod preview;
+
 pub struct AppState {
     pub store: Arc<ProjectStore>,
     pub cache: Arc<DerivativeCache>,
@@ -258,22 +260,7 @@ async fn render_preview_frame(
             *guard = Some(GpuCompositor::new().map_err(|e| e.to_string())?);
         }
         let comp = guard.as_mut().expect("compositor initialized");
-        let w = width.clamp(160, 1920);
-        let h = height.clamp(90, 1080);
-
-        let rendered = comp
-            .render_timeline_frame(&doc, frame, w, h)
-            .map_err(|e| e.to_string())?;
-        let backend = rendered.backend.as_bytes();
-        let mut out = Vec::with_capacity(20 + backend.len() + rendered.frame.data.len());
-        out.extend_from_slice(&rendered.frame.width.to_le_bytes());
-        out.extend_from_slice(&rendered.frame.height.to_le_bytes());
-        out.extend_from_slice(&(rendered.active_layers as u32).to_le_bytes());
-        out.extend_from_slice(&(rendered.render_ms as f32).to_le_bytes());
-        out.extend_from_slice(&(backend.len() as u32).to_le_bytes());
-        out.extend_from_slice(backend);
-        out.extend_from_slice(&rendered.frame.data);
-        Ok(tauri::ipc::Response::new(out))
+        preview::frame_bytes(comp, &doc, frame, width, height).map(tauri::ipc::Response::new)
     })
     .await
     .map_err(|e| format!("预览渲染任务异常: {e}"))?
@@ -303,12 +290,7 @@ async fn mix_preview_audio(
                 .clone()
                 .ok_or_else(|| "预览工程快照尚未下发".to_string())?
         };
-        let pcm = mixer.mix_window(&doc, start_frame.max(0), frame_count.clamp(1, 60 * 60));
-        let mut bytes = Vec::with_capacity(pcm.len() * 4);
-        for s in pcm {
-            bytes.extend_from_slice(&s.to_le_bytes());
-        }
-        Ok(tauri::ipc::Response::new(bytes))
+        Ok(tauri::ipc::Response::new(preview::audio_bytes(&mixer, &doc, start_frame, frame_count)))
     })
     .await
     .map_err(|e| format!("预览混音任务异常: {e}"))?
@@ -414,17 +396,6 @@ async fn get_video_first_frame_sec(path: String) -> Result<f64, String> {
     .map_err(|e| format!("读取视频起始时间任务异常: {e}"))?
 }
 
-/// 一条文字画好后的图：用导出同一套光栅化，裁掉透明边；位置与尺寸为占画面的比例
-#[derive(serde::Serialize)]
-#[serde(rename_all = "camelCase")]
-struct RenderedText {
-    data_url: String,
-    left: f32,
-    top: f32,
-    width: f32,
-    height: f32,
-}
-
 /// 预览用文字图层。`style` 为空 = 普通文字层的默认样式；文字全透明时返回 None
 #[tauri::command]
 async fn render_text_layer(
@@ -432,29 +403,10 @@ async fn render_text_layer(
     style: Option<opencut_core::CaptionStyle>,
     width: u32,
     height: u32,
-) -> Result<Option<RenderedText>, String> {
-    use base64::Engine;
-    tokio::task::spawn_blocking(move || {
-        let (w, h) = (width.clamp(2, 4096), height.clamp(2, 4096));
-        let frame = match &style {
-            Some(style) => opencut_gpu_engine::rasterize_caption(w, h, &text, style),
-            None => opencut_gpu_engine::rasterize_text_overlay(w, h, &text),
-        };
-        let Some((x, y, cropped)) = opencut_gpu_engine::crop_to_visible(&frame) else {
-            return Ok(None);
-        };
-        let png = opencut_media_io::encode_rgba_to_png(&cropped).map_err(|e| e.to_string())?;
-        let encoded = base64::engine::general_purpose::STANDARD.encode(&png);
-        Ok(Some(RenderedText {
-            data_url: format!("data:image/png;base64,{encoded}"),
-            left: x as f32 / w as f32,
-            top: y as f32 / h as f32,
-            width: cropped.width as f32 / w as f32,
-            height: cropped.height as f32 / h as f32,
-        }))
-    })
-    .await
-    .map_err(|e| format!("绘制文字任务异常: {e}"))?
+) -> Result<Option<preview::RenderedText>, String> {
+    tokio::task::spawn_blocking(move || preview::text_layer(&text, style.as_ref(), width, height))
+        .await
+        .map_err(|e| format!("绘制文字任务异常: {e}"))?
 }
 
 #[tauri::command]
@@ -565,13 +517,7 @@ async fn extract_still_frame(
     let dir = state.diag_dir.parent().map(|p| p.join("stills")).ok_or_else(|| "数据目录异常".to_string())?;
     tokio::task::spawn_blocking(move || {
         std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-        // 最长边限制 3840，避免超大素材截出巨大的 PNG
-        let scale = (3840.0 / width.max(height).max(1) as f64).min(1.0);
-        let w = ((width.max(2) as f64 * scale) as u32) & !1;
-        let h = ((height.max(2) as f64 * scale) as u32) & !1;
-        let frame = opencut_media_io::decode_frame_rgba(std::path::Path::new(&path), time_sec.max(0.0), w, h)
-            .map_err(|e| e.to_string())?;
-        let png = opencut_media_io::encode_rgba_to_png(&frame).map_err(|e| e.to_string())?;
+        let png = preview::still_png(std::path::Path::new(&path), time_sec, width, height)?;
         let out = dir.join(format!("still_{}.png", uuid::Uuid::new_v4().simple()));
         std::fs::write(&out, png).map_err(|e| e.to_string())?;
         Ok(out.to_string_lossy().into_owned())

@@ -1,0 +1,14 @@
+<!doctype html>
+<meta charset="utf-8" />
+<link rel="stylesheet" href="page.css" />
+<style>
+  /* 画布铺满窗口：截图与导出画面一一对应 */
+  html, body, #root { margin: 0; width: 960px; height: 540px; overflow: hidden; background: #000; }
+  .preview-stage .panel-header, .preview-stage .transport-bar, .preview-empty { display: none !important; }
+  .preview-stage .preview-canvas {
+    position: fixed !important; inset: 0; width: 960px !important; height: 540px !important;
+    max-width: none; max-height: none; border: 0 !important; border-radius: 0 !important; box-shadow: none !important;
+  }
+</style>
+<div id="root"></div>
+<script src="page.js"></script>

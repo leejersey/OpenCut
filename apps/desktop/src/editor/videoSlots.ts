@@ -132,3 +132,14 @@ export function clampToPicture(sec: number, firstFrameSec: number, maxSec: numbe
   const floor = firstFrameSec > 0 ? firstFrameSec + 0.001 : 0;
   return Math.max(0, Math.min(Math.max(sec, floor), maxSec));
 }
+
+/** 停住时，与目标差这么多以内就不重新定位（秒）；再大就可能停在相邻的另一帧上 */
+export const PAUSED_SEEK_TOLERANCE_SEC = 0.004;
+
+/**
+ * 停在某一帧时 <video> 应定位到的时间：落在时间轴帧的中间，而不是帧与帧的边界上（边界上浮点误差会显示前一帧）。
+ * 与导出取同一帧：导出对每个时间轴帧取时间最近的源帧。
+ */
+export function pausedSourceSec(srcFrames: number, fps: number): number {
+  return (Math.round(Math.max(0, srcFrames)) + 0.499) / Math.max(1, fps);
+}

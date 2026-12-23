@@ -26,7 +26,7 @@ import { playbackDiag } from "../editor/playbackDiag";
 import { cropClipPath } from "../editor/crop";
 import { rateAt, srcOffset } from "../editor/speedCurve";
 import { AudioMeter } from "./AudioMeter";
-import { clampToPicture, planTrackSlots, prerollTarget } from "../editor/videoSlots";
+import { clampToPicture, PAUSED_SEEK_TOLERANCE_SEC, pausedSourceSec, planTrackSlots, prerollTarget } from "../editor/videoSlots";
 import { resolveTransitions } from "../editor/transitions";
 import { PreviewAudioEngine } from "../audio/previewAudioEngine";
 import {
@@ -142,6 +142,9 @@ export const PreviewStage = memo(function PreviewStage({
   const renderStartMs = performance.now();
   // 暂停时拖动播放头：上一次 seek 尚未完成时只记下最新目标，seeked 后再跳过去（不打断正在进行的解码）
   const pendingSeekRef = useRef<WeakMap<HTMLVideoElement, number>>(new WeakMap());
+  // 每个视频上次微移到的时间。系统 WebKit 在刚加载完、或停在没有画面的位置之后，单独一次定位完成时
+  // 可能不刷新画面（一直是黑的），直到再定位一次；因此停稳后补一次 1 毫秒的微移（仍是同一帧）
+  const nudgedToRef = useRef<WeakMap<HTMLVideoElement, number>>(new WeakMap());
   const videoElMapRef = useRef<Map<string, HTMLVideoElement>>(new Map());
   const lastVideoSeekMsRef = useRef<Map<string, number>>(new Map());
   const lastSyncedClipBySlotRef = useRef<Map<string, string>>(new Map());
@@ -743,7 +746,7 @@ export const PreviewStage = memo(function PreviewStage({
           };
           if (!(isPlaying && playbackSpeed > 0)) {
             // 暂停：停在入点（拖动播放头进入该片段时立刻有画面）
-            holdAt(Math.max(0, item.srcInFrame / fps));
+            holdAt(pausedSourceSec(item.srcInFrame, fps));
             return;
           }
           const liveFrame = audioEngineRef.current?.clockFrame() ?? playheadFrame;
@@ -809,7 +812,7 @@ export const PreviewStage = memo(function PreviewStage({
         lastSyncedClipBySlotRef.current.set(slotKey, `active:${item.id}`);
 
         const localFrames = playheadFrame - item.startFrame;
-        const targetSec = Math.max(0, (item.srcInFrame + srcOffset(item, localFrames)) / fps);
+        const targetSec = pausedSourceSec(item.srcInFrame + srcOffset(item, localFrames), fps);
         const maxT =
           Number.isFinite(el.duration) && el.duration > 0
             ? Math.max(0, el.duration - 0.03)
@@ -888,7 +891,7 @@ export const PreviewStage = memo(function PreviewStage({
             el.pause();
           }
           const beforePicture = el.currentTime < binding.firstFrameSec;
-          if (el.readyState >= 1 && (beforePicture || Math.abs(el.currentTime - clampedTarget) > 0.03)) {
+          if (el.readyState >= 1 && (beforePicture || Math.abs(el.currentTime - clampedTarget) > PAUSED_SEEK_TOLERANCE_SEC)) {
             if (el.seeking) {
               pendingSeekRef.current.set(el, clampedTarget);
             } else {
@@ -1310,17 +1313,25 @@ export const PreviewStage = memo(function PreviewStage({
                   return (
                     <video
                       key={`${slotKey}-${proxyPath ? "proxy" : "raw"}`}
+                      onLoadStart={(e) => nudgedToRef.current.delete(e.currentTarget)}
                       onSeeked={(e) => {
                         const el = e.currentTarget;
                         const target = pendingSeekRef.current.get(el);
-                        if (target === undefined) return;
                         pendingSeekRef.current.delete(el);
-                        if (el.paused && Math.abs(el.currentTime - target) > 0.03) {
-                          try {
-                            el.currentTime = target;
-                          } catch {
-                            // ignore
-                          }
+                        const nudged = nudgedToRef.current.get(el);
+                        let next: number | null = null;
+                        if (target !== undefined && el.paused && Math.abs(el.currentTime - target) > PAUSED_SEEK_TOLERANCE_SEC) {
+                          next = target;
+                        } else if (nudged === undefined || (el.paused && Math.abs(el.currentTime - nudged) > 0.0005)) {
+                          // 播放中只在刚加载后补一次，避免打断播放
+                          next = el.currentTime + 0.001;
+                          nudgedToRef.current.set(el, next);
+                        }
+                        if (next === null) return;
+                        try {
+                          el.currentTime = next;
+                        } catch {
+                          // ignore
                         }
                       }}
                       src={binding.url}

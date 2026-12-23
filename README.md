@@ -181,6 +181,9 @@ npm run tauri:dev
 # 3. 运行全量前后端自动化测试与构建检查
 npm test && npm run build && cargo test --workspace --offline
 
+# 预览与导出画面逐处比对（仅 macOS，约 1 分钟；打包脚本会自动运行）
+npm run test:preview
+
 # 3b. 修改了剪辑规则（crates/core 的 edit / magnetic）后重新构建剪辑引擎 WebAssembly
 #     手动剪辑（前端）与 AI 工具共用这份实现；首次需 `rustup target add wasm32-unknown-unknown`
 npm run build:engine
