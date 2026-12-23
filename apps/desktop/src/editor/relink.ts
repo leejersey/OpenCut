@@ -36,6 +36,11 @@ export function durationMismatchSec(asset: MediaAsset, probed: Pick<MediaAsset, 
   return Math.abs(asset.durationSec - probed.durationSec);
 }
 
+/** 重新链接实际使用的路径：HEIC 照片用导入时生成的 JPEG 副本，其余用所选文件 */
+export function relinkPath(path: string, probed?: Partial<MediaAsset>): string {
+  return /\.hei[cf]$/i.test(path) ? probed?.originalFilePath || path : path;
+}
+
 /** 重新链接后的素材：换路径与文件名，并用新文件的探测信息更新元数据（保留素材 ID，时间轴引用不变） */
 export function relinkedAsset(asset: MediaAsset, path: string, probed?: Partial<MediaAsset>): MediaAsset {
   return {

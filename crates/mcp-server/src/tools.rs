@@ -23,7 +23,7 @@ use opencut_gpu_engine::GpuCompositor;
 use opencut_inference::{
     transcribe_with_settings, AsrSettings, LocalTranscribeRequest, LocalTranscribeResponse,
 };
-use opencut_media_io::{encode_rgba_to_png, register_local_media};
+use opencut_media_io::{encode_rgba_to_png, register_import};
 use serde_json::{json, Value};
 use std::path::PathBuf;
 
@@ -1074,7 +1074,7 @@ fn asset_loudness(state: &McpServerState, asset: &opencut_core::MediaAsset) -> O
         .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
         .map(|d| d.as_secs())
         .unwrap_or(0);
-    let key = format!("loudness:v1:{}:{}:{}", asset.id, meta.len(), mtime);
+    let key = format!("loudness:v2:{}:{}:{}", asset.id, meta.len(), mtime);
     if let Some(v) = state.store.get_kv(&key).ok().flatten().and_then(|v| v.parse::<f64>().ok()) {
         return Some(v);
     }
@@ -1197,7 +1197,7 @@ fn dispatch_tool(state: &McpServerState, name: &str, args: &Value) -> Result<Val
             let path = args["path"]
                 .as_str()
                 .ok_or_else(|| "缺少 path 参数".to_string())?;
-            let asset = register_local_media(&PathBuf::from(path)).map_err(|e| e.to_string())?;
+            let asset = register_import(&PathBuf::from(path), &data_dir().join("converted")).map_err(|e| e.to_string())?;
             let mut doc = load_target_doc(state)?;
             let expected = doc.revision;
             doc.assets.push(asset.clone());

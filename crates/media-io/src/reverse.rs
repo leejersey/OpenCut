@@ -45,7 +45,7 @@ pub fn reverse_segment(
         }
         let part = work.join(format!("part_{:05}.mov", n - 1 - i));
         // 声音先对齐到本块起点并补足到整块时长再倒放，否则首尾缺声音的块倒放后会错位
-        let audio_filter = format!("{},apad=whole_dur={cd:.6},atrim=end={cd:.6},areverse", crate::aligned_audio_filter(48_000));
+        let audio_filter = format!("{},apad=whole_dur={cd:.6},atrim=end={cd:.6},areverse", crate::decode::stereo_audio_filter(src, 48_000));
         let mut cmd = Command::new(&ffmpeg);
         cmd.args(["-v", "error", "-nostdin", "-y", "-ss", &format!("{cs:.6}"), "-t", &format!("{cd:.6}"), "-i"])
             .arg(src)

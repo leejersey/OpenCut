@@ -17,7 +17,7 @@ use opencut_mcp_server::{
     McpServerState, SkillSummary, DEFAULT_MCP_PORT,
 };
 use opencut_media_io::{
-    detect_ffmpeg_version, register_local_media, DerivativeCache, ProxyQueue, ProxyStatus, ProxyStore,
+    detect_ffmpeg_version, register_import, DerivativeCache, ProxyQueue, ProxyStatus, ProxyStore,
     check_paths_exist, file_fingerprint, find_relink_candidates, RelinkReport, RelinkTarget,
 };
 use opencut_pal::{current_hw_codec, current_platform, AppPaths, HardwareProfile};
@@ -183,13 +183,19 @@ fn get_last_project_id(state: State<'_, AppState>) -> Result<Option<String>, Str
         .map_err(|e| e.to_string())
 }
 
+/// HEIC 照片转换后的 JPEG 副本存放目录
+fn converted_dir(state: &State<'_, AppState>) -> Result<PathBuf, String> {
+    state.diag_dir.parent().map(|p| p.join("converted")).ok_or_else(|| "数据目录异常".to_string())
+}
+
 #[tauri::command]
-async fn import_local_media(paths: Vec<String>) -> Result<Vec<MediaAsset>, String> {
+async fn import_local_media(state: State<'_, AppState>, paths: Vec<String>) -> Result<Vec<MediaAsset>, String> {
+    let converted = converted_dir(&state)?;
     tokio::task::spawn_blocking(move || {
         let mut assets = Vec::with_capacity(paths.len());
         for raw in paths {
             let path = PathBuf::from(raw);
-            let asset = register_local_media(&path).map_err(|e| e.to_string())?;
+            let asset = register_import(&path, &converted).map_err(|e| e.to_string())?;
             assets.push(asset);
         }
         Ok(assets)
@@ -689,8 +695,9 @@ async fn probe_media_sizes(paths: Vec<String>) -> Result<Vec<Option<(u32, u32)>>
 
 /// 重新链接前探测新文件（时长 / 分辨率 / 指纹），供前端校验与更新素材信息
 #[tauri::command]
-async fn probe_relink_file(path: String) -> Result<MediaAsset, String> {
-    tokio::task::spawn_blocking(move || register_local_media(std::path::Path::new(&path)).map_err(|e| e.to_string()))
+async fn probe_relink_file(state: State<'_, AppState>, path: String) -> Result<MediaAsset, String> {
+    let converted = converted_dir(&state)?;
+    tokio::task::spawn_blocking(move || register_import(std::path::Path::new(&path), &converted).map_err(|e| e.to_string()))
         .await
         .map_err(|e| format!("探测素材任务异常: {e}"))?
 }

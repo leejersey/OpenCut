@@ -12,11 +12,6 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-/// 同一素材两段所需区间相距小于该秒数时合并读取
-const SPAN_MERGE_GAP_SEC: f64 = 2.0;
-/// 每段读取前后各留的余量（秒），覆盖线性插值与取整误差
-const SPAN_MARGIN_SEC: f64 = 0.05;
-
 pub struct PreviewAudioMixer {
     cache: Arc<DerivativeCache>,
     building: Arc<Mutex<HashSet<PathBuf>>>,
@@ -47,52 +42,7 @@ impl PreviewAudioMixer {
             let samples = (frame_count.max(0) as f64 * spec.sample_rate as f64 / 30.0).round() as usize;
             return vec![0.0; samples * 2];
         };
-        let fps = tl.fps.max(1) as f64;
-        let window_end = start_frame + frame_count;
-
-        let transition_frames = tl
-            .resolved_transitions()
-            .iter()
-            .map(|t| (t.cut_frame - t.start_frame).max(t.end_frame - t.cut_frame))
-            .max()
-            .unwrap_or(0);
-        // 闪避的侧链要看到窗口前后的人声
-        let ducking_frames = if tl.tracks.values().any(|t| t.ducking) {
-            let (back, ahead) = crate::ducking_margin_frames(tl.fps);
-            back.max(ahead)
-        } else {
-            0
-        };
-        let handle_frames = 1 + transition_frames.max(ducking_frames) + crate::limiter_margin_frames(tl.fps);
-
-        // 汇总窗口内每个素材实际需要的源区间（秒）
-        let mut needed: HashMap<&str, Vec<(f64, f64)>> = HashMap::new();
-        for item in &tl.items {
-            if !item.emits_audio() {
-                continue;
-            }
-            if tl.tracks.get(&item.track_id).is_none_or(|t| t.muted)
-                || opencut_core::VolumeEnvelope::new(item).max() <= 0.0001
-            {
-                continue;
-            }
-            let Some(asset_id) = item.source_asset_id.as_deref() else {
-                continue;
-            };
-            // 向外多看几帧（≥ 交叉淡化 / 转场越过切点的长度）：紧邻窗口的片段会越过边缘把淡化 handle 渲染进本窗口
-            let item_end = item.start_frame + item.duration_in_frames;
-            let ov_start = start_frame.max(item.start_frame - handle_frames);
-            let ov_end = window_end.min(item_end + handle_frames);
-            if ov_end <= ov_start {
-                continue;
-            }
-            let speed = opencut_core::SpeedMap::new(item);
-            let src = |f: i64| (item.src_in_frame as f64 + speed.src_offset((f - item.start_frame) as f64)) / fps;
-            needed
-                .entry(asset_id)
-                .or_default()
-                .push((src(ov_start) - SPAN_MARGIN_SEC, src(ov_end) + SPAN_MARGIN_SEC));
-        }
+        let needed = crate::window_source_ranges(tl, start_frame, frame_count);
 
         let asset_paths: HashMap<&str, &str> = doc
             .assets
@@ -101,39 +51,15 @@ impl PreviewAudioMixer {
             .collect();
 
         let mut sources: HashMap<String, DecodedAudioSource> = HashMap::new();
-        for (asset_id, mut ranges) in needed {
-            let Some(path) = asset_paths.get(asset_id) else {
+        for (asset_id, ranges) in needed {
+            let Some(path) = asset_paths.get(asset_id.as_str()) else {
                 continue;
             };
             let path = Path::new(path);
-            ranges.sort_by(|a, b| a.0.total_cmp(&b.0));
-            let mut merged: Vec<(f64, f64)> = Vec::new();
-            for (s, e) in ranges {
-                let s = s.max(0.0);
-                match merged.last_mut() {
-                    Some(last) if s <= last.1 + SPAN_MERGE_GAP_SEC => last.1 = last.1.max(e),
-                    _ => merged.push((s, e)),
-                }
+            let spans = ranges.into_iter().filter_map(|(s, e)| self.read_span(path, s, e)).collect();
+            if let Some(source) = crate::source_from_spans(spans) {
+                sources.insert(asset_id, source);
             }
-            let mut spans: Vec<PcmSpan> = merged
-                .into_iter()
-                .filter_map(|(s, e)| self.read_span(path, s, e))
-                .collect();
-            if spans.is_empty() {
-                continue;
-            }
-            let first = spans.remove(0);
-            sources.insert(
-                asset_id.to_string(),
-                DecodedAudioSource {
-                    sample_rate: INTERNAL_SAMPLE_RATE,
-                    channels: 2,
-                    interleaved: first.interleaved,
-                    kept_segments: None,
-                    src_offset_frames: first.src_offset_frames,
-                    extra_spans: spans,
-                },
-            );
         }
 
         mix_timeline_window(tl, &sources, start_frame, frame_count, &spec)
@@ -325,6 +251,70 @@ mod tests {
             .fold(0.0_f32, f32::max);
         assert!(max_diff < 2e-3, "分窗混音与整段混音最大偏差 {max_diff}");
         assert!(windowed.iter().any(|s| s.abs() > 0.3), "应有实际声音");
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// 变速 + 闪避 + 过载同时存在时，按小窗口预览也应与整段混音一致
+    #[test]
+    fn windowed_preview_matches_full_mix_with_speed_ducking_and_overload() {
+        let tmp = std::env::temp_dir().join(format!("opencut_preview_mix2_{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let src = tmp.join("s.wav");
+        let ok = Command::new("ffmpeg")
+            .args(["-v", "error", "-y", "-f", "lavfi", "-i", "aevalsrc=0.6*sin(2*PI*(200+60*t)*t)*lt(mod(t\\,3)\\,2):s=48000:d=20", "-ac", "2"])
+            .arg(&src)
+            .status()
+            .unwrap();
+        assert!(ok.success());
+        let mut doc = ProjectDoc::new("mix");
+        doc.assets.push(opencut_media_io::register_local_media(&src).unwrap());
+        doc.assets[0].id = "a".into();
+        let tl = &mut doc.timelines[0];
+        tl.fps = 30;
+        let mut fast = clip("c1", 0, 120, 30);
+        fast.playback_rate = 1.5;
+        fast.volume = 1.9;
+        let mut music = clip("c2", 0, 150, 300);
+        music.track_id = "A2".into();
+        tl.items.push(fast);
+        tl.items.push(music);
+        tl.tracks.get_mut("A2").unwrap().ducking = true;
+
+        let cache = Arc::new(DerivativeCache::new(tmp.join("cache")).unwrap());
+        cache.build_conformed_pcm(&src).unwrap();
+        let mixer = PreviewAudioMixer::new(Arc::clone(&cache));
+        let full = mixer.mix_window(&doc, 0, 150);
+        let mut windowed = Vec::new();
+        for f in (0..150).step_by(10) {
+            windowed.extend(mixer.mix_window(&doc, f, 10));
+        }
+        assert_eq!(windowed.len(), full.len());
+        let diff = windowed.iter().zip(&full).map(|(a, b)| (a - b).abs()).fold(0.0_f32, f32::max);
+        assert!(diff < 2e-3, "最大偏差 {diff}");
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn mono_source_plays_at_its_original_level_on_both_sides() {
+        let tmp = std::env::temp_dir().join(format!("opencut_mono_{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        for (name, layout) in [("mono.wav", "1"), ("stereo.wav", "2")] {
+            let src = tmp.join(name);
+            let expr = if layout == "1" { "aevalsrc=0.7*sin(2*PI*440*t):s=48000:d=2" } else { "aevalsrc=0.7*sin(2*PI*440*t)|0.7*sin(2*PI*440*t):s=48000:d=2" };
+            assert!(Command::new("ffmpeg").args(["-v", "error", "-y", "-f", "lavfi", "-i", expr]).arg(&src).status().unwrap().success());
+            let cache = DerivativeCache::new(tmp.join("cache")).unwrap();
+            let conformed = read_conformed_pcm(&cache.build_conformed_pcm(&src).unwrap(), 24_000, 4_800).unwrap();
+            let direct = extract_pcm_f32_range(&src, 48_000, 2, 0.5, Some(0.1)).unwrap();
+            for pcm in [conformed, direct] {
+                for ch in 0..2 {
+                    let peak = pcm.iter().skip(ch).step_by(2).fold(0.0_f32, |m, v| m.max(v.abs()));
+                    assert!((peak - 0.7).abs() < 0.01, "{name} 声道 {ch}: {peak}");
+                }
+            }
+        }
+        // 同样的声音，单声道与双声道测得的响度一致（响度标准化后音量相同）
+        let l = |n: &str| opencut_media_io::measure_integrated_loudness(&tmp.join(n)).unwrap();
+        assert!((l("mono.wav") - l("stereo.wav")).abs() < 0.2, "{} / {}", l("mono.wav"), l("stereo.wav"));
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }

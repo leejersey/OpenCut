@@ -32,6 +32,8 @@ enum EdgeMode {
     Continuous,
     /// 跳剪：与相邻片段等功率交叉淡化（越过边缘使用源 handle）
     Crossfade,
+    /// 源上基本连续、但接缝处采样不完全相同（变速片段原地切分）：等增益交叉淡化，音量保持平直
+    SmoothJoin,
     /// 没有相邻片段：边缘内侧短淡入 / 淡出
     Fade,
 }
@@ -426,8 +428,13 @@ where
         // 显式淡入淡出优先；否则跳剪点交叉淡化，需要越过片段边缘渲染 handle
         let tr_in = transition_in.get(item.id.as_str()).copied();
         let tr_out = transition_out.get(item.id.as_str()).copied();
-        let crossfade_in = fade_in_samples <= 1.0 && (tr_in.is_some() || edge_in == EdgeMode::Crossfade);
-        let crossfade_out = fade_out_samples <= 1.0 && (tr_out.is_some() || edge_out == EdgeMode::Crossfade);
+        let overlaps = |e: EdgeMode| matches!(e, EdgeMode::Crossfade | EdgeMode::SmoothJoin);
+        let crossfade_in = fade_in_samples <= 1.0 && (tr_in.is_some() || overlaps(edge_in));
+        let crossfade_out = fade_out_samples <= 1.0 && (tr_out.is_some() || overlaps(edge_out));
+        // 两侧是同一段声音时用等增益（等功率会在切点处鼓起 3 dB）
+        let curve = |smooth: bool, x: f64| if smooth { x.clamp(0.0, 1.0) as f32 } else { equal_power(x) };
+        let smooth_in = tr_in.is_none() && edge_in == EdgeMode::SmoothJoin;
+        let smooth_out = tr_out.is_none() && edge_out == EdgeMode::SmoothJoin;
         // (切点前, 切点后) 的淡化采样数：跳剪默认各半个 CUT_CROSSFADE，转场按转场时间窗
         let (in_before, in_after) = tr_in.unwrap_or((half_xfade, half_xfade));
         let (out_before, out_after) = tr_out.unwrap_or((half_xfade, half_xfade));
@@ -489,7 +496,7 @@ where
                 }
             } else if crossfade_in {
                 if local_sample < in_after {
-                    gain *= equal_power((local_sample + in_before) / (in_before + in_after).max(1.0));
+                    gain *= curve(smooth_in, (local_sample + in_before) / (in_before + in_after).max(1.0));
                 }
             } else if local_sample < 0.0 {
                 continue;
@@ -506,7 +513,7 @@ where
                 }
             } else if crossfade_out {
                 if dist_to_end < out_before {
-                    gain *= equal_power((dist_to_end + out_after) / (out_before + out_after).max(1.0));
+                    gain *= curve(smooth_out, (dist_to_end + out_after) / (out_before + out_after).max(1.0));
                 }
             } else if dist_to_end <= 0.0 {
                 continue;
@@ -529,12 +536,22 @@ where
 /// 判断片段首 / 尾的处理方式：同轨紧邻片段源连续 → 不处理；紧邻但源不连续（跳剪）→ 交叉淡化；无紧邻片段 → 短淡化
 fn edge_modes(timeline: &Timeline, item: &opencut_core::TimelineItem) -> (EdgeMode, EdgeMode) {
     let item_end = item.start_frame + item.duration_in_frames;
-    let src_continuous = |a: &opencut_core::TimelineItem, b: &opencut_core::TimelineItem| {
-        // a 紧接在 b 之前
-        let a_src_end = a.src_in_frame as f64 + a.duration_in_frames as f64 * a.playback_rate;
-        a.source_asset_id == b.source_asset_id
-            && (a.playback_rate - b.playback_rate).abs() < 1e-6
-            && (a_src_end - b.src_in_frame as f64).abs() < 1.0
+    // a 紧接在 b 之前
+    let join = |a: &opencut_core::TimelineItem, b: &opencut_core::TimelineItem| {
+        let (sa, sb) = (opencut_core::SpeedMap::new(a), opencut_core::SpeedMap::new(b));
+        let n = a.duration_in_frames as f64;
+        let gap = (a.src_in_frame as f64 + sa.src_offset(n) - b.src_in_frame as f64).abs();
+        // 接缝两侧的瞬时速度
+        let (va, vb) = (sa.src_offset(n) - sa.src_offset(n - 1.0), sb.src_offset(1.0));
+        let variable = sa.is_variable() || sb.is_variable();
+        let same_speed = if variable { (va - vb).abs() < 0.15 * va.max(vb) } else { (va - vb).abs() < 1e-6 };
+        if a.source_asset_id != b.source_asset_id || !same_speed || gap >= 1.0 {
+            EdgeMode::Crossfade
+        } else if !variable && gap < 1e-6 && (a.playback_rate - 1.0).abs() < 1e-6 {
+            EdgeMode::Continuous
+        } else {
+            EdgeMode::SmoothJoin
+        }
     };
     let mut edge_in = EdgeMode::Fade;
     let mut edge_out = EdgeMode::Fade;
@@ -547,13 +564,96 @@ fn edge_modes(timeline: &Timeline, item: &opencut_core::TimelineItem) -> (EdgeMo
         }
         let other_end = other.start_frame + other.duration_in_frames;
         if other_end == item.start_frame {
-            edge_in = if src_continuous(other, item) { EdgeMode::Continuous } else { EdgeMode::Crossfade };
+            edge_in = join(other, item);
         }
         if other.start_frame == item_end {
-            edge_out = if src_continuous(item, other) { EdgeMode::Continuous } else { EdgeMode::Crossfade };
+            edge_out = join(item, other);
         }
     }
     (edge_in, edge_out)
+}
+
+/// 同一素材两段所需区间相距小于该秒数时合并读取
+const SPAN_MERGE_GAP_SEC: f64 = 2.0;
+/// 每段读取前后各留的余量（秒），覆盖线性插值与取整误差
+const SPAN_MARGIN_SEC: f64 = 0.05;
+/// 变速不变调按约 0.5 秒一组对齐波形，窗口两侧要多读一组才能与整段混音一致
+const STRETCH_MARGIN_SEC: f64 = 0.6;
+
+/// 混音 `[start_frame, start_frame + frame_count)` 时每个素材需要的源区间（秒，已合并、按时间排序）
+pub fn window_source_ranges(tl: &Timeline, start_frame: i64, frame_count: i64) -> HashMap<String, Vec<(f64, f64)>> {
+    let fps = tl.fps.max(1) as f64;
+    let transition_frames = tl
+        .resolved_transitions()
+        .iter()
+        .map(|t| (t.cut_frame - t.start_frame).max(t.end_frame - t.cut_frame))
+        .max()
+        .unwrap_or(0);
+    // 闪避的侧链要看到窗口前后的人声
+    let ducking_frames = if tl.tracks.values().any(|t| t.ducking) {
+        let (back, ahead) = ducking_margin_frames(tl.fps);
+        back.max(ahead)
+    } else {
+        0
+    };
+    let handle_frames = 1 + transition_frames.max(ducking_frames) + limiter_margin_frames(tl.fps);
+
+    let mut needed: HashMap<String, Vec<(f64, f64)>> = HashMap::new();
+    for item in &tl.items {
+        if !item.emits_audio()
+            || tl.tracks.get(&item.track_id).is_none_or(|t| t.muted)
+            || opencut_core::VolumeEnvelope::new(item).max() <= 0.0001
+        {
+            continue;
+        }
+        let Some(asset_id) = item.source_asset_id.clone() else {
+            continue;
+        };
+        // 窗口与片段都向外多看几帧：紧邻窗口的片段会把淡化 handle 渲染进本窗口，限幅与闪避也要看到窗口外的声音
+        let item_end = item.start_frame + item.duration_in_frames;
+        let ov_start = (start_frame - handle_frames).max(item.start_frame - handle_frames);
+        let ov_end = (start_frame + frame_count + handle_frames).min(item_end + handle_frames);
+        if ov_end <= ov_start {
+            continue;
+        }
+        let speed = opencut_core::SpeedMap::new(item);
+        let stretched = item.preserve_pitch && ((item.playback_rate - 1.0).abs() > 0.01 || speed.is_variable());
+        let extra = if stretched { STRETCH_MARGIN_SEC } else { 0.0 };
+        let src = |f: f64| (item.src_in_frame as f64 + speed.src_offset(f - item.start_frame as f64)) / fps;
+        let from = (src(ov_start as f64 - extra * fps) - SPAN_MARGIN_SEC).max(0.0);
+        let to = src(ov_end as f64 + extra * fps) + SPAN_MARGIN_SEC;
+        if to > from {
+            needed.entry(asset_id).or_default().push((from, to));
+        }
+    }
+    for ranges in needed.values_mut() {
+        ranges.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let mut merged: Vec<(f64, f64)> = Vec::new();
+        for &(s, e) in ranges.iter() {
+            match merged.last_mut() {
+                Some(last) if s <= last.1 + SPAN_MERGE_GAP_SEC => last.1 = last.1.max(e),
+                _ => merged.push((s, e)),
+            }
+        }
+        *ranges = merged;
+    }
+    needed
+}
+
+/// 把若干段已解码的源区间组成混音用的音频源；没有任何区间时返回 None
+pub fn source_from_spans(mut spans: Vec<PcmSpan>) -> Option<DecodedAudioSource> {
+    if spans.is_empty() {
+        return None;
+    }
+    let first = spans.remove(0);
+    Some(DecodedAudioSource {
+        sample_rate: INTERNAL_SAMPLE_RATE,
+        channels: INTERNAL_CHANNELS,
+        interleaved: first.interleaved,
+        kept_segments: None,
+        src_offset_frames: first.src_offset_frames,
+        extra_spans: spans,
+    })
 }
 
 /// 流式写 16-bit WAV：分窗混音时逐块追加，结束时回填 RIFF / data 长度
@@ -984,6 +1084,55 @@ mod tests {
             }
             let diff = windowed.iter().zip(&full).map(|(x, y)| (x - y).abs()).fold(0.0_f32, f32::max);
             assert!(windowed.len() == full.len() && diff < 1e-5, "{hz}Hz 分窗与整段一致: {diff}");
+        }
+    }
+
+    #[test]
+    fn retimed_clip_split_in_place_keeps_level_and_has_no_click() {
+        let tone: Vec<f32> = (0..48_000 * 8)
+            .flat_map(|i| {
+                let v = (0.4 * (std::f64::consts::TAU * 440.0 * i as f64 / 48_000.0).sin()) as f32;
+                [v, v]
+            })
+            .collect();
+        let mut map = HashMap::new();
+        map.insert("asset_a".to_string(), DecodedAudioSource { sample_rate: 48_000, channels: 2, interleaved: tone, kept_segments: None, src_offset_frames: 0, extra_spans: Vec::new() });
+        let spec = AudioEngineSpec::default();
+        let speed_key = |frame: i64, value: f32| -> opencut_core::keyframes::TransformKeyframe {
+            serde_json::from_value(serde_json::json!({ "prop": "speed", "frame": frame, "value": value, "easing": "linear" })).unwrap()
+        };
+        for (name, keep_pitch, curve) in [("匀速 1.5x", true, false), ("匀速 1.5x 变调", false, false), ("曲线", true, true), ("曲线 变调", false, true)] {
+            let mut tl = Timeline::new_default("tl_s", "主轴");
+            tl.fps = 30;
+            let mut whole = clip("w", 0, 61, 0);
+            whole.preserve_pitch = keep_pitch;
+            if curve {
+                whole.transform.keyframes = vec![speed_key(0, 1.0), speed_key(61, 2.0)];
+            } else {
+                whole.playback_rate = 1.5;
+            }
+            tl.items.push(whole);
+            let split = opencut_core::keyframes::SpeedMap::new(&tl.items[0]).src_offset(31.0);
+            // 原地切成两半
+            let mut a = tl.items[0].clone();
+            a.id = "a".into();
+            a.duration_in_frames = 31;
+            let mut b = tl.items[0].clone();
+            b.id = "b".into();
+            (b.start_frame, b.duration_in_frames, b.src_in_frame) = (31, 30, split.round() as i64);
+            if curve {
+                let mid = 1.0 + 31.0 / 61.0;
+                a.transform.keyframes = vec![speed_key(0, 1.0), speed_key(31, mid)];
+                b.transform.keyframes = vec![speed_key(0, mid), speed_key(30, 2.0)];
+            }
+            tl.items = vec![a, b];
+            let out = mix_timeline_window(&tl, &map, 0, 61, &spec);
+            let cut = 31 * 1600;
+            let seg = &out[(cut - 700) * 2..(cut + 700) * 2];
+            let peak = seg.iter().fold(0.0_f32, |m, v| m.max(v.abs()));
+            let step = seg.chunks_exact(2).zip(seg[2..].chunks_exact(2)).map(|(x, y)| (y[0] - x[0]).abs()).fold(0.0_f32, f32::max);
+            assert!(peak < 0.4 * 1.06, "{name}: 切点处音量鼓起 {peak}");
+            assert!(step < 0.06, "{name}: 切点处有突变 {step}");
         }
     }
 }

@@ -12,7 +12,7 @@ use opencut_core::ProjectDoc;
 use opencut_gpu_engine::GpuCompositor;
 use opencut_media_io::color::{BT709_TAG_ARGS, RGB_TO_BT709_FILTER};
 use opencut_media_io::{
-    extract_pcm_f32_range, h264_encoder_args, probe_media_file, resolve_ffmpeg_bin, software_h264_encoder,
+    extract_pcm_f32_range_to_file, h264_encoder_args, probe_media_file, read_pcm_f32_file, resolve_ffmpeg_bin, software_h264_encoder,
 };
 use opencut_pal::current_hw_codec;
 use serde::{Deserialize, Serialize};
@@ -151,12 +151,54 @@ fn fmt_sec(sec: f64) -> String {
     format!("{:02}:{:04.1}", (s / 60.0).floor() as u64, s % 60.0)
 }
 
-/// 解码时间轴实际用到的音频源区间，供混音使用。
+/// 已解码到临时文件的音频源：混音时按窗口只读需要的部分，内存占用与素材时长无关
+pub struct AudioSourceFiles {
+    dir: PathBuf,
+    /// 素材 ID → 若干段（起始采样帧, 采样帧数, 文件）
+    spans: HashMap<String, Vec<(u64, u64, PathBuf)>>,
+}
+
+impl Drop for AudioSourceFiles {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+impl AudioSourceFiles {
+    /// 读取混音 `[start_frame, start_frame + frame_count)` 需要的源声音
+    fn window(&self, tl: &opencut_core::Timeline, start_frame: i64, frame_count: i64) -> ExportResult<HashMap<String, DecodedAudioSource>> {
+        let sr = INTERNAL_SAMPLE_RATE as f64;
+        let mut out = HashMap::new();
+        for (asset_id, ranges) in opencut_audio_engine::window_source_ranges(tl, start_frame, frame_count) {
+            let Some(files) = self.spans.get(&asset_id) else { continue };
+            let mut pieces = Vec::new();
+            for (s, e) in ranges {
+                let (s, e) = ((s * sr).floor() as u64, (e * sr).ceil() as u64);
+                for (offset, len, file) in files {
+                    let (from, to) = (s.max(*offset), e.min(offset + len));
+                    if to > from {
+                        pieces.push(PcmSpan {
+                            src_offset_frames: from as usize,
+                            interleaved: read_pcm_f32_file(file, INTERNAL_CHANNELS, from - offset, to - from)
+                                .map_err(|e| ExportError::Audio(format!("读取临时声音文件失败：{e}")))?,
+                        });
+                    }
+                }
+            }
+            if let Some(source) = opencut_audio_engine::source_from_spans(pieces) {
+                out.insert(asset_id, source);
+            }
+        }
+        Ok(out)
+    }
+}
+
+/// 解码时间轴实际用到的音频源区间到临时文件，供混音使用。
 /// 解码失败时报错（指出素材与时间点），不会静默丢掉一段声音；素材本身没有音轨（无声视频）时跳过。
 pub fn decode_timeline_audio(
     doc: &ProjectDoc,
     tl: &opencut_core::Timeline,
-) -> ExportResult<HashMap<String, DecodedAudioSource>> {
+) -> ExportResult<AudioSourceFiles> {
     let asset_map: HashMap<&str, &opencut_core::MediaAsset> =
         doc.assets.iter().map(|a| (a.id.as_str(), a)).collect();
 
@@ -175,21 +217,25 @@ pub fn decode_timeline_audio(
         used.entry(asset_id.as_str()).or_default().push((src_start, src_end));
     }
 
-    let mut decoded_audio: HashMap<String, DecodedAudioSource> = HashMap::new();
+    let dir = std::env::temp_dir().join(format!("opencut_audio_{}", uuid::Uuid::new_v4().simple()));
+    std::fs::create_dir_all(&dir)?;
+    // 先建好再解码：中途报错时由 Drop 清理已写出的临时文件
+    let mut decoded = AudioSourceFiles { dir, spans: HashMap::new() };
     for (asset_id, spans) in used {
         let Some(asset) = asset_map.get(asset_id) else {
             return Err(ExportError::Audio(format!("时间轴引用的素材不存在（{asset_id}），请重新链接或删除该片段")));
         };
         let path_str = asset.original_file_path.as_deref().unwrap_or(asset.src.as_str());
         let path = Path::new(path_str);
-        let mut pieces: Vec<PcmSpan> = Vec::new();
+        let mut pieces: Vec<(u64, u64, PathBuf)> = Vec::new();
         let mut audio_range: Option<Option<(f64, f64)>> = None;
         for (start, end) in merge_audio_spans(spans) {
-            match extract_pcm_f32_range(path, INTERNAL_SAMPLE_RATE, INTERNAL_CHANNELS, start, Some(end - start)) {
-                Ok(pcm) => {
+            let file = decoded.dir.join(format!("{}.f32", uuid::Uuid::new_v4().simple()));
+            match extract_pcm_f32_range_to_file(path, INTERNAL_SAMPLE_RATE, INTERNAL_CHANNELS, start, end - start, &file) {
+                Ok(frames) => {
                     // 文件中途损坏 / 截断时 ffmpeg 会正常结束但声音变短：按「声音流自身」的时长核对
                     // （声音流可以比画面短，例如只录了前一段声音，不能用整个文件的时长判断）
-                    let got = pcm.len() as f64 / INTERNAL_CHANNELS as f64 / INTERNAL_SAMPLE_RATE as f64;
+                    let got = frames as f64 / INTERNAL_SAMPLE_RATE as f64;
                     let short = asset.duration_sec.is_none_or(|t| got + 0.5 < (end.min(t) - start));
                     let range = if short {
                         *audio_range.get_or_insert_with(|| {
@@ -210,10 +256,7 @@ pub fn decode_timeline_audio(
                             )));
                         }
                     }
-                    pieces.push(PcmSpan {
-                        src_offset_frames: (start * INTERNAL_SAMPLE_RATE as f64).round() as usize,
-                        interleaved: pcm,
-                    });
+                    pieces.push(((start * INTERNAL_SAMPLE_RATE as f64).round() as u64, frames, file));
                 }
                 Err(err) => {
                     if !path.is_file() {
@@ -231,23 +274,11 @@ pub fn decode_timeline_audio(
                 }
             }
         }
-        if pieces.is_empty() {
-            continue;
+        if !pieces.is_empty() {
+            decoded.spans.insert(asset_id.to_string(), pieces);
         }
-        let first = pieces.remove(0);
-        decoded_audio.insert(
-            asset_id.to_string(),
-            DecodedAudioSource {
-                sample_rate: INTERNAL_SAMPLE_RATE,
-                channels: INTERNAL_CHANNELS,
-                interleaved: first.interleaved,
-                kept_segments: None,
-                src_offset_frames: first.src_offset_frames,
-                extra_spans: pieces,
-            },
-        );
     }
-    Ok(decoded_audio)
+    Ok(decoded)
 }
 
 /// 混音响度扫描结果
@@ -280,7 +311,7 @@ pub fn scan_mix_peaks(doc: &ProjectDoc) -> ExportResult<MixPeakScan> {
     let mut window_start = 0_i64;
     while window_start < total_frames {
         let count = (fps * 10).min(total_frames - window_start);
-        let mixed = opencut_audio_engine::mix_timeline_window_raw(tl, &decoded, window_start, count, &spec);
+        let mixed = opencut_audio_engine::mix_timeline_window_raw(tl, &decoded.window(tl, window_start, count)?, window_start, count, &spec);
         // 每秒一个桶
         let mut sec = 0_i64;
         while sec * fps < count {
@@ -339,7 +370,7 @@ fn prepare_mixed_audio_wav(
             return Err(ExportError::Cancelled);
         }
         let count = window_frames.min(total_frames - window_start);
-        let mixed = mix_timeline_window(tl, &decoded_audio, window_start, count, &spec);
+        let mixed = mix_timeline_window(tl, &decoded_audio.window(tl, window_start, count)?, window_start, count, &spec);
         writer
             .write_samples(&mixed)
             .map_err(|e| ExportError::Audio(e.to_string()))?;

@@ -4,6 +4,7 @@ pub mod cache;
 pub mod color;
 pub mod decode;
 pub mod face_detect;
+pub mod photo;
 pub mod proxy;
 pub mod relink;
 pub mod reverse;
@@ -11,12 +12,13 @@ pub mod stream_decoder;
 
 pub use cache::DerivativeCache;
 pub use face_detect::{detect_faces_at, detect_faces_in_frames, face_track, FaceBox, FaceSample};
+pub use photo::register_import;
 pub use proxy::{needs_proxy, ProxyEvent, ProxyQueue, ProxyStatus, ProxyStore};
 pub use relink::{check_paths_exist, file_fingerprint, find_relink_candidates, RelinkMatch, RelinkReport, RelinkTarget};
 pub use stream_decoder::VideoStreamDecoder;
 pub use decode::{
     aligned_audio_filter, compute_energy_envelope, compute_waveform_peaks, decode_frame_rgba, detect_audio_silences, encode_rgba_to_png,
-    extract_pcm_f32, extract_pcm_f32_range, measure_integrated_loudness, parse_ebur128_integrated,
+    extract_pcm_f32, extract_pcm_f32_range, extract_pcm_f32_range_to_file, read_pcm_f32_file, measure_integrated_loudness, parse_ebur128_integrated,
     parse_silencedetect_output, read_conformed_pcm, RgbaFrame, SilenceDetectionReport, TimeRangeSec,
 };
 
@@ -277,7 +279,7 @@ pub fn infer_media_kind(path: &Path) -> Option<MediaKind> {
     match ext.as_str() {
         "mp4" | "mov" | "mkv" | "webm" | "m4v" | "avi" => Some(MediaKind::Video),
         "mp3" | "wav" | "aac" | "m4a" | "flac" | "ogg" => Some(MediaKind::Audio),
-        "png" | "jpg" | "jpeg" | "webp" | "gif" | "bmp" => Some(MediaKind::Image),
+        "png" | "jpg" | "jpeg" | "webp" | "gif" | "bmp" | "heic" | "heif" => Some(MediaKind::Image),
         "srt" | "vtt" | "ass" => Some(MediaKind::Subtitle),
         _ => None,
     }

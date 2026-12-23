@@ -435,7 +435,7 @@ export const desktopBridge = {
       filters: [
         {
           name: "音视频与图片素材",
-          extensions: ["mp4", "mov", "mkv", "webm", "mp3", "wav", "aac", "m4a", "png", "jpg", "jpeg", "webp"],
+          extensions: ["mp4", "mov", "mkv", "webm", "mp3", "wav", "aac", "m4a", "png", "jpg", "jpeg", "webp", "heic", "heif"],
         },
       ],
     });

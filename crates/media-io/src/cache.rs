@@ -125,7 +125,9 @@ impl DerivativeCache {
 
     /// 预览混音用的「规整 PCM」缓存路径：48kHz / 立体声 / s16le 裸数据，可按采样精确随机读取
     pub fn conformed_pcm_path(&self, path: &Path) -> PathBuf {
-        let key = self.cache_key(path, "conformed_pcm_s16le_48k_stereo_v2");
+        // 单声道素材的混音音量改过，单独换 key；其余素材继续用已有缓存
+        let mono = if crate::decode::is_mono_audio(path) { "_mono" } else { "" };
+        let key = self.cache_key(path, &format!("conformed_pcm_s16le_48k_stereo_v2{mono}"));
         self.root_dir.join(format!("{key}_audio.pcm"))
     }
 
@@ -146,7 +148,7 @@ impl DerivativeCache {
         let output = Command::new(resolve_ffmpeg_bin())
             .args([
                 "-v", "error", "-nostdin", "-protocol_whitelist", "file", "-i", &file_url,
-                "-map", "0:a:0", "-vn", "-af", &crate::aligned_audio_filter(48_000),
+                "-map", "0:a:0", "-vn", "-af", &crate::decode::stereo_audio_filter(path, 48_000),
                 "-ac", "2", "-ar", "48000", "-c:a", "pcm_s16le", "-f", "s16le", "-y",
             ])
             .arg(&tmp)

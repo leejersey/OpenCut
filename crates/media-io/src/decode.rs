@@ -87,12 +87,13 @@ pub fn decode_frame_rgba(
 }
 
 /// 用 ffmpeg 的 EBU R128 扫描器测量音频整体（integrated）响度，单位 LUFS
+/// 单声道按左右同时播放计算（与混音时的实际音量一致）
 pub fn measure_integrated_loudness(path: &Path) -> MediaIoResult<f64> {
     let file_url = format!("file:{}", path.display());
     let output = Command::new(resolve_ffmpeg_bin())
         .args([
             "-hide_banner", "-nostats", "-nostdin", "-protocol_whitelist", "file", "-i", &file_url,
-            "-map", "0:a:0", "-af", "ebur128=framelog=quiet", "-f", "null", "-",
+            "-map", "0:a:0", "-af", "ebur128=framelog=quiet:dualmono=true", "-f", "null", "-",
         ])
         .output()?;
     let text = String::from_utf8_lossy(&output.stderr);
@@ -160,22 +161,53 @@ pub fn aligned_audio_filter(sample_rate: u32) -> String {
     format!("aresample={sample_rate}:async=1:first_pts=0")
 }
 
-/// 仅解码源素材 `[start_sec, start_sec + duration_sec)` 区间的 PCM（导出时避免整片长素材全量入内存）
-pub fn extract_pcm_f32_range(
-    path: &Path,
-    sample_rate: u32,
-    channels: u16,
-    start_sec: f64,
-    duration_sec: Option<f64>,
-) -> MediaIoResult<Vec<f32>> {
-    let file_url = format!("file:{}", path.display());
+/// 转成立体声混音用的滤镜：对齐时间轴；单声道素材左右声道都按原音量输出
+/// （ffmpeg 默认会各降 3 dB，听起来比原文件小声）
+pub fn stereo_audio_filter(path: &Path, sample_rate: u32) -> String {
+    let aligned = aligned_audio_filter(sample_rate);
+    if is_mono_audio(path) {
+        format!("{aligned},pan=stereo|c0=c0|c1=c0")
+    } else {
+        aligned
+    }
+}
+
+/// 素材的声音是否为单声道（按路径 + 大小 + 修改时间缓存）
+pub fn is_mono_audio(path: &Path) -> bool {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+    type Key = (std::path::PathBuf, u64, Option<std::time::SystemTime>);
+    static CACHE: OnceLock<Mutex<HashMap<Key, bool>>> = OnceLock::new();
+    let Ok(meta) = std::fs::metadata(path) else { return false };
+    let key = (path.to_path_buf(), meta.len(), meta.modified().ok());
+    let cache = CACHE.get_or_init(Default::default);
+    if let Some(v) = cache.lock().unwrap_or_else(|e| e.into_inner()).get(&key) {
+        return *v;
+    }
+    let out = Command::new(crate::resolve_ffprobe_bin())
+        .args(["-v", "error", "-select_streams", "a:0", "-show_entries", "stream=channels", "-of", "default=nw=1:nk=1"])
+        .arg(path)
+        .output();
+    match out {
+        Ok(o) if o.status.success() => {
+            let mono = String::from_utf8_lossy(&o.stdout).trim() == "1";
+            cache.lock().unwrap_or_else(|e| e.into_inner()).insert(key, mono);
+            mono
+        }
+        _ => false,
+    }
+}
+
+/// 解码 `[start_sec, start_sec + duration_sec)` 的 ffmpeg 命令（交错 f32le，输出目标由调用方追加）
+fn pcm_range_command(path: &Path, sample_rate: u32, channels: u16, start_sec: f64, duration_sec: Option<f64>) -> Command {
     let start_sec = start_sec.max(0.0);
     // 提前一点开始解码再精确裁掉：画面比声音晚开始的文件，直接 seek 会落到首个画面关键帧而丢掉之前的声音
     let seek = (start_sec - SEEK_PREROLL_SEC).max(0.0);
     let from = ((start_sec - seek) * sample_rate as f64).round() as u64;
-    let mut filter = format!("{},atrim=start_sample={from}", aligned_audio_filter(sample_rate));
+    let base = if channels == 2 { stereo_audio_filter(path, sample_rate) } else { aligned_audio_filter(sample_rate) };
+    let mut filter = format!("{base},atrim=start_sample={from}");
     let mut cmd = Command::new(resolve_ffmpeg_bin());
-    cmd.args(["-v", "error", "-nostdin"]);
+    cmd.args(["-v", "error", "-nostdin", "-y"]);
     if seek > 0.0 {
         cmd.args(["-ss", &format!("{seek:.6}")]);
     }
@@ -183,40 +215,60 @@ pub fn extract_pcm_f32_range(
         cmd.args(["-t", &format!("{:.6}", start_sec - seek + d + 0.1)]);
         filter.push_str(&format!(":end_sample={}", from + (d * sample_rate as f64).round() as u64));
     }
-    let output = cmd
-        .args([
-            "-protocol_whitelist",
-            "file",
-            "-i",
-            &file_url,
-            "-vn",
-            "-af",
-            &filter,
-            "-acodec",
-            "pcm_f32le",
-            "-ar",
-            &sample_rate.to_string(),
-            "-ac",
-            &channels.to_string(),
-            "-f",
-            "f32le",
-            "pipe:1",
-        ])
-        .output()?;
+    cmd.args(["-protocol_whitelist", "file,pipe", "-i", &format!("file:{}", path.display())])
+        .args(["-vn", "-af", &filter, "-acodec", "pcm_f32le", "-ar", &sample_rate.to_string()])
+        .args(["-ac", &channels.to_string(), "-f", "f32le"]);
+    cmd
+}
 
+/// 仅解码源素材 `[start_sec, start_sec + duration_sec)` 区间的 PCM
+pub fn extract_pcm_f32_range(
+    path: &Path,
+    sample_rate: u32,
+    channels: u16,
+    start_sec: f64,
+    duration_sec: Option<f64>,
+) -> MediaIoResult<Vec<f32>> {
+    let output = pcm_range_command(path, sample_rate, channels, start_sec, duration_sec).arg("pipe:1").output()?;
     if !output.status.success() {
-        return Err(MediaIoError::Process(
-            String::from_utf8_lossy(&output.stderr).to_string(),
-        ));
+        return Err(MediaIoError::Process(String::from_utf8_lossy(&output.stderr).to_string()));
     }
+    Ok(f32_from_le(&output.stdout))
+}
 
-    let bytes = output.stdout;
-    let sample_count = bytes.len() / 4;
-    let mut samples = Vec::with_capacity(sample_count);
-    for chunk in bytes.chunks_exact(4) {
-        samples.push(f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
+/// 同 [`extract_pcm_f32_range`]，但直接写入文件（长素材不占内存），返回写入的采样帧数
+pub fn extract_pcm_f32_range_to_file(
+    path: &Path,
+    sample_rate: u32,
+    channels: u16,
+    start_sec: f64,
+    duration_sec: f64,
+    out: &Path,
+) -> MediaIoResult<u64> {
+    let output = pcm_range_command(path, sample_rate, channels, start_sec, Some(duration_sec)).arg(out).output()?;
+    if !output.status.success() {
+        return Err(MediaIoError::Process(String::from_utf8_lossy(&output.stderr).to_string()));
     }
-    Ok(samples)
+    Ok(std::fs::metadata(out)?.len() / (4 * channels.max(1) as u64))
+}
+
+/// 从 f32le 裸数据文件读取 `[start_frame, start_frame + frames)`；越界部分截断
+pub fn read_pcm_f32_file(path: &Path, channels: u16, start_frame: u64, frames: u64) -> MediaIoResult<Vec<f32>> {
+    use std::io::{Read, Seek, SeekFrom};
+    let frame_bytes = 4 * channels.max(1) as u64;
+    let mut file = std::fs::File::open(path)?;
+    let total = file.metadata()?.len() / frame_bytes;
+    if start_frame >= total {
+        return Ok(Vec::new());
+    }
+    file.seek(SeekFrom::Start(start_frame * frame_bytes))?;
+    let mut bytes = vec![0u8; (frames.min(total - start_frame) * frame_bytes) as usize];
+    file.read_exact(&mut bytes)?;
+    Ok(f32_from_le(&bytes))
+}
+
+fn f32_from_le(bytes: &[u8]) -> Vec<f32> {
+    bytes.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect()
 }
 
 /// 计算归一化波形峰值数组（0.0..=1.0），用于时间轴音频块可视化。

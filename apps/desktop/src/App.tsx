@@ -66,6 +66,7 @@ import {
   durationMismatchSec,
   localAssetPath,
   offlineAssetsInUse,
+  relinkPath,
   relinkTargets,
 } from "./editor/relink";
 import { TranscriptPanel } from "./components/TranscriptPanel";
@@ -674,7 +675,7 @@ export function App() {
         ) {
           return;
         }
-        dispatch({ type: "asset.relink", relinks: [{ assetId: asset.id, path, probed }] });
+        dispatch({ type: "asset.relink", relinks: [{ assetId: asset.id, path: relinkPath(path, probed), probed }] });
         setStatusMessage(`已重新链接「${asset.name}」（⌘Z 可撤回）`);
       } catch (err) {
         setStatusMessage(`重新链接失败: ${String(err)}`);
