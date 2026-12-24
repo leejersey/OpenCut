@@ -212,6 +212,11 @@ bash scripts/release-macos.sh
 # 6b. 打包 Windows 安装程序（在 Windows 10 / 11 x64 上运行；或在 GitHub Actions 手动触发「Windows」）
 pwsh scripts/release-windows.ps1
 
+# 6c. 释放硬盘空间：删除测试用的编译产物（target/debug，可重新生成），不动已打包的应用；
+#     不要用不带参数的 cargo clean，它会连 target/release/bundle 里的 OpenCut.app 一起删掉
+#     （打包脚本发现它超过 15 GB 时会自动清理）
+cargo clean --profile dev
+
 # 7. 播放诊断：启动后自动打开最近的工程，从头播放 30 秒、写报告并退出（窗口需保持在前台，被遮挡时系统会暂停画面更新）
 OPENCUT_PLAYBACK_DIAG=30 OPENCUT_DIAG_EXIT=1 ./target/release/opencut-desktop
 #    可选 OPENCUT_DIAG_START=<帧号> 指定起播位置；报告见 ~/.opencut/diagnostics/playback-latest.json

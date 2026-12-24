@@ -65,6 +65,12 @@ opencut-export = { path = "crates/export" }
 # 播放热路径所在的 3 个 crate（很少改动）中度优化；其余经常改动的本仓库 crate 不优化。
 # 注意：opt-level>0 的 crate 被增量重编时偶发链接缺失 `anon.*.llvm` 符号（rustc 已知问题），
 # 遇到时清掉该 crate 的增量缓存（target/debug/incremental/<crate>*）即可
+# 不生成调试信息：macOS 上带调试信息编译时，每次重新编译都会在 target/debug/deps 留下一批
+# 不会被清理的 .o 文件，几天就能涨到几十 GB。panic 的文件名与行号不受影响；
+# 需要断点调试时临时加环境变量 CARGO_PROFILE_DEV_DEBUG=true
+[profile.dev]
+debug = false
+
 [profile.dev.package."*"]
 opt-level = 3
 

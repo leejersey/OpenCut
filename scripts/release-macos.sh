@@ -8,6 +8,14 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT_DIR"
 
+# 测试用的编译产物（target/debug）会随依赖和配置变化越积越多，Cargo 不会自动清理；
+# 超过 15 GB 就删掉重新编译。只清这一部分，不动 target/release 里的应用
+DEBUG_KB="$(du -sk target/debug 2>/dev/null | cut -f1 || true)"
+if (( ${DEBUG_KB:-0} > 15 * 1024 * 1024 )); then
+  echo "[release-macos] 测试编译产物已占 $(( DEBUG_KB / 1024 / 1024 )) GB，先清理..."
+  cargo clean --offline --profile dev
+fi
+
 echo "[release-macos] 1/3 运行前后端全量校验..."
 npm test
 npm run build
