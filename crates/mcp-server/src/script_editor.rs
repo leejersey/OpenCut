@@ -4615,6 +4615,39 @@ mod tests {
     }
 
     #[test]
+    fn clean_script_follows_the_pacing_preference_unless_told_otherwise() {
+        use crate::tools::handle_tool_call;
+        use crate::McpServerState;
+        use std::sync::{Arc, Mutex};
+        let (doc, store) = seed_demo_project_and_store();
+        let store = Arc::new(store);
+        let saved = store.save_project(doc, None).unwrap();
+        let (tx, _rx) = tokio::sync::broadcast::channel(4);
+        let state = McpServerState {
+            store: Arc::clone(&store),
+            compositor: Arc::new(Mutex::new(None)),
+            token: "t".into(),
+            skills_dir: std::env::temp_dir(),
+            bound_port: Arc::new(Mutex::new(0)),
+            active_project_id: Arc::new(Mutex::new(Some(saved.id.clone()))),
+            caller: Default::default(),
+            change_tx: tx,
+        };
+        let longest = |args: Value| {
+            let res = handle_tool_call(&state, "clean_script", &args);
+            assert!(res.get("isError").is_none(), "{res}");
+            let body: Value = serde_json::from_str(res["content"][0]["text"].as_str().unwrap()).unwrap();
+            body["pauseRule"]["intraMs"][1].as_u64()
+        };
+        crate::pacing::save(&store, "relaxed").unwrap();
+        assert_eq!(longest(serde_json::json!({})), Some(240));
+        crate::pacing::save(&store, "tight").unwrap();
+        assert_eq!(longest(serde_json::json!({ "only": "silence" })), Some(96));
+        assert_eq!(longest(serde_json::json!({ "silence": "compress:200" })), Some(160), "本次明确指定的优先");
+        assert_eq!(longest(serde_json::json!({ "only": "fillers" })), None, "只删语气词时不动停顿");
+    }
+
+    #[test]
     fn set_caption_style_tool_applies_preset_and_overrides() {
         use crate::tools::handle_tool_call;
         use crate::McpServerState;

@@ -13,7 +13,9 @@ import {
   type TranscriptView,
 } from "../editor/transcriptView";
 import type { Timeline } from "../editor/types";
+import type { Pacing } from "../bridge";
 import { LazyRow, LazyRows } from "./LazyRows";
+import { PacingSelect } from "./PacingSelect";
 
 interface TranscriptPanelProps {
   timeline: Timeline;
@@ -21,6 +23,10 @@ interface TranscriptPanelProps {
   loadView: () => Promise<TranscriptView>;
   onSeek: (frame: number) => void;
   onApplyEdits: (stamp: string, edits: TranscriptEditPayload) => Promise<void>;
+  pacing: Pacing;
+  onPacingChange: (pacing: Pacing) => void;
+  /** 按松紧偏好压缩整条口播的停顿 */
+  onTightenPauses: () => Promise<void>;
 }
 
 /** 还没渲染的行大约多高：面板一行约 26 个字、行高约 25px */
@@ -145,6 +151,9 @@ export const TranscriptPanel = memo(function TranscriptPanel({
   loadView,
   onSeek,
   onApplyEdits,
+  pacing,
+  onPacingChange,
+  onTightenPauses,
 }: TranscriptPanelProps) {
   const [view, setView] = useState<TranscriptView | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -254,6 +263,18 @@ export const TranscriptPanel = memo(function TranscriptPanel({
     [busy, onApplyEdits, view]
   );
 
+  const tighten = useCallback(async () => {
+    if (busy) return;
+    setBusy(true);
+    try {
+      await onTightenPauses();
+    } catch (e) {
+      setError(String(e));
+    } finally {
+      setBusy(false);
+    }
+  }, [busy, onTightenPauses]);
+
   const counts = useMemo(() => {
     let kept = 0;
     let removed = 0;
@@ -329,6 +350,15 @@ export const TranscriptPanel = memo(function TranscriptPanel({
           title="把选中的已剪掉原文放回成片"
         >
           恢复{counts.removed ? `（${counts.removed} 词）` : ""}
+        </button>
+        <PacingSelect value={pacing} disabled={busy} onChange={onPacingChange} />
+        <button
+          className="btn-xs"
+          disabled={!view || view.rows.length === 0 || busy}
+          onClick={() => void tighten()}
+          title="按左边的松紧压缩整条口播的停顿、换气与空白，不删任何台词；字幕和其他轨道跟着对齐，可 ⌘Z 撤回"
+        >
+          收紧停顿
         </button>
         <label className="tr-toggle" title="显示已剪掉的原文（灰色），可选中后恢复">
           <input type="checkbox" checked={showRemoved} onChange={(e) => setShowRemoved(e.target.checked)} />

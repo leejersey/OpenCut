@@ -799,6 +799,17 @@ fn cancel_asr_model_download(#[allow(unused_variables)] id: String) {
     }
 }
 
+/// 停顿松紧偏好：tight / standard / relaxed
+#[tauri::command]
+fn get_pacing(state: State<'_, AppState>) -> String {
+    opencut_mcp_server::pacing::load(&state.store).id.to_string()
+}
+
+#[tauri::command]
+fn save_pacing(state: State<'_, AppState>, pacing: String) -> Result<String, String> {
+    opencut_mcp_server::pacing::save(&state.store, &pacing).map(|p| p.id.to_string())
+}
+
 #[tauri::command]
 fn get_asr_settings(state: State<'_, AppState>) -> Result<AsrSettings, String> {
     let settings = state
@@ -1170,6 +1181,8 @@ pub fn run() {
             cancel_asr_model_download,
             get_asr_settings,
             save_asr_settings,
+            get_pacing,
+            save_pacing,
             transcribe_media_local,
             import_srt_from_path,
             export_srt_to_path,

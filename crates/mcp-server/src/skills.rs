@@ -67,7 +67,7 @@ const BUILTIN_SKILLS: &[BuiltinSkill] = &[
 1. **以减法 `dropSegments` 精准剔除已确认的不重要段落**：
    - 调用 `apply_script({ dropSegments: [...], syncCaptions: true })`（仅当用户明确要求重排顺序或前置 Hook 时才用 `keepSegments`），保证未被点名删除的故事主线 100% 完整保留并同步 C1 字幕。
 2. **清理气口、真实波形死寂与固定语气词**：
-   - 调用 `clean_script({ only: "fillers,silence", silence: "compress:200" })`，分档压缩停顿并按真实音频波形切除片段内部死寂空白。
+   - 调用 `clean_script({ only: "fillers,silence" })`，分档压缩停顿并按真实音频波形切除片段内部死寂空白。
 3. **局部口误细修（按需）**：
    - 重新 `read_script({ showSilence: true })`，如保留主线内仍有明显卡壳/口误，用 `timelineMd` 行内 `~~删词~~` + `apply_script` 做最小改动（只在停顿处下刀，不删连读词）。
 4. **改完必自查（最多 3 轮）**：
@@ -88,9 +88,9 @@ const BUILTIN_SKILLS: &[BuiltinSkill] = &[
 ## 执行顺序
 1. **确认逐字稿**：`read_script`；提示未转写时先 `transcribe_asset_local`。
 2. **机械清理（有明显长停顿 / 固定口癖时）**：
-   - `clean_script({ only: "fillers,silence", silence: "compress:160" })`。
+   - `clean_script({ only: "fillers,silence" })`。
    - `compress:N` 是**分档压缩**：句内停顿约 0.5N~0.8N、短语间 0.8N~1.3N、句间 1.3N~1.7N（按听感计算，换气与句尾余音都算停顿），原停顿越长压缩后仍相对越长，节奏有层次。
-   - 选档：单人口播 `compress:160`；连麦 / 访谈 `compress:200`；课程 / 情绪表达 `compress:300`；用户嫌气口多就直接再跑一次 `compress:120`。
+   - 选档：一般不传 `silence`，默认按用户设置的松紧偏好；用户本次要求更紧或更松时才传（紧凑 120 / 标准 160 / 舒缓 300，还嫌松就 90）。
    - **不要用** `max:N` / `maxPauseSeconds`（统一封顶，所有停顿一样长，节奏机械），除非用户明确要求极致紧凑。
    - 只删确定无意义的口癖（呃 / 额 / um / uh），**绝不碰**「然后 / 就是 / 所以 / 但是 / 对 / 那个」等连接词。
 3. **重读后语义精剪**：`clean_script` 会重排时间轴，必须重新 `read_script({ showSilence: true })` 拿最新 `timeline.md`，再按下列下刀规则编辑：
@@ -134,7 +134,7 @@ const BUILTIN_SKILLS: &[BuiltinSkill] = &[
 
 完整规则见 `talking-head-guide`，核心要点：
 1. `read_script`（未转写先 `transcribe_asset_local`）。
-2. 有长气口或 `呃/额/um/uh` 时：`clean_script({ only: "fillers,silence", silence: "compress:160" })`（分档压缩，保留句内短、句间长的节奏；不要用 `max:` 统一封顶），然后重新 `read_script`。
+2. 有长气口或 `呃/额/um/uh` 时：`clean_script({ only: "fillers,silence" })`（分档压缩，保留句内短、句间长的节奏；不要用 `max:` 统一封顶），然后重新 `read_script`。
 3. 在 `timeline.md` 中用 `~~...~~` 删口误与失败重拍：只在停顿处下刀、优先整句整短语、重拍只留最后完整的一遍、保留新句前的换气；`apply_script({ timelineMd, syncCaptions: true })`。
 4. `validate_timeline` 自查：`CUT_IN_SPEECH` → `refine_cuts`；`CUT_IN_CONNECTED_SPEECH` → 把删除扩到完整短语再 `apply_script`；`CUT_PAUSE_TOO_SHORT` → 放宽停顿；再 `view_timeline_frames({ cuts: true })` 翻页抽检全部切点，达标后白话汇报。
 "#,

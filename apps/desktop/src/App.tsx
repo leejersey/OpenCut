@@ -7,6 +7,7 @@ import {
   desktopBridge,
   isTauriRuntime,
   type AsrSettings,
+  type Pacing,
   type CaptionCue,
   type ExportProgress,
   type ExportSummary,
@@ -259,6 +260,7 @@ export function App() {
   const [diag, setDiag] = useState<SystemDiagnostics | null>(null);
   const [asrStatus, setAsrStatus] = useState<LocalAsrStatus | null>(null);
   const [asrSettings, setAsrSettings] = useState<AsrSettings>(DEFAULT_ASR_SETTINGS);
+  const [pacing, setPacing] = useState<Pacing>("standard");
   const [asrDraft, setAsrDraft] = useState<AsrSettings>(DEFAULT_ASR_SETTINGS);
   const [showAsrApiKey, setShowAsrApiKey] = useState(false);
   const [savingAsr, setSavingAsr] = useState(false);
@@ -1342,6 +1344,25 @@ export function App() {
     [doc.id, flushSaveNow]
   );
 
+  useEffect(() => {
+    desktopBridge.getPacing().then(setPacing).catch(() => undefined);
+  }, []);
+  const handlePacingChange = useCallback((next: Pacing) => {
+    setPacing(next);
+    desktopBridge.savePacing(next).catch((err) => setStatusMessage(`保存停顿松紧失败: ${String(err)}`));
+  }, []);
+
+  const handleTightenPauses = useCallback(async () => {
+    await flushSaveNow();
+    // 先存好偏好再剪，避免刚改完就点按钮时用到旧的
+    await desktopBridge.savePacing(pacing);
+    setStatusMessage("正在收紧停顿…");
+    const raw = await desktopBridge.runProjectTool(doc.id, "clean_script", { only: "silence" });
+    if (!raw) throw new Error("仅桌面端支持收紧停顿");
+    const saved = (JSON.parse(raw) as { savedSec?: number }).savedSec ?? 0;
+    setStatusMessage(saved >= 0.1 ? `停顿已收紧，缩短 ${saved.toFixed(1)}s（⌘Z 可撤回）` : "停顿已经符合当前松紧，没有可收紧的");
+  }, [doc.id, flushSaveNow, pacing]);
+
   const seekPaused = useCallback((f: number) => {
     setIsPlaying(false);
     setPlaybackSpeed(1);
@@ -1995,6 +2016,8 @@ export function App() {
           <AgentPanel
             doc={doc}
             onRunningChange={handleAgentRunningChange}
+            pacing={pacing}
+            onPacingChange={handlePacingChange}
             getPlayheadFrame={getPlayheadFrame}
             pendingProposal={pendingProposal}
             previewingDraft={previewingDraft}
@@ -2148,6 +2171,9 @@ export function App() {
                       loadView={loadTranscriptView}
                       onSeek={seekPaused}
                       onApplyEdits={handleApplyTranscriptEdits}
+                      pacing={pacing}
+                      onPacingChange={handlePacingChange}
+                      onTightenPauses={handleTightenPauses}
                     />
                   )}
                 </WithPlayhead>

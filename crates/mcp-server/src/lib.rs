@@ -18,6 +18,7 @@ pub mod highlights;
 pub mod inspect;
 pub mod reframe;
 pub mod ripple;
+pub mod pacing;
 pub mod script_editor;
 pub mod skills;
 pub mod tools;

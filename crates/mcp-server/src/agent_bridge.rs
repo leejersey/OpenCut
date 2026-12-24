@@ -868,8 +868,8 @@ pub(crate) const AGENT_RULES: &str = "【核心 AI 剪辑规范（对齐 OpenCha
         1. 口播粗剪 / 内容提炼重剪 / 去气口 / 删口误重拍 / 挑高光 / 调语序：必须依赖 ASR 逐字稿与文档式剪辑！\n\
            - **先分清任务类型**：\n\
              (a) **完整故事精剪 / 长视频、连麦、直播内容分析与删冗余**（或用户要求先分析怎么剪）：优先加载 `content-edit-guide` 技能，先调 `read_script({\"includeTimecodes\": true})` 从头到尾通读全文，**坚持保完整故事线（起承转合不割裂、绝不剪成局部高光碎片）的减法原则**，只识别真正不重要的冷场/跑题/重复车轱辘/失败重拍；用 `apply_script({\"preview\": true, \"dropSegments\": [...]})` 算准预计时长，向用户输出覆盖全片的《完整故事删减方案》并**暂停等待确认**；确认后用 `apply_script({\"dropSegments\": [...]})` 做减法落刀（仅用户要求调序/前置 Hook 时才用 `keepSegments`），再调 `clean_script` 清气口与真实波形空白，最后按需细修口误。\n\
-             (b) **保真去气口 / 删口误重拍**（有脚本录制好的口播）：先 `read_script`（未转写先 `transcribe_asset_local`），再用 `clean_script`（`silence: \"compress:160\"` 分档压缩，观众要的是紧凑；多人连麦 / 访谈用 `compress:200`；不要用 `max:` 统一封顶）清理固定语气词与长空白，重读 `read_script` 后用 `apply_script` 删口误重拍。\n\
-           - 用户嫌气口多、不够紧凑：在当前时间轴上直接再跑一次 `clean_script`（`compress:120`），不用从头重剪；删完口误重拍后也要再跑一次同档 `clean_script`，收掉删除处留下的空档。\n\
+             (b) **保真去气口 / 删口误重拍**（有脚本录制好的口播）：先 `read_script`（未转写先 `transcribe_asset_local`），再用 `clean_script`（不传 `silence`，默认按用户设置的松紧偏好；不要用 `max:` 统一封顶）清理固定语气词与长空白，重读 `read_script` 后用 `apply_script` 删口误重拍。\n\
+           - 用户嫌气口多、不够紧凑：在当前时间轴上直接再跑一次 `clean_script`，传比当前偏好更小的档（`compress:120`，已是紧凑则 `compress:90`），不用从头重剪；删完口误重拍后也要再跑一次 `clean_script`，收掉删除处留下的空档。\n\
            - 下刀规则：大段删留/重组优先用 `apply_script` 的 `keepSegments` / `dropSegments`（无需全文回写 `timelineMd`）；局部词级精修只在停顿处下刀、不删与前后字连读的词、重拍只留最后完整一遍、严禁编造或改写原台词。\n\
         2. 字幕：口播剪辑定稿后（切点已修好、不再删改）必须用 `read_captions` 分页读完全部字幕，结合上下文把识别错的人名、产品名、术语、同音字用 `edit_captions` 一次批量改正；只改错字，不改说法。拿不准的不要猜，汇报时列出时间点与原文请用户确认；一处没改也要说明已读完。定位口播锚点贴 B-Roll 或文字卡用 `find_transcript`。\n\
         3. 【改完必自查再汇报】完成修改后按顺序自查，最多 3 轮，问题清零（或只剩需要用户决定的）再汇报：\n\
@@ -892,6 +892,8 @@ pub(crate) fn agent_turn_context(state: &McpServerState, req: &ExternalAgentTurn
         }
     }
     out.push_str(&format_agent_history(&load_agent_history(&state.store, &req.project_id)));
+    let pacing = crate::pacing::load(&state.store);
+    out.push_str(&format!("\n用户的停顿松紧偏好：{}（{}）。\n", pacing.label, pacing.rule));
     out.push_str("\n用户剪辑需求：\n");
     out.push_str(&req.prompt);
     out

@@ -929,6 +929,24 @@ body,
   gap: 4px;
 }
 
+.pacing-select {
+  display: flex;
+  flex-shrink: 0;
+  gap: 4px;
+  align-items: center;
+  font-size: 12px;
+  white-space: nowrap;
+}
+
+.pacing-select select {
+  padding: 2px 4px;
+  font-size: 12px;
+  color: #cbd5e1;
+  background: var(--bg-2);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+}
+
 .chip-btn {
   background: var(--bg-2);
   color: #cbd5e1;

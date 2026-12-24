@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
 import { BuiltinAgentSettingsPanel } from "./BuiltinAgentSettings";
+import { PacingSelect } from "./PacingSelect";
 import { IconBookOpen, IconClose } from "./Icons";
 import { runLocalIntentTurn, type DraftProposal } from "../agent/planner";
 import {
@@ -8,6 +9,7 @@ import {
   isTauriRuntime,
   type AgentProviderInfo,
   type LoadedSkill,
+  type Pacing,
   type SkillSummary,
 } from "../bridge";
 import type { ProjectDoc } from "../editor/types";
@@ -36,6 +38,8 @@ interface AgentPanelProps {
   onBeforeExternalTurn?: () => Promise<ProjectDoc>;
   /** 外部 Agent 开始 / 结束执行，用于让时间轴在执行期间只读 */
   onRunningChange?: (running: boolean) => void;
+  pacing: Pacing;
+  onPacingChange: (pacing: Pacing) => void;
 }
 
 interface SavedAgentSelection {
@@ -113,6 +117,8 @@ export function AgentPanel({
   onDiscardProposal,
   onBeforeExternalTurn,
   onRunningChange,
+  pacing,
+  onPacingChange,
 }: AgentPanelProps) {
   const [messages, setMessages] = useState<ChatMessage[]>([
     {
@@ -506,6 +512,7 @@ export function AgentPanel({
       </div>
 
       <div className="quick-chips">
+        <PacingSelect value={pacing} disabled={running} onChange={onPacingChange} />
         {QUICK_PROMPTS.map((q) => (
           <button key={q} className="chip-btn" disabled={running} onClick={() => handleSubmit(q)}>
             {q}

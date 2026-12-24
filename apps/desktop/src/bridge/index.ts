@@ -11,6 +11,14 @@ import {
   type ProjectSummary,
 } from "../editor/types";
 
+/** 停顿松紧偏好（与 Rust `pacing` 一致）：AI 剪辑与「收紧停顿」按钮都按它来 */
+export type Pacing = "tight" | "standard" | "relaxed";
+export const PACINGS: { value: Pacing; label: string; hint: string }[] = [
+  { value: "tight", label: "紧凑", hint: "句间约 0.2 秒，适合短视频" },
+  { value: "standard", label: "标准", hint: "句间约 0.3 秒" },
+  { value: "relaxed", label: "舒缓", hint: "句间约 0.5 秒，适合课程、情绪表达" },
+];
+
 export interface CaptionCue {
   id: string;
   startMs: number;
@@ -572,6 +580,16 @@ export const desktopBridge = {
   async getLocalAsrStatus(): Promise<LocalAsrStatus | null> {
     if (!isTauriRuntime()) return null;
     return invoke<LocalAsrStatus>("get_local_asr_status");
+  },
+
+  async getPacing(): Promise<Pacing> {
+    const saved = isTauriRuntime() ? await invoke<string>("get_pacing") : localStorage.getItem("opencut:pacing");
+    return PACINGS.find((p) => p.value === saved)?.value ?? "standard";
+  },
+
+  async savePacing(pacing: Pacing): Promise<void> {
+    if (isTauriRuntime()) await invoke("save_pacing", { pacing });
+    else localStorage.setItem("opencut:pacing", pacing);
   },
 
   async getAsrSettings(): Promise<AsrSettings> {
