@@ -755,6 +755,72 @@ input[type="range"]:hover::-webkit-slider-thumb {
   align-items: center;
   gap: 8px;
 }
+/* 预览区可以拖到 320px：工具栏放不下时依次收起次要内容，不会伸到右侧面板上 */
+.preview-header {
+  container: preview-bar / inline-size;
+  gap: 8px;
+  overflow: hidden;
+}
+.preview-header .monitor-title-row {
+  flex: 1 1 0;
+  min-width: 0;
+  overflow: hidden;
+}
+.preview-header .monitor-title-row > * {
+  flex-shrink: 0;
+}
+.preview-header .monitor-title-row > .save-pill {
+  flex-shrink: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.preview-header .header-actions {
+  flex-shrink: 0;
+}
+@container preview-bar (max-width: 660px) {
+  .preview-header .engine-dot-pill,
+  .preview-header .wide-only {
+    display: none;
+  }
+}
+@container preview-bar (max-width: 500px) {
+  .preview-header .engine-toggle span,
+  .preview-header .monitor-title-row > .save-pill,
+  .preview-header.gpu-on .proxy-mode-select {
+    display: none;
+  }
+  .preview-header .monitor-title-row,
+  .preview-header .header-actions {
+    gap: 5px;
+  }
+}
+@container preview-bar (max-width: 430px) {
+  .preview-header .canvas-hint {
+    display: none;
+  }
+}
+@container preview-bar (max-width: 350px) {
+  .preview-header .quality-select {
+    padding: 0 5px;
+  }
+  .preview-header .canvas-select {
+    width: 76px;
+  }
+  .preview-header .proxy-mode-select {
+    width: 56px;
+  }
+  .preview-header.gpu-on .canvas-select {
+    width: 62px;
+  }
+  .preview-header .btn-pill {
+    padding: 0 6px;
+  }
+}
+.btn-pill.canvas-hint {
+  gap: 0;
+}
 .monitor-res {
   font-size: 11px;
   color: var(--text-1);
@@ -808,6 +874,25 @@ input[type="range"]:hover::-webkit-slider-thumb {
   padding: 0 16px;
   background: #0d0d10;
   border-top: 1px solid var(--border);
+}
+.transport-bar {
+  container: transport / inline-size;
+  overflow: hidden;
+}
+@container transport (max-width: 460px) {
+  .transport-bar .volume-slider {
+    display: none;
+  }
+}
+@container transport (max-width: 540px) {
+  .transport-bar .timecode-total {
+    display: none;
+  }
+}
+@container transport (max-width: 340px) {
+  .transport-bar .audio-meter {
+    display: none;
+  }
 }
 .timecode-readout {
   display: flex;

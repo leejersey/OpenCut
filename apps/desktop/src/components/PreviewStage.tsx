@@ -1199,7 +1199,7 @@ export const PreviewStage = memo(function PreviewStage({
 
   return (
     <section className="panel preview-stage">
-      <div className="panel-header preview-header">
+      <div className={`panel-header preview-header ${effectiveUseGpu ? "gpu-on" : ""}`}>
         <span className="monitor-title-row">
           {onChangeCanvas ? (
             <select
@@ -1222,7 +1222,7 @@ export const PreviewStage = memo(function PreviewStage({
           )}
           {onChangeCanvas && needsPortrait && (
             <button className="btn-pill canvas-hint" onClick={() => onChangeCanvas("9:16")} title="素材是竖拍的，画布却是横屏，两侧会是黑边。点击改成 9:16 竖屏（⌘Z 可撤回）">
-              素材是竖拍，改成竖屏
+              <span className="wide-only">素材是竖拍，</span>改成竖屏
             </button>
           )}
           {onChangeFps ? (
@@ -1284,12 +1284,12 @@ export const PreviewStage = memo(function PreviewStage({
               onClick={onToggleEditProxies}
               title="剪辑代理：为 4K / HEVC 等素材生成 720p 短 GOP 代理，拖动与倒放更流畅（导出始终使用原片）"
             >
-              代理{pendingProxyCount > 0 ? ` (${pendingProxyCount})` : ""}
+              代理{pendingProxyCount > 0 && <span className="wide-only">({pendingProxyCount})</span>}
             </button>
           )}
           {isTauriRuntime() && onChangeProxyMode && useEditProxies && (
             <select
-              className="quality-select"
+              className="quality-select proxy-mode-select"
               value={proxyMode}
               onChange={(e) => onChangeProxyMode(e.target.value as ProxyMode)}
               title={PROXY_MODES.find((m) => m.value === proxyMode)?.hint}
@@ -1303,7 +1303,8 @@ export const PreviewStage = memo(function PreviewStage({
           )}
           {isTauriRuntime() && (
             <button
-              className={`btn-pill ${useGpuEngine ? "active" : ""}`}
+              className={`btn-pill engine-toggle ${useGpuEngine ? "active" : ""}`}
+              aria-label={useGpuEngine ? "切换到硬件直出" : "切换到 wgpu 精绘"}
               onClick={() => setUseGpuEngine((v) => !v)}
               title="切换 硬件直出（60fps 流畅播放） / Rust wgpu 逐帧精绘（像素级校验）"
             >

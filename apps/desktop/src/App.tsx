@@ -2041,7 +2041,7 @@ export function App() {
       <div
         className="workspace-split"
         style={{
-          gridTemplateColumns: `${layoutSizes.agent}px 4px minmax(520px, 1fr)`,
+          gridTemplateColumns: `minmax(260px, ${layoutSizes.agent}px) 4px minmax(748px, 1fr)`,
         }}
       >
         <aside className="panel agent-sidebar">
@@ -2106,7 +2106,8 @@ export function App() {
           <div
             className="studio-upper"
             style={{
-              gridTemplateColumns: `${layoutSizes.media}px 4px minmax(320px, 1fr) 4px ${layoutSizes.right}px`,
+              // 窗口放不下时两侧先收窄到最小宽度，右侧面板不会被挤出窗口
+              gridTemplateColumns: `minmax(180px, ${layoutSizes.media}px) 4px minmax(320px, 1fr) 4px minmax(240px, ${layoutSizes.right}px)`,
             }}
           >
             <MediaPool
