@@ -69,14 +69,28 @@ interface Media {
   tint: [number, number, number];
   /** 画面比声音晚多少秒 */
   lateSec?: number;
+  /** 各帧的时间（ffmpeg 表达式，N 为帧号）；不写就是固定帧率 */
+  at?: string;
 }
+
+/** 素材每个整秒响一声「滴」的长度 */
+export const BEEP_SEC = 0.06;
 
 const MEDIA: Media[] = [
   // 录屏：MKV，画面晚于声音
   { file: "screen.mkv", w: 1280, h: 720, fps: 30, sec: 16, tint: [210, 120, 90], lateSec: 0.055 },
   { file: "talk.mp4", w: 1280, h: 720, fps: 30, sec: 16, tint: [90, 160, 210], lateSec: 0.2 },
   { file: "phone.mp4", w: 720, h: 1280, fps: 25, sec: 6, tint: [120, 200, 110] },
+  // 可变帧率录屏：头 2 秒正常，画面静止到第 5 秒，之后帧间隔长短不一
+  { file: "vfr.mp4", w: 1280, h: 720, fps: 30, sec: 16, tint: [200, 190, 90], at: "if(lt(N,60),N/30,5+(N-60)/27+0.012*mod(N,3))" },
 ];
+
+/** 视频每帧的显示时间（秒） */
+export async function frameTimes(path: string): Promise<number[]> {
+  const probe = FFMPEG.replace(/ffmpeg$/, "ffprobe");
+  const out = await run(probe, ["-v", "error", "-select_streams", "v:0", "-show_entries", "packet=pts_time", "-of", "csv=p=0", path]);
+  return out.toString().split("\n").map(parseFloat).filter(Number.isFinite).sort((a, b) => a - b);
+}
 
 async function makeVideo(dir: string, m: Media) {
   const out = join(dir, m.file);
@@ -87,9 +101,9 @@ async function makeVideo(dir: string, m: Media) {
     [
       ..."-v error -y -f rawvideo -pix_fmt rgb24".split(" "),
       ...["-s", `${m.w}x${m.h}`, "-r", `${m.fps}`, "-i", "pipe:0"],
-      ...["-f", "lavfi", "-i", `sine=frequency=330:sample_rate=48000:duration=${m.sec}`],
-      ...["-vf", `setpts=PTS+${m.lateSec ?? 0}/TB,scale=out_color_matrix=bt709:out_range=tv,format=yuv420p`],
-      ..."-fps_mode passthrough -c:v h264_videotoolbox -b:v 12M -allow_sw 1 -g 60".split(" "),
+      ...["-f", "lavfi", "-i", `aevalsrc='if(gte(t,1)*lt(mod(t,1),${BEEP_SEC}),0.5*sin(2*PI*1000*t),0)':s=48000:d=${m.sec}`],
+      ...["-vf", `settb=1/90000,setpts='${m.at ? `(${m.at})/TB` : `PTS+${m.lateSec ?? 0}/TB`}',scale=out_color_matrix=bt709:out_range=tv,format=yuv420p`],
+      ..."-fps_mode passthrough -enc_time_base 1:90000 -c:v h264_videotoolbox -b:v 12M -allow_sw 1 -g 60".split(" "),
       ..."-color_primaries bt709 -color_trc bt709 -colorspace bt709 -c:a aac -b:a 128k".split(" "),
       tmp,
     ],
@@ -128,7 +142,7 @@ export async function buildProject(dir: string, invoke: Invoke): Promise<Project
   };
   const tl = () => getActiveTimeline(doc);
   const asset: Record<string, MediaAsset> = {};
-  for (const f of ["screen.mkv", "talk.mp4", "phone.mp4", "photo.png"]) asset[f] = await invoke<MediaAsset>("test_import", { path: join(dir, f) });
+  for (const f of ["screen.mkv", "talk.mp4", "phone.mp4", "vfr.mp4", "photo.png"]) asset[f] = await invoke<MediaAsset>("test_import", { path: join(dir, f) });
   act({ type: "asset.add", assets: Object.values(asset) });
 
   /** 在主轨末尾接一段 */
@@ -194,6 +208,11 @@ export async function buildProject(dir: string, invoke: Invoke): Promise<Project
   append("phone.mp4", "复合乙", 60, 20);
   act({ type: "item.packCompound", itemIds: ["复合甲", "复合乙"], compoundId: "复合片段", subTimelineId: "sub" });
   act({ type: "item.update", itemId: "复合片段", patch: { transform: tr({ scaleX: 0.7, scaleY: 0.7, x: 10 }), fadeOutFrames: 8 } });
+
+  // 可变帧率：从静止段中间切入（要显示静止画面，不是之后的新画面）、跨到重新动起来、倍速
+  append("vfr.mp4", "变帧率静止段", 90, 30);
+  append("vfr.mp4", "变帧率跨静止", 130, 50);
+  append("vfr.mp4", "变帧率两倍速", 200, 40, { playbackRate: 2 });
 
   append("talk.mp4", "素材末尾", 440, 40);
 

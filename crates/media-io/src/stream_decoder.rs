@@ -154,13 +154,15 @@ impl VideoStreamDecoder {
         self.restarts += 1;
         let start_sec = (index as f64) / self.grid_fps;
         let (w, h) = (self.width, self.height);
-        let vf = format!("fps={},{}", self.grid_fps, crate::color::rgba_fit_filter(&self.path, w, h)?);
+        // 从前一个关键帧解起，由 fps 滤镜取起点时刻正显示着的画面。精确 seek 会丢掉起点之前的帧，
+        // 而可变帧率的录屏在画面静止时几秒才有一帧，那样拿到的是后面才出现的画面
+        let vf = format!("fps={}:start_time=0,{}", self.grid_fps, crate::color::rgba_fit_filter(&self.path, w, h)?);
         let file_url = format!("file:{}", self.path.display());
 
         let mut cmd = Command::new(resolve_ffmpeg_bin());
         cmd.args(["-v", "error", "-nostdin"]);
         if start_sec > 0.0005 {
-            cmd.args(["-ss", &format!("{start_sec:.6}")]);
+            cmd.args(["-noaccurate_seek", "-ss", &format!("{start_sec:.6}")]);
         }
         cmd.args([
             "-protocol_whitelist",
@@ -171,6 +173,8 @@ impl VideoStreamDecoder {
             "-sn",
             "-vf",
             &vf,
+            "-fps_mode",
+            "passthrough",
             "-f",
             "rawvideo",
             "-pix_fmt",
@@ -258,6 +262,28 @@ mod tests {
 
         // 超出末尾保持最后一帧
         assert!(dec.frame_at(10.0).is_ok());
+        let _ = std::fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn starting_inside_a_still_stretch_shows_the_frame_on_screen() {
+        let tmp = std::env::temp_dir().join(format!("opencut_vfr_{}.mp4", uuid::Uuid::new_v4().simple()));
+        crate::testing::synth_vfr(&tmp);
+        let shown = |f: &RgbaFrame| (f.data[(18 * 64 + 32) * 4] as i32 + 2) / 4;
+        // 第 29 帧从 0.97 秒一直显示到 4 秒
+        for (t, want) in [(0.5, 15), (2.0, 29), (3.9, 29), (4.0, 30), (4.5, 45)] {
+            let mut dec = VideoStreamDecoder::new(&tmp, 64, 36, 30.0);
+            let got = shown(&dec.frame_at(t).unwrap());
+            assert!((got - want).abs() <= (t > 4.0) as i32, "从 {t}s 开始读：第 {got} 帧，应为 {want}");
+            let still = shown(&crate::decode::decode_frame_rgba(&tmp, t, 64, 36).unwrap());
+            assert!((still - want).abs() <= (t > 4.0) as i32, "{t}s 截图：第 {still} 帧，应为 {want}");
+        }
+        // 从静止段里开始连续读，画面变化的时刻不提前也不推后
+        let mut dec = VideoStreamDecoder::new(&tmp, 64, 36, 30.0);
+        for n in 60..120 {
+            assert_eq!(shown(&dec.frame_at(n as f64 / 30.0).unwrap()), 29, "网格第 {n} 帧");
+        }
+        assert_eq!(shown(&dec.frame_at(4.0).unwrap()), 30);
         let _ = std::fs::remove_file(&tmp);
     }
 

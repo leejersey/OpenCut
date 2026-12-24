@@ -44,8 +44,10 @@ impl<'a> Stretcher<'a> {
         Self { source, src_in, map, sr_ratio, deltas: HashMap::new() }
     }
 
+    /// 第 k 片的理想源起点：片段正中（权重最大处）对准应有位置。
+    /// 若用片段开头对准，慢放时声音会整体偏早、快放时偏晚（0.5 倍速平均 20 毫秒）
     fn ideal(&self, k: i64) -> f64 {
-        self.src_in + (self.map)((k as f64) * HOP as f64)
+        self.src_in + (self.map)((k + 1) as f64 * HOP as f64) - HOP as f64 * self.sr_ratio
     }
 
     fn mono_run(&self, start: f64, len: usize) -> Vec<f32> {
@@ -163,6 +165,35 @@ mod tests {
         let mut slow = Stretcher::new(&src, 0.0, 0.5, 1.0);
         let out: Vec<f32> = (0..48_000).map(|n| slow.sample(n as f64).0).collect();
         assert!((estimate_freq(&out[2000..46_000]) - 220.0).abs() < 8.0);
+    }
+
+    /// 变速后每个声音仍在应有的时刻响起，不整体偏早或偏晚
+    #[test]
+    fn sounds_stay_where_the_speed_puts_them() {
+        let mut src = tone(1000.0, 12.0);
+        for (i, v) in src.interleaved.iter_mut().enumerate() {
+            let at = (i / 2) % 48_000;
+            if i / 2 < 48_000 || at >= 2_880 {
+                *v = 0.0;
+            }
+        }
+        for rate in [0.5, 0.75, 1.5, 2.0] {
+            let mut st = Stretcher::new(&src, 0.0, rate, 1.0);
+            let mut offs = Vec::new();
+            for s in 1..11 {
+                // 声音能量的重心，与「滴」正中应在的时刻比
+                let want = (s as f64 + 0.03) * 48_000.0 / rate;
+                let (mut sum, mut weight) = (0.0, 0.0);
+                for n in (want as i64 - 7_200)..(want as i64 + 7_200) {
+                    let e = (st.sample(n as f64).0 as f64).powi(2);
+                    sum += e * n as f64;
+                    weight += e;
+                }
+                offs.push((sum / weight - want) / 48.0);
+            }
+            let mean = offs.iter().sum::<f64>() / offs.len() as f64;
+            assert!(mean.abs() < 6.0, "{rate} 倍速平均偏 {mean:.1} 毫秒: {offs:.0?}");
+        }
     }
 
     #[test]

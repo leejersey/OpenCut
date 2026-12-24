@@ -1,5 +1,5 @@
 /**
- * 预览 / 导出画面一致性：把同一个工程分别用真正的预览组件（系统 WebKit）和导出跑一遍，逐处比对画面，
+ * 音画同步（sync.ts）+ 预览 / 导出画面一致性：把同一个工程分别用真正的预览组件（系统 WebKit）和导出跑一遍，逐处比对画面，
  * 找出黑屏、错帧、字幕错位、缺图层。只能在 macOS 上运行。
  *
  *   npm run test:preview                      内置测试工程
@@ -13,6 +13,7 @@ import { createInterface } from "node:readline";
 import { flattenTimeline } from "../../apps/desktop/src/editor/compound.ts";
 import { resolveTransitions } from "../../apps/desktop/src/editor/transitions.ts";
 import { getActiveTimeline, getTimelineEndFrame, type ProjectDoc } from "../../apps/desktop/src/editor/types.ts";
+import { checkSync } from "./sync.ts";
 import { buildProject, FFMPEG, makeMedia, run, type Invoke } from "./fixture.ts";
 
 const ROOT = new URL("../../", import.meta.url).pathname;
@@ -112,7 +113,7 @@ async function main() {
     console.log("预览画面回归只支持 macOS，跳过");
     return;
   }
-  const media = join(WORK, "media");
+  const media = join(WORK, "media-2");
   const web = join(WORK, "web");
   const data = join(WORK, "data");
   const shots = join(WORK, "shots");
@@ -150,6 +151,9 @@ async function main() {
       return res.json();
     };
 
+    // 与下面的导出同时跑；预览对比开始前等它结束，不影响播放
+    const syncing = docPath || opt("--at") || opt("--play") ? Promise.resolve([]) : step("音画同步", checkSync(media, data, invoke));
+    syncing.catch(() => {});
     const doc = docPath ? trimDoc(JSON.parse(readFileSync(docPath, "utf8"))) : await step("搭工程", buildProject(media, invoke));
     const flat = flattenTimeline(doc, getActiveTimeline(doc));
     const end = getTimelineEndFrame(flat);
@@ -185,6 +189,8 @@ async function main() {
           editProxyMap[a.id] = await invoke<string>("test_edit_proxy", { path: a.originalFilePath || a.src });
         }),
     ]));
+    const syncProblems = await syncing;
+    for (const p of syncProblems) console.log(`  ${p}`);
     passes.push({ name: "剪辑代理", proxies: editProxyMap });
     const exported = readFileSync(join(data, "export.rgb"));
     const frameBytes = W * H * 3;
@@ -286,12 +292,12 @@ async function main() {
       console.log(lines.join("\n"));
       return bad;
     };
-    const bad = (await Promise.all(passes.map(check))).reduce((x, y) => x + y, 0);
+    const bad = (await Promise.all(passes.map(check))).reduce((x, y) => x + y, syncProblems.length);
     if (!argv.includes("--keep")) rmSync(shots, { recursive: true, force: true });
     if (bad) {
       console.log(`\n有 ${bad} 处问题，左预览右导出的对比图在 ${fails}`);
       process.exitCode = 1;
-    } else console.log(`\n预览与导出一致${docPath ? `（${basename(docPath)}）` : ""}`);
+    } else console.log(`\n${docPath ? "" : "音画同步，"}预览与导出一致${docPath ? `（${basename(docPath)}）` : ""}`);
   } finally {
     server.kill();
   }

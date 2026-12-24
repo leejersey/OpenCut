@@ -38,13 +38,15 @@ pub fn decode_frame_rgba(
     let w = target_w.max(2);
     let h = target_h.max(2);
     let clamped_time = time_sec.max(0.0);
-    let vf = crate::color::rgba_fit_filter(path, w, h)?;
+    let mut vf = crate::color::rgba_fit_filter(path, w, h)?;
     let file_url = format!("file:{}", path.display());
 
     let mut cmd = Command::new(resolve_ffmpeg_bin());
     cmd.args(["-v", "error", "-nostdin"]);
     if clamped_time > 0.001 {
-        cmd.args(["-ss", &format!("{clamped_time:.4}")]);
+        // 取此刻正显示着的画面，而不是此刻之后的第一帧（可变帧率素材可能差好几秒）
+        vf = format!("fps=1000:start_time=0,trim=end_frame=1,{vf}");
+        cmd.args(["-noaccurate_seek", "-ss", &format!("{clamped_time:.4}")]);
     }
     let output = cmd
         .args([

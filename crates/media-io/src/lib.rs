@@ -472,3 +472,23 @@ mod tests {
         assert_eq!((probe.width, probe.height), (Some(5120), Some(2880)));
     }
 }
+
+#[cfg(test)]
+pub(crate) mod testing {
+    use std::path::Path;
+    use std::process::Command;
+
+    /// 可变帧率录屏：帧 n 的亮度为 n * 4；第 0–29 帧在头 1 秒，第 29 帧静止到 4 秒，之后每秒 30 帧到 5 秒
+    pub(crate) fn synth_vfr(path: &Path) {
+        let ok = Command::new("ffmpeg")
+            .args(["-v", "error", "-y", "-f", "lavfi", "-i"])
+            .arg("color=c=black:s=64x36:r=30:d=2,format=gray,geq=lum='N*4':cb=128:cr=128")
+            .args(["-vf", "settb=1/90000,setpts='if(lt(N,30),N/30,4+(N-30)/30)/TB'", "-fps_mode", "passthrough"])
+            .args(["-enc_time_base", "1:90000", "-c:v", "libx264", "-g", "15", "-pix_fmt", "yuv420p", "-qp", "0"])
+            .arg(path)
+            .status()
+            .expect("spawn ffmpeg")
+            .success();
+        assert!(ok);
+    }
+}

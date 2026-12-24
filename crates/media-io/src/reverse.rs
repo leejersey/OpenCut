@@ -16,6 +16,21 @@ fn run(cmd: &mut Command) -> MediaIoResult<()> {
     }
 }
 
+/// 倒放文件的帧率：固定帧率素材保持原样；可变帧率的平均值会偏低（静止段没有帧），至少取 30
+fn steady_fps(src: &Path, average: Option<f64>) -> f64 {
+    let average = average.unwrap_or(30.0);
+    let nominal = Command::new(crate::resolve_ffprobe_bin())
+        .args(["-v", "error", "-select_streams", "v:0", "-show_entries", "stream=r_frame_rate", "-of", "default=nw=1:nk=1"])
+        .arg(src)
+        .output()
+        .ok()
+        .and_then(|o| crate::parse_rational_fps(Some(String::from_utf8_lossy(&o.stdout).trim())));
+    match nominal {
+        Some(n) if (n - average).abs() < n * 0.01 => average,
+        _ => average.clamp(30.0, 60.0),
+    }
+}
+
 /// 把 `src` 的 `[start_sec, start_sec + duration_sec)` 倒放后写到 `out`（MP4，H.264 + AAC）
 pub fn reverse_segment(
     src: &Path,
@@ -34,6 +49,7 @@ pub fn reverse_segment(
     let work = out.with_extension("parts");
     std::fs::create_dir_all(&work)?;
     let ffmpeg = resolve_ffmpeg_bin();
+    let fps = steady_fps(src, probe.fps);
     let mut parts: Vec<PathBuf> = Vec::new();
     let n = (duration_sec / chunk).ceil().max(1.0) as usize;
     // 从最后一块开始倒放：拼接顺序即倒序
@@ -46,26 +62,27 @@ pub fn reverse_segment(
         let part = work.join(format!("part_{:05}.mov", n - 1 - i));
         // 声音先对齐到本块起点并补足到整块时长再倒放，否则首尾缺声音的块倒放后会错位
         let audio_filter = format!("{},apad=whole_dur={cd:.6},atrim=end={cd:.6},areverse", crate::decode::stereo_audio_filter(src, 48_000));
-        let mut cmd = Command::new(&ffmpeg);
-        cmd.args(["-v", "error", "-nostdin", "-y", "-ss", &format!("{cs:.6}"), "-t", &format!("{cd:.6}"), "-i"])
-            .arg(src)
-            .args(["-map", "0:v:0", "-vf", "reverse,format=yuv420p", "-c:v", "h264_videotoolbox", "-b:v", "20M", "-allow_sw", "1"]);
-        if probe.has_audio {
-            cmd.args(["-map", "0:a:0", "-af", &audio_filter, "-c:a", "pcm_s16le", "-ar", "48000", "-ac", "2"]);
-        }
-        cmd.arg(&part);
-        if run(&mut cmd).is_err() {
-            // 硬件编码失败时回退软件编码
+        // 画面先铺成固定帧率、取满整块再倒放：可变帧率素材在静止段里没有帧，直接倒放会缺一截画面
+        let frames = (cd * fps).round().max(1.0) as u64;
+        let video_filter = format!("fps={fps}:start_time=0,trim=end_frame={frames},reverse,format=yuv420p");
+        let encode = |codec: &[String]| {
             let mut cmd = Command::new(&ffmpeg);
-            cmd.args(["-v", "error", "-nostdin", "-y", "-ss", &format!("{cs:.6}"), "-t", &format!("{cd:.6}"), "-i"])
-                .arg(src)
-                .args(["-map", "0:v:0", "-vf", "reverse,format=yuv420p"])
-                .args(crate::h264_encoder_args(crate::software_h264_encoder(), "20M", &["-preset", "veryfast", "-crf", "18"]));
+            cmd.args(["-v", "error", "-nostdin", "-y", "-noaccurate_seek", "-ss", &format!("{cs:.6}"), "-i"]).arg(src);
             if probe.has_audio {
-                cmd.args(["-map", "0:a:0", "-af", &audio_filter, "-c:a", "pcm_s16le", "-ar", "48000", "-ac", "2"]);
+                cmd.args(["-ss", &format!("{cs:.6}"), "-t", &format!("{cd:.6}"), "-i"]).arg(src);
             }
-            cmd.arg(&part);
-            run(&mut cmd)?;
+            cmd.args(["-map", "0:v:0", "-vf", &video_filter]).args(codec);
+            if probe.has_audio {
+                cmd.args(["-map", "1:a:0", "-af", &audio_filter, "-c:a", "pcm_s16le", "-ar", "48000", "-ac", "2"]);
+            }
+            run(cmd.arg(&part))
+        };
+        let hardware = ["-c:v", "h264_videotoolbox", "-b:v", "20M", "-allow_sw", "1"].map(String::from);
+        if encode(&hardware).is_err() {
+            // 硬件编码失败时回退软件编码
+            let software: Vec<String> = crate::h264_encoder_args(crate::software_h264_encoder(), "20M", &["-preset", "veryfast", "-crf", "18"])
+                .into_iter().map(|a| a.to_string()).collect();
+            encode(&software)?;
         }
         parts.push(part);
         progress(parts.len() as f32 / n as f32 * 0.95);
@@ -138,6 +155,28 @@ mod tests {
         // 开头对应源上 9 秒附近：亮度约 16 + 270*0.7
         assert!((first - (16.0 + 269.0 * 0.7)).abs() < 15.0, "开头是区间末尾的画面: {first}");
         assert!(!dir.join("rev.parts").exists(), "中间文件已清理");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reversing_a_still_stretch_keeps_its_picture_and_length() {
+        let dir = std::env::temp_dir().join(format!("opencut_rev_vfr_{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let src = dir.join("vfr.mp4");
+        crate::testing::synth_vfr(&src);
+        let out = dir.join("rev.mp4");
+        // 1.5s~4.5s：前 2.5 秒画面不动（第 29 帧），之后才有新帧
+        reverse_segment(&src, &out, 1.5, 3.0, |_| {}).unwrap();
+        let probe = probe_media_file(&out).unwrap();
+        assert!((probe.video_duration_sec.unwrap() - 3.0).abs() < 0.05, "画面时长 {:?}", probe.video_duration_sec);
+        let shown = |t: f64| {
+            let f = crate::decode::decode_frame_rgba(&out, t, 64, 36).unwrap();
+            (f.data[(18 * 64 + 32) * 4] as i32 + 2) / 4
+        };
+        assert!(shown(0.1) > 35, "开头是有动作的部分: {}", shown(0.1));
+        for t in [0.6, 1.5, 2.9] {
+            assert!((shown(t) - 29).abs() <= 1, "{t}s 应是静止画面，得到 {}", shown(t));
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -101,7 +101,7 @@ impl App {
                 text(store.build(&path()?, &AtomicBool::new(false), |_| {}).map_err(|e| e.to_string())?)
             }
             "test_export" => {
-                let out = self.data.join("export.mp4");
+                let out = self.data.join(arg::<Option<String>>(args, "name")?.unwrap_or_else(|| "export.mp4".into()));
                 let req = ExportRequest {
                     output_path: out.clone(),
                     width: None,
