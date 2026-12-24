@@ -18,6 +18,8 @@
   </p>
 </div>
 
+> **平台**：macOS（Apple 芯片）为主要开发与使用平台；Windows 10 / 11 x64 已适配，自动测试在模拟环境通过，**尚未在真实 Windows 电脑上验证**，见 [TODO.md](./TODO.md) 的 F2。快捷键在 Windows 上 `⌘` 对应 `Ctrl`、`⌥` 对应 `Alt`。
+
 ---
 
 ## 技术栈
@@ -29,7 +31,7 @@
 | **实时预览** | Apple VideoToolbox + HTTP 206 流 + Web Audio API | 1080p/4K 60fps 硬件直出多层合成、非原生容器代理热切与多轨采样级混音 |
 | **GPU 合成与导出** | Rust `wgpu` (Metal) + `cosmic-text` + FFmpeg | 多轨 2D 仿射变换、调色、`.cube` 3D LUT、双输入转场、跨平台统一黑体字重映射字幕光栅化与硬编 MP4 原子校验导出 |
 | **音频混音** | `opencut-audio-engine` (48kHz / f32 / Stereo) | 多轨混音、淡入淡出包络、跳剪等功率交叉淡化、自动闪避、EBU R128 响度标准化、WSOLA 保调变速 |
-| **ASR 语音识别** | macOS 原生 Apple `SpeechAnalyzer` (ANE) / Windows `whisper.cpp` / 云端 OpenAI 兼容 API | **macOS 26+** 默认走系统内置神经网络引擎离线识别（~20x 实时速、零下载零体积、经 FFmpeg 兼容 `.mkv`/`.webm` 等全格式）；**Windows** 保留本地 Whisper 与一键模型下载；全平台支持硅基流动 / Groq / OpenAI 云端转写 |
+| **ASR 语音识别** | macOS 原生 Apple `SpeechAnalyzer` (ANE) / Windows `whisper.cpp` / 云端 OpenAI 兼容 API | **macOS 26+** 默认走系统内置神经网络引擎离线识别（~20x 实时速、零下载零体积、经 FFmpeg 兼容 `.mkv`/`.webm` 等全格式）；**Windows** 用随附的 Whisper 与一键模型下载；全平台支持硅基流动 / Groq / OpenAI 云端转写 |
 | **AI Agent & MCP** | 内置 Agent（Anthropic / OpenAI 兼容 API Key）+ 内嵌 `axum` MCP Server + Codex / Antigravity (`agy`) | Streamable HTTP (`5199` + Bearer Token)、53 个剪辑/视觉/ASR 工具、实时步骤面板、完整故事精剪工作流、草稿审批与 `⌘Z` 撤回 |
 | **工程存储与安全** | `rusqlite` (SQLite bundled + WAL + CAS 乐观锁) | 多工程单一事实源、自动保存、历史版本快照、30 天工程回收站、ASR 逐字稿与配置持久化 |
 
@@ -84,12 +86,12 @@
   - 预览声音由 Rust 混音器按时间轴窗口实时混出（与导出同一套混音逻辑），Web Audio 播放并作为画面同步的主时钟，跳剪点声音无缝、无爆音；
   - 支持视频原声 + 多音频轨叠加、淡入淡出包络、轨道静音、片段停用、分离音频、倍速播放与主音量控制。
 - **硬件编码导出闭环（`crates/export` + `crates/gpu-engine` + `crates/audio-engine`）**：
-  - Rust `wgpu`（Metal）逐帧多轨合成（2D 变换、调色、`.cube` 3D LUT、双输入转场、`cosmic-text` 锁定简体无衬线黑体并按实际安装字重映射，杜绝 macOS 粗体回退导致的宋体/黑体混拼，与 DOM 预览像素级统一）+ 48kHz/f32/Stereo 多轨混音 + macOS `h264_videotoolbox`（失败或超 4K 自动回退 `libx264`）输出 MP4。
+  - Rust `wgpu`（Metal）逐帧多轨合成（2D 变换、调色、`.cube` 3D LUT、双输入转场、`cosmic-text` 锁定简体无衬线黑体并按实际安装字重映射，杜绝 macOS 粗体回退导致的宋体/黑体混拼，与 DOM 预览像素级统一）+ 48kHz/f32/Stereo 多轨混音 + 硬件编码（macOS `h264_videotoolbox`；Windows 按显卡依次试 NVENC / AMF / QSV / Media Foundation），失败或超 4K 自动回退软件编码，输出 MP4。
 
 ### 3. 跨平台原生 ASR 与逐字稿驱动 AI 剪辑
 - **按平台最优的本地 + 云端 ASR 架构（顶栏 `⚙ 设置 → ASR 语音转写` 一键配置，持久化在 SQLite）**：
   - **macOS 默认（Apple `SpeechAnalyzer` + `SpeechTranscriber`，macOS 26+，参考 Editroom）**：构建期自动编译极简原生 Swift 助手（约 `180 KB`，随 `.app` 一起打包），直驱 Apple 神经网络引擎（ANE）离线转写（约 **20x 实时速**，不抢 GPU）、系统 `AssetInventory` 自动按语种共享离线模型（零手动下载、零额外安装包体积）；音频先经 FFmpeg 解码为 16kHz WAV，**完整兼容 `.mkv` / `.webm` / `.mp4` / `.mov` 等所有容器**，并叠加 16kHz PCM 能量包络收紧词边界；
-  - **Windows / 非 macOS**：保留本地 `whisper.cpp` Sidecar 离线转写与设置页一键下载 GGML 模型（官方 / 国内镜像、断点续传、SHA256 校验）；
+  - **Windows / 非 macOS**：`whisper-cli` 随安装包附带（CPU，需支持 AVX2），设置页一键下载 GGML 模型后离线转写（官方 / 国内镜像、断点续传、SHA256 校验）；
   - **云端 ASR 模式（全平台可用，macOS <26 推荐）**：兼容所有 OpenAI `/v1/audio/transcriptions` 接口，内置一键预设（**硅基流动 SenseVoiceSmall 国内直连** / **Groq `whisper-large-v3-turbo`** / **OpenAI Whisper** / 自定义 Base URL），超长视频自动按 15 分钟分块转写并合并时间戳偏移；
   - 支持标准 `.srt` 字幕双向导入/导出，重新转写自动替换既有 `C1` 字幕不重叠。
 - **逐字稿持久化 + 真实波形静音双保险**：
@@ -108,7 +110,7 @@
 - **草稿与审批**：Agent 的修改可先进入草稿会话，预览对比后再批准写入或丢弃。
 
 ### 5. 内置 Agent + 原生对接 Codex & Antigravity（安全沙箱 + 实时执行过程）
-- **内置 Agent**：在设置中填入 Anthropic 或任意 OpenAI 兼容服务的 API Key（存入系统钥匙串）即可直接对话剪辑，不依赖外部 CLI；
+- **内置 Agent**：在设置中填入 Anthropic 或任意 OpenAI 兼容服务的 API Key（存入 macOS 钥匙串 / Windows 凭据管理器）即可直接对话剪辑，不依赖外部 CLI；
 - **双栏级联 Agent 选择器**：自动探测本机 **Codex (`codex`)** 与 **Antigravity (`agy`)**，动态读取本机最新可用模型与各模型推理强度（如 Codex `GPT-6.2-Sol`、Antigravity `Gemini 4 Neon` 等），支持一键自动注入并校验本地 MCP 配置；
 - **安全隔离与实时过程可视化**：
   - Codex 运行在只读沙箱中且**仅自动放行 OpenCut 本地 MCP 工具**，隔离用户全局无关 MCP 与代码仓扫描；
@@ -141,7 +143,7 @@ OpenCut/
 │   ├── desktop/              # React 19 + Vite 前端与 Tauri 2 原生宿主 (src-tauri/)
 │   └── cli/                  # occ CLI（occ mcp / occ mcp-config / occ doctor）
 ├── crates/
-│   ├── pal/                  # 平台抽象层（macOS 完整实现 + Windows Trait 预留）
+│   ├── pal/                  # 平台抽象层（macOS / Windows：路径、子进程、机密保存、编码器选择）
 │   ├── core/                 # ProjectDoc V3 数据模型、共享剪辑/磁吸/复合片段核心、SRT 编解码
 │   ├── edit-wasm/            # crates/core 剪辑内核的 WebAssembly 绑定（供前端与 AI 共享规则）
 │   ├── storage/              # rusqlite (bundled + WAL + CAS 乐观锁) 工程、历史版本、回收站与 KV 存储
@@ -152,7 +154,9 @@ OpenCut/
 │   ├── mcp-server/           # 内嵌 axum MCP + HTTP 206 流式媒体服务 + 内置/外部 Agent 调度桥与技能库
 │   └── export/               # 离线 GPU 逐帧渲染 + VideoToolbox / libx264 MP4 原子校验导出
 ├── scripts/
-│   ├── sync-whisper-cli.mjs  # Windows / 非 macOS 可选 whisper-cli 构建脚本
+│   ├── build-tools-windows.sh # 交叉编译 Windows 版随附的 ffmpeg / ffprobe / whisper-cli
+│   ├── release-windows.ps1   # Windows 打包（NSIS 安装程序）
+│   ├── check-windows.sh      # 在 macOS / Linux 上检查 Windows 版代码能否编译
 │   ├── build-ffmpeg-macos.sh # 编译随应用打包的精简版 ffmpeg / ffprobe
 │   └── release-macos.sh      # macOS .app 打包脚本
 └── TODO.md                   # 二期演进路线图与待办
@@ -197,11 +201,16 @@ cargo run -p opencut-cli -- doctor
 cargo run -p opencut-cli -- mcp-config
 cargo run -p opencut-cli -- mcp
 
-# 5. （仅 Windows / 非 macOS 可选）编译本地 whisper-cli；macOS 26+ 默认使用系统内置 Apple SpeechAnalyzer，无需此步骤
-# node scripts/sync-whisper-cli.mjs
+# 5. 改了 Rust 代码后，在 Mac 上检查 Windows 版能否编译（不需要 Windows SDK）；
+#    Windows 界面用 Chromium 内核，加 --chromium 用本机 Chrome 比对预览画面
+./scripts/check-windows.sh
+npm run test:preview -- --chromium
 
 # 6. 打包 macOS 桌面应用 (OpenCut.app)
 bash scripts/release-macos.sh
+
+# 6b. 打包 Windows 安装程序（在 Windows 10 / 11 x64 上运行；或在 GitHub Actions 手动触发「Windows」）
+pwsh scripts/release-windows.ps1
 
 # 7. 播放诊断：启动后自动打开最近的工程，从头播放 30 秒、写报告并退出（窗口需保持在前台，被遮挡时系统会暂停画面更新）
 OPENCUT_PLAYBACK_DIAG=30 OPENCUT_DIAG_EXIT=1 ./target/release/opencut-desktop
@@ -213,5 +222,5 @@ OPENCUT_PLAYBACK_DIAG=30 OPENCUT_DIAG_EXIT=1 ./target/release/opencut-desktop
 ## 路线图与开源协议
 
 - 当前主线：先把剪辑器基本功做扎实。已完成核心剪辑清单、已知遗留、常用功能（变速 / 裁剪 / 定格 / 倒放 / 电平表）、历史版本、导出预设、曲线变速与复合片段（打包 / 解包、双击进入编辑、外层动画 / 调色 / 倍速）；Agent 已掌握变速 / 关键帧 / 定格 / 倒放 / 裁剪 / 复合片段，并能改完自查（规则质检 + 机械问题自动修复 + 改动处看图验收）再汇报。进度见 [TODO.md](./TODO.md) 的「当前主线」。
-- 二期演进规划（多 Agent 并发、双向 MCP Client、更多本地视觉/音频模型、剪辑工作流模板、插件中心、编录一体、Windows 完整补齐等）见 [TODO.md](./TODO.md)。
+- 二期演进规划（多 Agent 并发、双向 MCP Client、更多本地视觉/音频模型、剪辑工作流模板、插件中心、编录一体等）见 [TODO.md](./TODO.md)。
 - 本项目采用 [AGPL-3.0-or-later](https://www.gnu.org/licenses/agpl-3.0.html) 开源协议。

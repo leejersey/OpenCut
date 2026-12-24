@@ -5,7 +5,7 @@ use crate::{probe_media_file, resolve_ffmpeg_bin, MediaIoError, MediaIoResult};
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use opencut_pal::command;
 use std::time::UNIX_EPOCH;
 
 pub const DEFAULT_CACHE_BUDGET_BYTES: u64 = 512 * 1024 * 1024; // 512 MiB
@@ -68,7 +68,7 @@ impl DerivativeCache {
         if let Ok(json) = serde_json::to_string(&peaks) {
             let tmp = self.temp_path(&key, "json.tmp");
             let _ = std::fs::write(&tmp, json);
-            let _ = std::fs::rename(&tmp, &file);
+            let _ = crate::deliver(&tmp, &file);
         }
         let _ = self.enforce_lru_budget();
         Ok(peaks)
@@ -124,7 +124,7 @@ impl DerivativeCache {
         let png_bytes = encode_rgba_to_png(&frame)?;
         let tmp = self.temp_path(&key, "png.tmp");
         std::fs::write(&tmp, png_bytes)?;
-        std::fs::rename(&tmp, &file)?;
+        crate::deliver(&tmp, &file)?;
         let _ = self.enforce_lru_budget();
         Ok(file)
     }
@@ -151,7 +151,7 @@ impl DerivativeCache {
         // 临时文件名每次唯一：同一素材被并发请求时各自写入，最后原子 rename，互不破坏
         let tmp = file.with_extension(format!("tmp-{}.pcm", uuid::Uuid::new_v4().simple()));
         let file_url = format!("file:{}", path.display());
-        let output = Command::new(resolve_ffmpeg_bin())
+        let output = command(resolve_ffmpeg_bin())
             .args([
                 "-v", "error", "-nostdin", "-protocol_whitelist", "file", "-i", &file_url,
                 "-map", "0:a:0", "-vn", "-af", &crate::decode::stereo_audio_filter(path, 48_000),
@@ -165,7 +165,7 @@ impl DerivativeCache {
                 String::from_utf8_lossy(&output.stderr).to_string(),
             ));
         }
-        std::fs::rename(&tmp, &file)?;
+        crate::deliver(&tmp, &file)?;
         // 旧版缓存（没有对齐声音起始时间）不会再被读取，体积较大，顺手清掉
         let old = self.cache_key(path, "conformed_pcm_s16le_48k_stereo");
         let _ = std::fs::remove_file(self.root_dir.join(format!("{old}_audio.pcm")));
@@ -181,7 +181,7 @@ impl DerivativeCache {
         }
         let tmp = self.temp_path(&key, "audio.tmp.m4a");
         let file_url = format!("file:{}", path.display());
-        let output = Command::new(resolve_ffmpeg_bin())
+        let output = command(resolve_ffmpeg_bin())
             .args([
                 "-v",
                 "error",
@@ -217,15 +217,16 @@ impl DerivativeCache {
             ));
         }
 
-        std::fs::rename(&tmp, &file)?;
+        crate::deliver(&tmp, &file)?;
         let _ = self.enforce_lru_budget();
         Ok(file)
     }
 
-    /// 获取或生成供 macOS WKWebView (VideoToolbox) 原生硬解的 faststart MP4 播放代理（保留完整音轨）
+    /// 获取或生成预览窗口能直接播放的 faststart MP4 播放代理（保留完整音轨）
     ///
     /// 优先执行 0.2s 级无损重封装（H.264 直接 copy，HEVC 补 hvc1 标签，AAC 直接 copy 否则转 AAC 192k），
-    /// 若编码不被原生硬解支持（如 VP9/AV1）则回退 VideoToolbox 硬件编码（再退软件编码）。
+    /// 若编码不被原生硬解支持（如 VP9/AV1）则重新编码为 H.264（先硬件，再软件）。
+    /// Windows 的网页组件不一定能播 HEVC（取决于显卡和系统扩展），一律重新编码。
     pub fn get_or_build_playable_video(&self, path: &Path) -> MediaIoResult<PathBuf> {
         let key = self.cache_key(path, "playable_video_av_faststart_v2");
         let file = self.root_dir.join(format!("{key}_video.mp4"));
@@ -250,8 +251,8 @@ impl DerivativeCache {
         let has_audio = probe.as_ref().map(|p| p.has_audio).unwrap_or(false);
 
         // 1. 若原视频已是 H.264 或 HEVC，优先无损重封装 + faststart（保留完整音轨）
-        if video_codec == "h264" || video_codec == "hevc" {
-            let mut remux = Command::new(&ffmpeg);
+        if video_codec == "h264" || (video_codec == "hevc" && !cfg!(windows)) {
+            let mut remux = command(&ffmpeg);
             remux.args([
                 "-v",
                 "error",
@@ -283,7 +284,7 @@ impl DerivativeCache {
                 .arg(&tmp);
             if let Ok(out) = remux.output() {
                 if out.status.success() && tmp.is_file() {
-                    std::fs::rename(&tmp, &file)?;
+                    crate::deliver(&tmp, &file)?;
                     let _ = self.enforce_lru_budget();
                     return Ok(file);
                 }
@@ -293,7 +294,7 @@ impl DerivativeCache {
 
         // 2. 硬件编码兜底（Apple VideoToolbox 极速硬编，保留原帧率、最高 1080p 与完整音轨）
         let run_transcode = |encoder: &str| -> std::io::Result<std::process::Output> {
-            let mut cmd = Command::new(&ffmpeg);
+            let mut cmd = command(&ffmpeg);
             cmd.args([
                 "-v",
                 "error",
@@ -322,7 +323,7 @@ impl DerivativeCache {
                 .output()
         };
 
-        let mut output = run_transcode("h264_videotoolbox")?;
+        let mut output = run_transcode(crate::hardware_h264_encoder())?;
         if !output.status.success() {
             let _ = std::fs::remove_file(&tmp);
             output = run_transcode(crate::software_h264_encoder())?;
@@ -334,7 +335,7 @@ impl DerivativeCache {
             ));
         }
 
-        std::fs::rename(&tmp, &file)?;
+        crate::deliver(&tmp, &file)?;
         let _ = self.enforce_lru_budget();
         Ok(file)
     }
@@ -375,6 +376,7 @@ impl DerivativeCache {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::process::Command;
 
     #[test]
     fn concurrent_requests_never_rewrite_a_delivered_video() {
@@ -383,7 +385,7 @@ mod tests {
         let src = dir.join("in.mkv");
         let made = Command::new(resolve_ffmpeg_bin())
             .args(["-v", "error", "-y", "-f", "lavfi", "-i", "testsrc2=s=640x360:r=30:d=8"])
-            .args(["-c:v", "h264_videotoolbox", "-allow_sw", "1", "-b:v", "20M"])
+            .args(crate::h264_encoder_args(crate::software_h264_encoder(), "20M", &["-preset", "ultrafast"]))
             .arg(&src)
             .status()
             .is_ok_and(|s| s.success());

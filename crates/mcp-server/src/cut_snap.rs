@@ -61,7 +61,7 @@ fn save_envelope(path: &Path, db: &[f32]) {
         .parent()
         .map_or(Ok(()), std::fs::create_dir_all)
         .and_then(|_| std::fs::write(&tmp, bytes))
-        .and_then(|_| std::fs::rename(&tmp, path));
+        .and_then(|_| opencut_pal::replace_file(&tmp, path));
 }
 
 impl EnergyEnvelope {

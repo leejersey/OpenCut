@@ -65,8 +65,13 @@ pub struct SystemDiagnostics {
     pub gpu_error: Option<String>,
 }
 
+/// 要启动 ffmpeg、探测显卡，放到后台线程，不卡界面
 #[tauri::command]
-fn get_system_diagnostics() -> Result<SystemDiagnostics, String> {
+async fn get_system_diagnostics() -> Result<SystemDiagnostics, String> {
+    tokio::task::spawn_blocking(system_diagnostics).await.map_err(|e| e.to_string())?
+}
+
+fn system_diagnostics() -> Result<SystemDiagnostics, String> {
     let platform = current_platform();
     let codec = current_hw_codec();
     let paths = platform.app_paths().map_err(|e| e.to_string())?;
@@ -82,7 +87,7 @@ fn get_system_diagnostics() -> Result<SystemDiagnostics, String> {
         app_version: env!("CARGO_PKG_VERSION").to_string(),
         hardware,
         paths,
-        preferred_h264_encoder: codec.preferred_h264_encoder().to_string(),
+        preferred_h264_encoder: opencut_media_io::hardware_h264_encoder().to_string(),
         preferred_hevc_encoder: codec.preferred_hevc_encoder().to_string(),
         preferred_hwaccel_decoder: codec.preferred_hwaccel_decoder().to_string(),
         ffmpeg_version,
@@ -948,7 +953,7 @@ fn get_builtin_agent_settings(
     opencut_mcp_server::builtin_agent::settings_view(&state.mcp)
 }
 
-/// 保存内置 Agent 设置；api_key 为 null 表示不修改，空字符串表示删除（存于 macOS 钥匙串）
+/// 保存内置 Agent 设置；api_key 为 null 表示不修改，空字符串表示删除（存于 macOS 钥匙串 / Windows 凭据管理器）
 #[tauri::command]
 async fn save_builtin_agent_settings(
     state: State<'_, AppState>,
@@ -1070,7 +1075,16 @@ pub fn run() {
             }
         },
     );
-    tauri::Builder::default()
+    let builder = tauri::Builder::default();
+    // Windows 双击图标会再启动一份，两个窗口同时改一个工程；改为激活已打开的窗口（macOS 系统自己会处理）
+    #[cfg(windows)]
+    let builder = builder.plugin(tauri_plugin_single_instance::init(|app, _, _| {
+        for window in tauri::Manager::webview_windows(app).values() {
+            let _ = window.unminimize();
+            let _ = window.set_focus();
+        }
+    }));
+    builder
         .manage(AppState {
             store,
             cache,

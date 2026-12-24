@@ -1,6 +1,5 @@
 # Rust / Cargo / Tauri
 target/
-Cargo.lock
 **/*.rs.bk
 apps/desktop/src-tauri/target/
 apps/desktop/src-tauri/gen/

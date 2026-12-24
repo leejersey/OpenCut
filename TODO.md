@@ -220,7 +220,15 @@
 ## Epic F：专业 GPU 调色台、Windows 完整适配与商业级分发
 - [ ] **F1 · Rust GPU 专业调色台**：色轮（Lift/Gamma/Gain）、RGB/HSL 曲线、3D `.cube` LUT 管理与 GPU 实时示波器（Waveform / Vectorscope / 直方图）。
   - ✅ 逐片段 `.cube` LUT + 强度已完成；色轮 / 曲线 / 示波器待做
-- [ ] **F2 · Windows 平台完整适配**：补齐 `crates/pal/src/windows.rs`（DX12、`h264_nvenc`/`h264_mf`、WGC/WASAPI 采集、CUDA/DirectML 推理）与 Windows CI。
+- [ ] **F2 · Windows 平台完整适配**（代码已完成，等真机验证）
+  - [x] 平台层：内存探测、资源管理器定位、API Key 存凭据管理器、启动外部程序不弹黑窗、只允许开一个窗口、文件被占用时重试 / 导出另存
+  - [x] 编码：按显卡逐个试 NVENC / AMF / QSV / Media Foundation，失败用系统软件编码；GPU 合成打不开首选显卡时逐个尝试其余显卡
+  - [x] 语音识别随附 `whisper-cli`；人脸检测用系统 `FaceDetector`；`fix_repeats` 试接核对改用本平台的识别引擎
+  - [x] 界面：快捷键显示 Ctrl / Alt / Shift；HEVC 等 WebView2 放不了的素材自动转 H.264；段落拖动不再依赖网页拖放
+  - [x] 随附工具交叉编译、NSIS 安装包脚本、GitHub Actions（手动触发）
+  - [x] 模拟环境验证：Wine 下 Windows 测试程序逐项运行；Chromium 内核比对预览与导出画面
+  - [ ] **真机验证**：安装 / 卸载、NVENC / AMF / Media Foundation 实际编码、人脸检测、Codex / Antigravity 连接、预览播放流畅度、资源管理器定位
+  - [ ] Whisper 目前只用 CPU，长素材较慢：显卡加速（Vulkan / CUDA）待做；屏幕录制（WGC / WASAPI）归入 Epic E
 - [ ] **F3 · 自动更新与双平台签名公证**：接入 Tauri Updater 差分自动更新、Apple Notarization 与 Windows Authenticode 流水线。
 
 ## 扩展功能池（已评估，暂缓）
@@ -247,4 +255,4 @@
 - [ ] **资源中心 / 插件市场**：转场、特效、LUT、MG 模板的安装与分享（合并原 D1）
 
 ### 平台
-- [ ] **Windows / Linux 完整支持**（合并原 F2；人脸检测与钥匙串目前仅 macOS）
+- [ ] **Linux 支持**（人脸检测、机密保存、语音识别程序打包待做；Windows 见 F2）

@@ -121,44 +121,16 @@ fn keychain_service(provider: &str) -> String {
     format!("{KEYCHAIN_SERVICE_PREFIX}-{provider}")
 }
 
-/// 从 macOS 钥匙串读取 API Key（其他平台回退到环境变量）
+/// 读取已保存的 API Key（macOS 钥匙串 / Windows 凭据管理器），没有时回退到环境变量
 pub fn read_api_key(provider: &str) -> Option<String> {
-    if cfg!(target_os = "macos") {
-        let out = std::process::Command::new("security")
-            .args(["find-generic-password", "-a", "opencut", "-s", &keychain_service(provider), "-w"])
-            .output()
-            .ok()?;
-        if out.status.success() {
-            let key = String::from_utf8_lossy(&out.stdout).trim().to_string();
-            if !key.is_empty() {
-                return Some(key);
-            }
-        }
-    }
-    let env = if provider == "anthropic" { "ANTHROPIC_API_KEY" } else { "OPENAI_API_KEY" };
-    std::env::var(env).ok().filter(|k| !k.trim().is_empty())
+    opencut_pal::secrets::read(&keychain_service(provider)).or_else(|| {
+        let env = if provider == "anthropic" { "ANTHROPIC_API_KEY" } else { "OPENAI_API_KEY" };
+        std::env::var(env).ok().filter(|k| !k.trim().is_empty())
+    })
 }
 
 fn write_api_key(provider: &str, key: &str) -> Result<(), String> {
-    if !cfg!(target_os = "macos") {
-        return Err("当前平台暂不支持安全保存 API Key，请改用环境变量 ANTHROPIC_API_KEY / OPENAI_API_KEY".into());
-    }
-    let service = keychain_service(provider);
-    if key.is_empty() {
-        let _ = std::process::Command::new("security")
-            .args(["delete-generic-password", "-a", "opencut", "-s", &service])
-            .output();
-        return Ok(());
-    }
-    // -U 覆盖已有条目；-w 放在最后从参数读取（security 不支持从 stdin 读密码，进程存活时间极短）
-    let out = std::process::Command::new("security")
-        .args(["add-generic-password", "-U", "-a", "opencut", "-s", &service, "-l", "OpenCut AI API Key", "-w", key])
-        .output()
-        .map_err(|e| e.to_string())?;
-    if !out.status.success() {
-        return Err(format!("写入钥匙串失败: {}", String::from_utf8_lossy(&out.stderr).trim()));
-    }
-    Ok(())
+    opencut_pal::secrets::write(&keychain_service(provider), key).map_err(|e| e.to_string())
 }
 
 /// 用 curl 发 JSON POST；请求头（含 API Key）写入 0600 临时文件，运行中的 curl 进程号登记以便取消
@@ -184,7 +156,7 @@ fn post_json(
             writeln!(f, "{k}: {v}").map_err(|e| e.to_string())?;
         }
     }
-    let mut child = std::process::Command::new("curl")
+    let mut child = opencut_pal::command("curl")
         .args(["-sS", "--max-time", "600", "-X", "POST", url, "-H"])
         .arg(format!("@{}", header_path.display()))
         .args(["--data-binary", "@-", "-w", "\n%{http_code}"])

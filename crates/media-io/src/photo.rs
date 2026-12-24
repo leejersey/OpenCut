@@ -6,7 +6,7 @@
 use crate::{register_local_media, relink, resolve_ffmpeg_bin, MediaIoError, MediaIoResult};
 use opencut_core::MediaAsset;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use opencut_pal::command;
 
 pub fn is_heic(path: &Path) -> bool {
     path.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("heic") || e.eq_ignore_ascii_case("heif"))
@@ -44,13 +44,13 @@ fn convert_heic(path: &Path, dir: &Path) -> MediaIoResult<PathBuf> {
         let _ = std::fs::remove_file(&tmp);
         return Err(MediaIoError::Process(format!("无法转换照片「{}」，文件可能已损坏", path.display())));
     }
-    std::fs::rename(&tmp, &out)?;
+    crate::deliver(&tmp, &out)?;
     Ok(out)
 }
 
 /// 系统自带转换：同时把 iPhone 的广色域（Display P3）换算成 sRGB，颜色不会变淡
 fn run_sips(path: &Path, out: &Path) -> bool {
-    Command::new("/usr/bin/sips")
+    command("/usr/bin/sips")
         .args(["-s", "format", "jpeg", "-s", "formatOptions", "95"])
         .args(["--matchTo", "/System/Library/ColorSync/Profiles/sRGB Profile.icc"])
         .arg(path)
@@ -62,7 +62,7 @@ fn run_sips(path: &Path, out: &Path) -> bool {
 }
 
 fn run_ffmpeg(path: &Path, out: &Path) -> bool {
-    Command::new(resolve_ffmpeg_bin())
+    command(resolve_ffmpeg_bin())
         .args(["-v", "error", "-nostdin", "-y", "-i"])
         .arg(path)
         .args(["-frames:v", "1", "-update", "1", "-q:v", "2"])
@@ -75,6 +75,7 @@ fn run_ffmpeg(path: &Path, out: &Path) -> bool {
 #[cfg(all(test, target_os = "macos"))]
 mod tests {
     use super::*;
+    use std::process::Command;
     use crate::decode_frame_rgba;
 
     #[test]

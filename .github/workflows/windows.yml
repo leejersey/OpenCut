@@ -1,0 +1,56 @@
+# Windows 版：编译随附工具 → 全部测试 → 打包安装程序。只在手动触发或推送 v* 标签时运行
+name: Windows
+
+on:
+  workflow_dispatch:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+jobs:
+  tools:
+    name: ffmpeg 与 whisper-cli
+    runs-on: ubuntu-latest
+    container: debian:trixie-slim
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/cache@v4
+        with:
+          path: |
+            apps/desktop/src-tauri/binaries/*.exe
+            apps/desktop/src-tauri/binaries/licenses-windows
+          key: windows-tools-${{ hashFiles('scripts/build-tools-windows.sh') }}
+      - run: scripts/build-tools-windows.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-tools
+          path: apps/desktop/src-tauri/binaries
+          include-hidden-files: true
+          retention-days: 3
+
+  build:
+    name: 测试与打包
+    needs: tools
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: windows-tools
+          path: apps/desktop/src-tauri/binaries
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: npm ci
+      - run: choco install ffmpeg -y --no-progress
+      - run: ./scripts/release-windows.ps1
+        shell: pwsh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: OpenCut-Windows-安装包
+          path: target/release/bundle/nsis/*-setup.exe

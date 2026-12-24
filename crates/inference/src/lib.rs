@@ -38,6 +38,18 @@ pub fn local_asr_status() -> LocalAsrStatus {
     }
 }
 
+/// 用本平台的离线引擎转写（macOS: Apple SpeechAnalyzer；Windows / Linux: Whisper）
+pub fn transcribe_local(req: &LocalTranscribeRequest) -> InferenceResult<LocalTranscribeResponse> {
+    #[cfg(target_os = "macos")]
+    {
+        AppleSpeechRuntime::transcribe_blocking(req)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        WhisperAsrRuntime::transcribe_blocking(req)
+    }
+}
+
 use async_trait::async_trait;
 use opencut_pal::HardwareProfile;
 use serde::{Deserialize, Serialize};

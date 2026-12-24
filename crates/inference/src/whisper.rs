@@ -10,8 +10,9 @@ use async_trait::async_trait;
 use opencut_audio_engine::write_wav_i16;
 use opencut_media_io::extract_pcm_f32;
 use opencut_pal::current_platform;
+use opencut_pal::process::{find_executable, path_dirs};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use opencut_pal::command;
 
 pub struct WhisperAsrRuntime;
 
@@ -23,23 +24,12 @@ impl WhisperAsrRuntime {
                 return Some(p);
             }
         }
-        if let Ok(paths) = current_platform().app_paths() {
-            let local = paths.data_dir.join("bin").join("whisper-cli");
-            if local.exists() {
-                return Some(local);
-            }
-        }
-        for name in ["whisper-cli", "whisper-cpp", "main"] {
-            if let Ok(out) = Command::new("which").arg(name).output() {
-                if out.status.success() {
-                    let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
-                    if !s.is_empty() && name != "main" {
-                        return Some(PathBuf::from(s));
-                    }
-                }
-            }
-        }
-        None
+        // 用户自己装的（可能是显卡加速版）优先于随应用打包的
+        let user_dir = current_platform().app_paths().ok().map(|p| p.data_dir.join("bin"));
+        user_dir
+            .and_then(|dir| find_executable("whisper-cli", [dir]))
+            .or_else(|| opencut_media_io::bundled_binary("whisper-cli"))
+            .or_else(|| ["whisper-cli", "whisper-cpp"].iter().find_map(|name| find_executable(name, path_dirs())))
     }
 
     pub fn list_ggml_models(models_dir: &Path) -> Vec<PathBuf> {
@@ -96,7 +86,7 @@ impl WhisperAsrRuntime {
         let setup_hint = if ready {
             None
         } else if whisper_bin.is_none() {
-            Some("未检测到 whisper-cli，可运行 `node scripts/sync-whisper-cli.mjs` 一键构建 macOS Metal 版".into())
+            Some("缺少语音识别程序 whisper-cli，请重新安装应用".into())
         } else {
             Some("还没有语音识别模型：在下方一键下载（推荐 Large v3 Turbo 量化版 + Silero VAD）".into())
         };
@@ -163,36 +153,36 @@ impl WhisperAsrRuntime {
         std::fs::create_dir_all(&tmp_dir)
             .map_err(|e| InferenceError::Execution(e.to_string()))?;
         let wav_path = tmp_dir.join("input_16k.wav");
-        let out_prefix = tmp_dir.join("transcript");
         let json_path = tmp_dir.join("transcript.json");
 
         write_wav_i16(&wav_path, &pcm, 16_000, 1)
             .map_err(|e| InferenceError::Execution(format!("写入临时 WAV 失败: {e}")))?;
 
-        let lang = req
-            .language
-            .as_deref()
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or("auto");
+        // whisper 只认两位语言代码：zh_CN / zh-Hans → zh
+        let lang = req.language.as_deref().unwrap_or("").split(['-', '_']).next().unwrap_or("").trim().to_ascii_lowercase();
+        let lang = if lang.is_empty() { "auto".to_string() } else { lang };
+        let threads = std::thread::available_parallelism().map_or(4, |n| n.get()).min(8).to_string();
 
         let run_cli = |use_cpu_fallback: bool, use_vad: bool, suppress_nst: bool| -> std::io::Result<std::process::Output> {
-            let mut cmd = Command::new(&bin);
+            let mut cmd = command(&bin);
             cmd.args([
                 "-m",
                 &model_path.to_string_lossy(),
                 "-f",
-                &wav_path.to_string_lossy(),
+                "input_16k.wav",
                 "-t",
-                "8",
+                &threads,
                 "-l",
-                lang,
+                &lang,
                 "-ml",
                 "20",
                 "-sow",
                 "-ojf",
                 "-of",
-                &out_prefix.to_string_lossy(),
+                "transcript",
             ]);
+            // 输入输出用相对文件名：Windows 用户名含中文时，whisper-cli 打不开完整路径
+            cmd.current_dir(&tmp_dir);
             if suppress_nst {
                 cmd.arg("-sns");
             }
@@ -218,7 +208,7 @@ impl WhisperAsrRuntime {
             // 兼容旧版 CLI（不支持 --vad 或 -sns），逐级降级重试
             output = run_cli(false, false, false)
                 .map_err(|e| InferenceError::Execution(e.to_string()))?;
-            // 若 Metal GPU 初始化失败或异常退出，自动加 -ng 回退 CPU
+            // 若 GPU 初始化失败或异常退出，自动加 -ng 回退 CPU
             if !(output.status.success() && json_path.exists()) {
                 used_backend = "native-cpu-fallback".into();
                 output = run_cli(true, false, false)
@@ -295,5 +285,28 @@ impl ModelRuntime for WhisperAsrRuntime {
 
     async fn evict(&self) -> InferenceResult<()> {
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 真跑一次识别：装好 whisper-cli 与模型后，用 `OPENCUT_WHISPER_TEST_AUDIO` 指定一段中文录音
+    #[test]
+    fn transcribes_real_speech() {
+        let Ok(audio) = std::env::var("OPENCUT_WHISPER_TEST_AUDIO") else { return };
+        let got = WhisperAsrRuntime::transcribe_blocking(&LocalTranscribeRequest {
+            media_path: audio,
+            language: Some("zh_CN".into()),
+            model_path: None,
+            max_chars_per_cue: None,
+        })
+        .unwrap();
+        let text: String = got.segments.iter().map(|s| s.text.as_str()).collect();
+        println!("{} | {text}", got.used_backend);
+        assert!(text.contains("今天"), "{text}");
+        let words: Vec<_> = got.segments.iter().flat_map(|s| &s.words).collect();
+        assert!(words.len() > 5 && words.windows(2).all(|w| w[0].start_ms <= w[1].start_ms));
     }
 }

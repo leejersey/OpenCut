@@ -7,7 +7,8 @@
 use crate::{resolve_ffmpeg_bin, MediaIoError, MediaIoResult, RgbaFrame};
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use opencut_pal::command;
+use std::process::{Child, Stdio};
 use std::sync::mpsc::{sync_channel, Receiver};
 use std::sync::Arc;
 use std::thread::JoinHandle;
@@ -159,7 +160,7 @@ impl VideoStreamDecoder {
         let vf = format!("fps={}:start_time=0,{}", self.grid_fps, crate::color::rgba_fit_filter(&self.path, w, h)?);
         let file_url = format!("file:{}", self.path.display());
 
-        let mut cmd = Command::new(resolve_ffmpeg_bin());
+        let mut cmd = command(resolve_ffmpeg_bin());
         cmd.args(["-v", "error", "-nostdin"]);
         if start_sec > 0.0005 {
             cmd.args(["-noaccurate_seek", "-ss", &format!("{start_sec:.6}")]);

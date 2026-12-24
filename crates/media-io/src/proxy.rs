@@ -12,7 +12,8 @@ use std::collections::{HashMap, VecDeque};
 use std::hash::{Hash, Hasher};
 use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use opencut_pal::command;
+use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -100,11 +101,11 @@ impl ProxyStore {
         let hdr_lut = hdr_transfer(src).and_then(|k| ensure_hdr_lut(&self.dir, k).ok());
         let tmp = out.with_extension("tmp.mp4");
         let mut last_err = String::new();
-        for encoder in ["h264_videotoolbox", crate::software_h264_encoder()] {
+        for encoder in [crate::hardware_h264_encoder(), crate::software_h264_encoder()] {
             let _ = std::fs::remove_file(&tmp);
             match run_ffmpeg(src, &tmp, encoder, duration_us, hdr_lut.as_deref(), cancel, &mut progress) {
                 Ok(()) if tmp.is_file() => {
-                    std::fs::rename(&tmp, &out)?;
+                    crate::deliver(&tmp, &out)?;
                     progress(1.0);
                     let _ = self.enforce_budget(&out);
                     return Ok(out);
@@ -171,7 +172,7 @@ impl HdrTransfer {
 
 /// 读取视频流的传递函数，PQ（smpte2084）/ HLG（arib-std-b67）视为 HDR
 pub fn hdr_transfer(path: &Path) -> Option<HdrTransfer> {
-    let out = Command::new(crate::resolve_ffprobe_bin())
+    let out = command(crate::resolve_ffprobe_bin())
         .args(["-v", "error", "-select_streams", "v:0", "-show_entries", "stream=color_transfer", "-of", "csv=p=0"])
         .arg(path)
         .output()
@@ -247,7 +248,7 @@ pub fn ensure_hdr_lut(dir: &Path, kind: HdrTransfer) -> std::io::Result<PathBuf>
     // 多个解码会话可能同时生成：临时文件各用各的，最后原子改名
     let tmp = path.with_extension(format!("{}.tmp", uuid::Uuid::new_v4().simple()));
     std::fs::write(&tmp, out)?;
-    std::fs::rename(&tmp, &path)?;
+    crate::deliver(&tmp, &path)?;
     Ok(path)
 }
 
@@ -275,12 +276,13 @@ fn run_ffmpeg(
         None => format!("{dims},format=yuv420p"),
     };
     let gop = PROXY_GOP.to_string();
-    let mut cmd = Command::new(resolve_ffmpeg_bin());
+    let mut cmd = command(resolve_ffmpeg_bin());
     cmd.args(["-v", "error", "-nostdin", "-y", "-i"])
         .arg(src)
         .args(["-map", "0:v:0", "-an", "-sn", "-dn", "-fps_mode", "passthrough", "-vf", &scale])
         .args(crate::h264_encoder_args(encoder, "5M", &["-preset", "veryfast", "-tune", "fastdecode", "-crf", "23"]))
-        .args(["-g", &gop, "-bf", "0"]);
+        // 保留可变帧率素材每帧的准确时间；不指定时会取整到标称帧率，相邻两帧挤在一起
+        .args(["-g", &gop, "-bf", "0", "-enc_time_base", "1:90000"]);
     if hdr_lut.is_some() {
         cmd.args(["-color_primaries", "bt709", "-color_trc", "bt709", "-colorspace", "bt709"]);
     }
@@ -530,6 +532,7 @@ impl ProxyQueue {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::process::Command;
     use crate::resolve_ffprobe_bin;
 
     fn make_clip(dir: &Path, name: &str, size: &str, secs: u32) -> PathBuf {

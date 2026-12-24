@@ -17,7 +17,7 @@ use opencut_audio_engine::write_wav_i16;
 use opencut_media_io::extract_pcm_f32;
 use serde::Deserialize;
 use std::path::PathBuf;
-use std::process::Command;
+use opencut_pal::command;
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -68,7 +68,7 @@ impl AppleSpeechRuntime {
             };
         };
 
-        let out = Command::new(&bin).arg("status").output();
+        let out = command(&bin).arg("status").output();
         match out {
             Ok(res) if res.status.success() => {
                 if let Ok(parsed) = serde_json::from_slice::<HelperStatusJson>(&res.stdout) {
@@ -146,7 +146,7 @@ impl AppleSpeechRuntime {
             .unwrap_or("auto");
 
         // 2. 调用 Apple SpeechAnalyzer 原生助手在 ANE 上离线转写
-        let output = Command::new(&bin)
+        let output = command(&bin)
             .args(["transcribe", &wav_path.to_string_lossy(), lang])
             .output()
             .map_err(|e| {

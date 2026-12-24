@@ -21,6 +21,17 @@ function reportError(message: string) {
 window.addEventListener("error", (e) => reportError(`${e.message} @ ${e.filename}:${e.lineno}\n${e.error?.stack ?? ""}`));
 window.addEventListener("unhandledrejection", (e) => reportError(`未处理的 Promise 拒绝: ${String(e.reason?.stack ?? e.reason)}`));
 
+// Windows 的网页组件自带浏览器快捷键和右键菜单（刷新、打印、查找等），刷新会丢掉界面状态，统一关掉
+if (navigator.userAgent.includes("Windows")) {
+  window.addEventListener("keydown", (e) => {
+    const ctrl = e.ctrlKey && !e.altKey;
+    if (["F3", "F5", "F7"].includes(e.key) || (ctrl && ["f", "g", "h", "j", "p", "r", "u"].includes(e.key.toLowerCase()))) e.preventDefault();
+  });
+  window.addEventListener("contextmenu", (e) => {
+    if (!(e.target as Element).closest("input, textarea, [contenteditable]")) e.preventDefault();
+  });
+}
+
 class AppErrorBoundary extends Component<{ children: ReactNode }, ErrorBoundaryState> {
   state: ErrorBoundaryState = { error: null };
 

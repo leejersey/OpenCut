@@ -3,7 +3,7 @@
 use crate::{AppPaths, CaptureBackend, CaptureSourceInfo, HardwareProfile, HwCodecProvider, OsPlatform, PalError, PalResult};
 use async_trait::async_trait;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use crate::command;
 
 pub struct MacOsPlatform;
 pub struct MacOsHwCodec;
@@ -22,7 +22,7 @@ impl MacOsPlatform {
     fn detect_memory_bytes() -> u64 {
         #[cfg(target_os = "macos")]
         {
-            if let Ok(output) = Command::new("sysctl").args(["-n", "hw.memsize"]).output() {
+            if let Ok(output) = command("sysctl").args(["-n", "hw.memsize"]).output() {
                 if output.status.success() {
                     if let Ok(s) = String::from_utf8(output.stdout) {
                         if let Ok(val) = s.trim().parse::<u64>() {
@@ -60,13 +60,12 @@ impl OsPlatform for MacOsPlatform {
             cpu_cores,
             total_memory_bytes: Self::detect_memory_bytes(),
             preferred_gpu_backend: "metal".to_string(),
-            preferred_hw_encoder: "h264_videotoolbox".to_string(),
             preferred_inference_backend: "native-metal".to_string(),
         }
     }
 
     fn reveal_in_file_manager(&self, path: &Path) -> PalResult<()> {
-        let status = Command::new("open")
+        let status = command("open")
             .arg("-R")
             .arg(path)
             .status()?;
@@ -79,8 +78,8 @@ impl OsPlatform for MacOsPlatform {
 }
 
 impl HwCodecProvider for MacOsHwCodec {
-    fn preferred_h264_encoder(&self) -> &'static str {
-        "h264_videotoolbox"
+    fn h264_encoder_candidates(&self) -> &'static [&'static str] {
+        &["h264_videotoolbox"]
     }
 
     fn preferred_hevc_encoder(&self) -> &'static str {

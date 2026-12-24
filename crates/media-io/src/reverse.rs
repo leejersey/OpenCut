@@ -5,6 +5,7 @@
 
 use crate::{probe_media_file, resolve_ffmpeg_bin, MediaIoError, MediaIoResult};
 use std::path::{Path, PathBuf};
+use opencut_pal::command;
 use std::process::Command;
 
 fn run(cmd: &mut Command) -> MediaIoResult<()> {
@@ -19,7 +20,7 @@ fn run(cmd: &mut Command) -> MediaIoResult<()> {
 /// 倒放文件的帧率：固定帧率素材保持原样；可变帧率的平均值会偏低（静止段没有帧），至少取 30
 fn steady_fps(src: &Path, average: Option<f64>) -> f64 {
     let average = average.unwrap_or(30.0);
-    let nominal = Command::new(crate::resolve_ffprobe_bin())
+    let nominal = command(crate::resolve_ffprobe_bin())
         .args(["-v", "error", "-select_streams", "v:0", "-show_entries", "stream=r_frame_rate", "-of", "default=nw=1:nk=1"])
         .arg(src)
         .output()
@@ -66,7 +67,7 @@ pub fn reverse_segment(
         let frames = (cd * fps).round().max(1.0) as u64;
         let video_filter = format!("fps={fps}:start_time=0,trim=end_frame={frames},reverse,format=yuv420p");
         let encode = |codec: &[String]| {
-            let mut cmd = Command::new(&ffmpeg);
+            let mut cmd = command(&ffmpeg);
             cmd.args(["-v", "error", "-nostdin", "-y", "-noaccurate_seek", "-ss", &format!("{cs:.6}"), "-i"]).arg(src);
             if probe.has_audio {
                 cmd.args(["-ss", &format!("{cs:.6}"), "-t", &format!("{cd:.6}"), "-i"]).arg(src);
@@ -77,24 +78,24 @@ pub fn reverse_segment(
             }
             run(cmd.arg(&part))
         };
-        let hardware = ["-c:v", "h264_videotoolbox", "-b:v", "20M", "-allow_sw", "1"].map(String::from);
+        let mut hardware = crate::h264_encoder_args(crate::hardware_h264_encoder(), "20M", &["-preset", "veryfast", "-crf", "18"]);
+        if cfg!(target_os = "macos") {
+            hardware.extend(["-allow_sw", "1"].map(String::from));
+        }
         if encode(&hardware).is_err() {
             // 硬件编码失败时回退软件编码
-            let software: Vec<String> = crate::h264_encoder_args(crate::software_h264_encoder(), "20M", &["-preset", "veryfast", "-crf", "18"])
-                .into_iter().map(|a| a.to_string()).collect();
+            let software = crate::h264_encoder_args(crate::software_h264_encoder(), "20M", &["-preset", "veryfast", "-crf", "18"]);
             encode(&software)?;
         }
         parts.push(part);
         progress(parts.len() as f32 / n as f32 * 0.95);
     }
     let list = work.join("list.txt");
-    let body: String = parts
-        .iter()
-        .map(|p| format!("file '{}'\n", p.to_string_lossy().replace('\'', "'\\''")))
-        .collect();
+    // 只写文件名（相对清单所在目录），避开路径里的引号、盘符等特殊字符
+    let body: String = parts.iter().filter_map(|p| Some(format!("file '{}'\n", p.file_name()?.to_str()?))).collect();
     std::fs::write(&list, body)?;
     let tmp = out.with_extension("tmp.mp4");
-    let mut cmd = Command::new(&ffmpeg);
+    let mut cmd = command(&ffmpeg);
     cmd.args(["-v", "error", "-nostdin", "-y", "-f", "concat", "-safe", "0", "-i"])
         .arg(&list)
         .args(["-c:v", "copy"]);
@@ -105,7 +106,7 @@ pub fn reverse_segment(
     let result = run(&mut cmd);
     let _ = std::fs::remove_dir_all(&work);
     result?;
-    std::fs::rename(&tmp, out)?;
+    crate::deliver(&tmp, out)?;
     progress(1.0);
     Ok(())
 }

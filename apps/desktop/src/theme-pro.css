@@ -1342,7 +1342,7 @@ input[type="range"]:hover::-webkit-slider-thumb {
 .ruler-tick {
   border-left: 1px solid rgba(255, 255, 255, 0.12);
   font-size: 10px;
-  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
   color: var(--text-2);
 }
 .track-lane {

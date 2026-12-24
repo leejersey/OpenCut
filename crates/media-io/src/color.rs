@@ -8,7 +8,7 @@ use crate::proxy::{ensure_hdr_lut, HdrTransfer};
 use crate::MediaIoResult;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use opencut_pal::command;
 use std::sync::{Mutex, OnceLock};
 use std::time::SystemTime;
 
@@ -37,7 +37,7 @@ pub fn source_color(path: &Path) -> SourceColor {
 }
 
 fn probe_color(path: &Path) -> Option<SourceColor> {
-    let out = Command::new(crate::resolve_ffprobe_bin())
+    let out = command(crate::resolve_ffprobe_bin())
         .args(["-v", "error", "-select_streams", "v:0", "-show_entries"])
         .args(["stream=width,height,pix_fmt,color_space,color_transfer", "-of", "default=nw=1"])
         .arg(path)

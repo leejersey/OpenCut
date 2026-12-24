@@ -215,7 +215,6 @@ export interface HardwareProfile {
   cpuCores: number;
   totalMemoryBytes: number;
   preferredGpuBackend: string;
-  preferredHwEncoder: string;
   preferredInferenceBackend: string;
 }
 

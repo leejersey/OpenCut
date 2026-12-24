@@ -18,3 +18,7 @@ serde_json.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 uuid.workspace = true
+
+# 校验下载的语音模型（macOS 用系统语音识别，不下载模型）
+[target.'cfg(not(target_os = "macos"))'.dependencies]
+sha2 = "0.11"

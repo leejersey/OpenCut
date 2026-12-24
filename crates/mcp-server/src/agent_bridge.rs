@@ -75,11 +75,11 @@ fn home_dir() -> PathBuf {
 
 /// 扫描 PATH 与 macOS/Linux 常见用户级安装目录（解决 GUI App 缺失 nvm/homebrew/local PATH 的问题）
 pub fn resolve_cli_binary(bin_name: &str) -> Option<PathBuf> {
-    let mut search_dirs: Vec<PathBuf> = Vec::new();
-    if let Ok(path_var) = std::env::var("PATH") {
-        search_dirs.extend(std::env::split_paths(&path_var));
-    }
+    let mut search_dirs = opencut_pal::process::path_dirs();
     let home = home_dir();
+    // npm / pnpm 在 Windows 上的全局安装目录
+    search_dirs.extend(dirs::config_dir().filter(|_| cfg!(windows)).map(|d| d.join("npm")));
+    search_dirs.extend(dirs::data_local_dir().filter(|_| cfg!(windows)).map(|d| d.join("pnpm")));
     search_dirs.extend([
         home.join(".local/bin"),
         PathBuf::from("/opt/homebrew/bin"),
@@ -106,22 +106,7 @@ pub fn resolve_cli_binary(bin_name: &str) -> Option<PathBuf> {
         }
     }
 
-    for dir in search_dirs {
-        let candidate = dir.join(bin_name);
-        if candidate.is_file() {
-            return Some(candidate);
-        }
-        #[cfg(target_os = "windows")]
-        {
-            for ext in ["exe", "cmd", "bat"] {
-                let win_cand = dir.join(format!("{bin_name}.{ext}"));
-                if win_cand.is_file() {
-                    return Some(win_cand);
-                }
-            }
-        }
-    }
-    None
+    opencut_pal::process::find_executable(bin_name, search_dirs)
 }
 
 /// 构造包含二进制所在目录与常见工具链路径的子进程 PATH，避免 `#!/usr/bin/env node` 找不到 node
@@ -204,7 +189,7 @@ pub fn upsert_json_mcp_config(
     let serialized = serde_json::to_string_pretty(&root).unwrap_or_else(|_| "{}".to_string());
     let tmp = target.with_extension("json.opencut.tmp");
     std::fs::write(&tmp, format!("{serialized}\n"))?;
-    std::fs::rename(&tmp, &target)?;
+    opencut_pal::replace_file(&tmp, &target)?;
     Ok(target)
 }
 
@@ -249,7 +234,7 @@ pub fn upsert_codex_toml_mcp(
 
     let tmp = target.with_extension("toml.opencut.tmp");
     std::fs::write(&tmp, next_content)?;
-    std::fs::rename(&tmp, &target)?;
+    opencut_pal::replace_file(&tmp, &target)?;
     Ok(target)
 }
 
@@ -565,7 +550,7 @@ async fn load_agy_models_dynamic(
     }
 
     if let Some(bin) = agy_bin {
-        let mut cmd = Command::new(bin);
+        let mut cmd = Command::from(opencut_pal::cli_command(bin));
         cmd.env("PATH", build_augmented_path(bin)).arg("models");
         if let Ok(Ok(out)) =
             tokio::time::timeout(std::time::Duration::from_secs(12), cmd.output()).await
@@ -704,7 +689,7 @@ pub fn auto_connect_agent(state: &McpServerState, agent_id: &str) -> Result<Auto
             // 优先调用官方 `agy mcp add --type http` 确保 100% 对齐最新版 agy 配置 Schema
             if let Some(bin) = resolve_cli_binary("agy") {
                 let auth_header = format!("Authorization: Bearer {}", info.token);
-                let out = std::process::Command::new(&bin)
+                let out = opencut_pal::cli_command(&bin)
                     .env("PATH", build_augmented_path(&bin))
                     .args([
                         "mcp",
@@ -848,18 +833,7 @@ pub fn cancel_running_agent(running_pid: &std::sync::Arc<std::sync::Mutex<Option
     let Some(pid) = pid_opt else {
         return true;
     };
-    #[cfg(unix)]
-    {
-        let _ = std::process::Command::new("kill")
-            .args(["-TERM", &pid.to_string()])
-            .status();
-    }
-    #[cfg(target_os = "windows")]
-    {
-        let _ = std::process::Command::new("taskkill")
-            .args(["/PID", &pid.to_string(), "/F"])
-            .status();
-    }
+    opencut_pal::process::terminate(pid);
     true
 }
 
@@ -1016,7 +990,7 @@ pub async fn run_external_agent_turn_with_progress(
 }
 
 async fn agy_supports_settings(bin: &Path) -> bool {
-    let out = Command::new(bin).env("PATH", build_augmented_path(bin)).arg("--help").output().await;
+    let out = Command::from(opencut_pal::cli_command(bin)).env("PATH", build_augmented_path(bin)).arg("--help").output().await;
     out.is_ok_and(|o| [o.stdout, o.stderr].iter().any(|b| String::from_utf8_lossy(b).contains("--settings")))
 }
 
@@ -1094,7 +1068,7 @@ async fn run_external_agent_turn_inner(
                 })
                 .unwrap_or_else(|| req.model.clone());
 
-            let mut cmd = Command::new(&bin);
+            let mut cmd = Command::from(opencut_pal::cli_command(&bin));
             cmd.current_dir(&workdir)
                 .env("PATH", build_augmented_path(&bin))
                 .args(["-p", &full_prompt, "--model", &resolved_slug, "--output-format", "text"]);
@@ -1134,7 +1108,7 @@ async fn run_external_agent_turn_inner(
                 "opencut_codex_reply_{}.txt",
                 uuid::Uuid::new_v4().simple()
             ));
-            let mut cmd = Command::new(&bin);
+            let mut cmd = Command::from(opencut_pal::cli_command(&bin));
             cmd.current_dir(&workdir)
                 .env("PATH", build_augmented_path(&bin))
                 .args([

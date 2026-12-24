@@ -14,7 +14,7 @@ use opencut_media_io::{detect_audio_silences, probe_media_file, resolve_ffmpeg_b
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use opencut_pal::command;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
@@ -302,7 +302,7 @@ pub fn cloud_asr_json_has_timestamps(raw_json: &str) -> bool {
 /// 将单次顺序解码得到的 16kHz mono PCM16 WAV 落盘（杜绝 MP4 `-ss` 跳关键帧引起的时间戳偏移）
 fn extract_full_wav_16k(media_path: &Path, out_wav: &Path) -> InferenceResult<()> {
     let file_url = format!("file:{}", media_path.display());
-    let output = Command::new(resolve_ffmpeg_bin())
+    let output = command(resolve_ffmpeg_bin())
         .args([
             "-v",
             "error",
@@ -343,7 +343,7 @@ fn slice_wav_to_mp3(
     duration_sec: Option<f64>,
 ) -> InferenceResult<()> {
     let file_url = format!("file:{}", wav_path.display());
-    let mut cmd = Command::new(resolve_ffmpeg_bin());
+    let mut cmd = command(resolve_ffmpeg_bin());
     cmd.args(["-v", "error", "-nostdin"]);
     if start_sec > 0.001 {
         cmd.args(["-ss", &format!("{start_sec:.3}")]);
@@ -386,7 +386,7 @@ fn call_cloud_asr_endpoint(
     effective_lang: Option<&str>,
     audio_file: &Path,
 ) -> InferenceResult<String> {
-    let mut curl = Command::new("curl");
+    let mut curl = command("curl");
     curl.args([
         "-sS",
         "--max-time",
@@ -747,12 +747,7 @@ pub fn transcribe_with_settings(
         if local_req.language.is_none() && !settings.language.trim().is_empty() {
             local_req.language = Some(settings.language.clone());
         }
-        #[cfg(target_os = "macos")]
-        let local_res = crate::apple_speech::AppleSpeechRuntime::transcribe_blocking(&local_req);
-        #[cfg(not(target_os = "macos"))]
-        let local_res = crate::whisper::WhisperAsrRuntime::transcribe_blocking(&local_req);
-
-        local_res.map_err(|err| match err {
+        crate::transcribe_local(&local_req).map_err(|err| match err {
             InferenceError::Unavailable(msg) => InferenceError::Unavailable(format!(
                 "{msg}。你也可以在顶部「⚙ 设置 → ASR 语音转写」中切换到云端 ASR（如硅基流动 / Groq / OpenAI），填入 API Key 立即使用。"
             )),

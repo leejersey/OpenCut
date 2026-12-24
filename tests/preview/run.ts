@@ -4,6 +4,7 @@
  *
  *   npm run test:preview                      内置测试工程
  *   npm run test:preview -- --doc 工程.json   指定工程（只看前 --sec 秒，默认 40）
+ *   --chromium                                用本机 Chrome 代替系统 WebKit（Windows 版界面用的是 Chromium 内核）
  *   --keep                                    保留全部截图
  */
 import { spawn } from "node:child_process";
@@ -29,6 +30,7 @@ const argv = process.argv.slice(2);
 const opt = (name: string) => (argv.includes(name) ? argv[argv.indexOf(name) + 1] : undefined);
 const docPath = opt("--doc");
 const maxSec = Number(opt("--sec") ?? 40);
+const chromium = argv.includes("--chromium");
 
 interface Shot {
   snap: string;
@@ -133,7 +135,7 @@ async function main() {
       `--outfile=${join(web, "page.js")}`,
     ])),
     step("后端", run("cargo", ["build", "-q", "-p", "opencut-desktop", "--example", "preview_server", "--offline"])),
-    newer(hostSrc, hostBin) ? step("截图窗口", run("swiftc", ["-O", hostSrc, "-o", hostBin])) : null,
+    !chromium && newer(hostSrc, hostBin) ? step("截图窗口", run("swiftc", ["-O", hostSrc, "-o", hostBin])) : null,
   ]);
   writeFileSync(join(web, "page.html"), readFileSync(join(ROOT, "tests/preview/page.html")));
   mkdirSync(join(web, "engine"), { recursive: true });
@@ -217,7 +219,8 @@ async function main() {
       mkdirSync(dir, { recursive: true });
       writeFileSync(join(web, `plan_${pass.name}.json`), JSON.stringify({ doc, editProxyMap: pass.proxies, seeks, plays: argv.includes("--no-play") ? [] : opt("--play") ? opt("--play")!.split(",").map((r) => r.split("-").map(Number)) : [[0, end - 2]], late: argv.includes("--late"), trace: argv.includes("--trace") }));
       const t0 = Date.now();
-      const host = spawn(hostBin, [`http://127.0.0.1:${port}/web/page.html?plan=${encodeURIComponent(`plan_${pass.name}.json`)}`, dir], { stdio: ["ignore", "pipe", "inherit"] });
+      const [bin, ...pre] = chromium ? [process.execPath, "--disable-warning=MODULE_TYPELESS_PACKAGE_JSON", join(ROOT, "tests/preview/host-chromium.ts")] : [hostBin];
+      const host = spawn(bin, [...pre, `http://127.0.0.1:${port}/web/page.html?plan=${encodeURIComponent(`plan_${pass.name}.json`)}`, dir], { stdio: ["ignore", "pipe", "inherit"] });
       const guard = setTimeout(() => host.kill(), 180_000);
       const got: Shot[] = [];
       const errors: string[] = [];

@@ -2633,7 +2633,7 @@ export function App() {
                           </label>
                         </div>
                         <label className="field-row">
-                          <span>优先启用硬件编码（macOS VideoToolbox，失败自动改用软件编码）</span>
+                          <span>优先启用硬件编码（失败自动改用软件编码）</span>
                           <input
                             type="checkbox"
                             checked={exportSettings.useHw}
@@ -2844,7 +2844,7 @@ export function App() {
                             <dt>whisper-cli 状态</dt>
                             <dd className="mono">
                               {asrStatus?.whisperBin ??
-                                "未安装（可运行 node scripts/sync-whisper-cli.mjs 构建）"}
+                                "未找到"}
                             </dd>
                             <dt>模型目录</dt>
                             <dd className="mono">{asrStatus?.modelsDir ?? "~/.opencut/models"}</dd>
@@ -2870,7 +2870,7 @@ export function App() {
                               >
                                 {asrStatus.availableModels.map((m) => (
                                   <option key={m} value={m}>
-                                    {m.split("/").pop()}
+                                    {m.split(/[\\/]/).pop()}
                                   </option>
                                 ))}
                               </select>

@@ -721,7 +721,7 @@ export function InspectorPanel({
               <button
                 className="btn-xs caption-face-btn"
                 onClick={onAutoPlaceCaptions}
-                title="抽样渲染最终画面并用 macOS Vision 检测人脸，把字幕移到不压脸的统一高度（可 ⌘Z 撤回）"
+                title="抽样渲染最终画面并检测人脸，把字幕移到不压脸的统一高度（可 ⌘Z 撤回）"
               >
                 🙂 自动避开人脸
               </button>

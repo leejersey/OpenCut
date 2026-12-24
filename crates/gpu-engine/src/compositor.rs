@@ -245,31 +245,10 @@ struct GpuResourcePool {
     layer_uniforms: Vec<wgpu::Buffer>,
 }
 
-impl GpuCompositor {
-    pub fn new() -> GpuResult<Self> {
-        let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
-            backends: wgpu::Backends::PRIMARY,
-            ..Default::default()
-        });
-
-        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-            power_preference: wgpu::PowerPreference::HighPerformance,
-            compatible_surface: None,
-            force_fallback_adapter: false,
-        }))
-        .ok_or(GpuEngineError::NoAdapter)?;
-
-        let info = adapter.get_info();
-        let limits = adapter.limits();
-        let adapter_summary = GpuAdapterSummary {
-            name: info.name,
-            backend: format!("{:?}", info.backend),
-            device_type: format!("{:?}", info.device_type),
-            vendor_id: info.vendor,
-            max_texture_dimension_2d: limits.max_texture_dimension_2d,
-        };
-
-        let (device, queue) = pollster::block_on(adapter.request_device(
+/// 打开显卡。优先用系统推荐的高性能显卡；打不开时（Windows 上的旧驱动、双显卡、远程桌面）逐个尝试其余显卡与接口，最后才用软件渲染
+fn open_device(instance: &wgpu::Instance) -> GpuResult<(wgpu::Adapter, wgpu::Device, wgpu::Queue)> {
+    let open = |adapter: wgpu::Adapter| {
+        pollster::block_on(adapter.request_device(
             &wgpu::DeviceDescriptor {
                 label: Some("opencut-gpu-compositor"),
                 required_features: wgpu::Features::empty(),
@@ -278,7 +257,47 @@ impl GpuCompositor {
             },
             None,
         ))
-        .map_err(|e| GpuEngineError::DeviceRequest(e.to_string()))?;
+        .map(|(device, queue)| (adapter, device, queue))
+        .map_err(|e| GpuEngineError::DeviceRequest(e.to_string()))
+    };
+    let preferred = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+        power_preference: wgpu::PowerPreference::HighPerformance,
+        compatible_surface: None,
+        force_fallback_adapter: false,
+    }))
+    .ok_or(GpuEngineError::NoAdapter)?;
+    let tried = preferred.get_info();
+    let first_error = match open(preferred) {
+        Ok(opened) => return Ok(opened),
+        Err(e) => e,
+    };
+    let mut others = instance.enumerate_adapters(wgpu::Backends::PRIMARY);
+    others.retain(|a| a.get_info() != tried);
+    others.sort_by_key(|a| match a.get_info().device_type {
+        wgpu::DeviceType::DiscreteGpu => 0,
+        wgpu::DeviceType::IntegratedGpu => 1,
+        wgpu::DeviceType::VirtualGpu | wgpu::DeviceType::Other => 2,
+        wgpu::DeviceType::Cpu => 3,
+    });
+    others.into_iter().find_map(|a| open(a).ok()).ok_or(first_error)
+}
+
+impl GpuCompositor {
+    pub fn new() -> GpuResult<Self> {
+        let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
+            backends: wgpu::Backends::PRIMARY,
+            ..Default::default()
+        });
+
+        let (adapter, device, queue) = open_device(&instance)?;
+        let info = adapter.get_info();
+        let adapter_summary = GpuAdapterSummary {
+            name: info.name,
+            backend: format!("{:?}", info.backend),
+            device_type: format!("{:?}", info.device_type),
+            vendor_id: info.vendor,
+            max_texture_dimension_2d: adapter.limits().max_texture_dimension_2d,
+        };
 
         let linear_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("opencut-linear-sampler"),

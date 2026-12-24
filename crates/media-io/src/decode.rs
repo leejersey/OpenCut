@@ -4,6 +4,7 @@ use crate::{probe_media_file, resolve_ffmpeg_bin, MediaIoError, MediaIoResult};
 use serde::{Deserialize, Serialize};
 use std::io::Cursor;
 use std::path::Path;
+use opencut_pal::command;
 use std::process::Command;
 
 #[derive(Debug, Clone)]
@@ -41,7 +42,7 @@ pub fn decode_frame_rgba(
     let mut vf = crate::color::rgba_fit_filter(path, w, h)?;
     let file_url = format!("file:{}", path.display());
 
-    let mut cmd = Command::new(resolve_ffmpeg_bin());
+    let mut cmd = command(resolve_ffmpeg_bin());
     cmd.args(["-v", "error", "-nostdin"]);
     if clamped_time > 0.001 {
         // 取此刻正显示着的画面，而不是此刻之后的第一帧（可变帧率素材可能差好几秒）
@@ -92,7 +93,7 @@ pub fn decode_frame_rgba(
 /// 单声道按左右同时播放计算（与混音时的实际音量一致）
 pub fn measure_integrated_loudness(path: &Path) -> MediaIoResult<f64> {
     let file_url = format!("file:{}", path.display());
-    let output = Command::new(resolve_ffmpeg_bin())
+    let output = command(resolve_ffmpeg_bin())
         .args([
             "-hide_banner", "-nostats", "-nostdin", "-protocol_whitelist", "file", "-i", &file_url,
             "-map", "0:a:0", "-af", "ebur128=framelog=quiet:dualmono=true", "-f", "null", "-",
@@ -187,7 +188,7 @@ pub fn is_mono_audio(path: &Path) -> bool {
     if let Some(v) = cache.lock().unwrap_or_else(|e| e.into_inner()).get(&key) {
         return *v;
     }
-    let out = Command::new(crate::resolve_ffprobe_bin())
+    let out = command(crate::resolve_ffprobe_bin())
         .args(["-v", "error", "-select_streams", "a:0", "-show_entries", "stream=channels", "-of", "default=nw=1:nk=1"])
         .arg(path)
         .output();
@@ -209,7 +210,7 @@ fn pcm_range_command(path: &Path, sample_rate: u32, channels: u16, start_sec: f6
     let from = ((start_sec - seek) * sample_rate as f64).round() as u64;
     let base = if channels == 2 { stereo_audio_filter(path, sample_rate) } else { aligned_audio_filter(sample_rate) };
     let mut filter = format!("{base},atrim=start_sample={from}");
-    let mut cmd = Command::new(resolve_ffmpeg_bin());
+    let mut cmd = command(resolve_ffmpeg_bin());
     cmd.args(["-v", "error", "-nostdin", "-y"]);
     if seek > 0.0 {
         cmd.args(["-ss", &format!("{seek:.6}")]);
@@ -290,7 +291,7 @@ pub fn compute_waveform_peaks(path: &Path, buckets: usize) -> MediaIoResult<Vec<
     };
     let samples_per_bucket = (duration * RATE / buckets as f64).max(1.0);
     let file_url = format!("file:{}", path.display());
-    let mut child = Command::new(resolve_ffmpeg_bin())
+    let mut child = command(resolve_ffmpeg_bin())
         .args(["-v", "error", "-nostdin", "-protocol_whitelist", "file", "-i", &file_url])
         .args(["-vn", "-af", &aligned_audio_filter(8_000), "-acodec", "pcm_f32le", "-ar", "8000", "-ac", "1", "-f", "f32le", "pipe:1"])
         .stdin(std::process::Stdio::null())
@@ -499,7 +500,7 @@ pub fn detect_audio_silences(
 
     let file_url = format!("file:{}", path.display());
     let af = format!("aresample=async=1:first_pts=0,silencedetect=noise={clamped_db:.1}dB:d={clamped_dur:.3}");
-    let output = Command::new(resolve_ffmpeg_bin())
+    let output = command(resolve_ffmpeg_bin())
         .args([
             "-v",
             "info",

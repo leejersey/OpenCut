@@ -25,7 +25,7 @@ pub use decode::{
 use opencut_core::{MediaAsset, MediaKind};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use opencut_pal::command;
 use thiserror::Error;
 
 #[derive(Debug, Error)]
@@ -84,21 +84,25 @@ pub fn resolve_media_binary(name: &str, env_var: &str) -> PathBuf {
             return p;
         }
     }
-    let bundled = std::env::current_exe().ok().and_then(|exe| Some(exe.parent()?.join(name)));
-    if let Some(p) = bundled.filter(|p| p.is_file()) {
-        return p;
+    let common: &[&str] = if cfg!(windows) { &[] } else { &["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin"] };
+    bundled_binary(name)
+        .or_else(|| opencut_pal::process::find_executable(name, common.iter().map(PathBuf::from)))
+        .unwrap_or_else(|| PathBuf::from(name))
+}
+
+/// 随应用打包、与主程序放在一起的可执行文件
+pub fn bundled_binary(name: &str) -> Option<PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    opencut_pal::process::find_executable(name, [exe.parent()?.to_path_buf()])
+}
+
+/// 交付生成好的缓存文件。同一份内容可能被同时生成，别处已交付并正在使用时（Windows 不能覆盖）直接用已有的
+pub(crate) fn deliver(tmp: &Path, file: &Path) -> std::io::Result<()> {
+    match std::fs::rename(tmp, file) {
+        Err(_) if file.is_file() => std::fs::remove_file(tmp).or(Ok(())),
+        Err(_) => opencut_pal::replace_file(tmp, file),
+        ok => ok,
     }
-    let candidates = [
-        PathBuf::from(format!("/opt/homebrew/bin/{name}")),
-        PathBuf::from(format!("/usr/local/bin/{name}")),
-        PathBuf::from(format!("/usr/bin/{name}")),
-    ];
-    for c in candidates {
-        if c.is_file() {
-            return c;
-        }
-    }
-    PathBuf::from(name)
 }
 
 /// 定位原生小助手：环境变量指定 → 与主程序同目录（打包后在 `OpenCut.app/Contents/MacOS/`）
@@ -121,19 +125,45 @@ pub fn resolve_ffprobe_bin() -> PathBuf {
 /// 苹果自带的 H.264 软件编码器（不受硬件编码器的尺寸和并发限制）
 const APPLE_SOFTWARE_H264: &str = "h264_videotoolbox_sw";
 
-/// 硬件编码不可用时的 H.264 软件编码器：有 x264 就用 x264；随应用打包的 ffmpeg 不含 x264，用苹果自带的
+/// Windows 自带的 H.264 软件编码器；`h264_mf` 本身表示交给显卡
+const WINDOWS_SOFTWARE_H264: &str = "h264_mf_sw";
+
+/// 本机可用的 H.264 硬件编码器。Windows 上取决于显卡和驱动，首次使用时逐个试编码几帧再选定；
+/// 都不可用时返回软件编码器
+pub fn hardware_h264_encoder() -> &'static str {
+    static CHOSEN: std::sync::OnceLock<&'static str> = std::sync::OnceLock::new();
+    CHOSEN.get_or_init(|| match opencut_pal::current_hw_codec().h264_encoder_candidates() {
+        [only] => only,
+        many => many.iter().copied().find(|e| encoder_works(e)).unwrap_or_else(software_h264_encoder),
+    })
+}
+
+fn encoder_works(encoder: &str) -> bool {
+    command(resolve_ffmpeg_bin())
+        .args(["-v", "error", "-nostdin", "-f", "lavfi", "-i", "color=c=gray:s=640x360:r=30:d=0.2", "-pix_fmt", "yuv420p"])
+        .args(h264_encoder_args(encoder, "2M", &[]))
+        .args(["-f", "null", "-"])
+        .output()
+        .is_ok_and(|o| o.status.success())
+}
+
+/// 硬件编码不可用时的 H.264 软件编码器：有 x264 就用 x264；随应用打包的 ffmpeg 不含 x264，用系统自带的
 pub fn software_h264_encoder() -> &'static str {
     static HAS_X264: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let has_x264 = *HAS_X264.get_or_init(|| {
-        Command::new(resolve_ffmpeg_bin())
+        command(resolve_ffmpeg_bin())
             .args(["-v", "error", "-hide_banner", "-encoders"])
             .output()
             .is_ok_and(|o| String::from_utf8_lossy(&o.stdout).contains(" libx264 "))
     });
-    if has_x264 || !cfg!(target_os = "macos") {
+    if has_x264 {
         "libx264"
-    } else {
+    } else if cfg!(target_os = "macos") {
         APPLE_SOFTWARE_H264
+    } else if cfg!(windows) {
+        WINDOWS_SOFTWARE_H264
+    } else {
+        "libx264"
     }
 }
 
@@ -146,6 +176,10 @@ pub fn h264_encoder_args(encoder: &str, bitrate: &str, x264_args: &[&str]) -> Ve
             args.extend(x264_args);
         }
         APPLE_SOFTWARE_H264 => args.extend(["h264_videotoolbox", "-allow_sw", "1", "-require_sw", "1", "-b:v", bitrate]),
+        WINDOWS_SOFTWARE_H264 => args.extend(["h264_mf", "-hw_encoding", "0", "-b:v", bitrate]),
+        "h264_mf" => args.extend([encoder, "-hw_encoding", "1", "-b:v", bitrate]),
+        // QSV 只收 nv12（后写的 -pix_fmt 覆盖前面的）
+        "h264_qsv" => args.extend([encoder, "-pix_fmt", "nv12", "-b:v", bitrate]),
         _ => args.extend([encoder, "-b:v", bitrate]),
     }
     args.into_iter().map(String::from).collect()
@@ -153,7 +187,7 @@ pub fn h264_encoder_args(encoder: &str, bitrate: &str, x264_args: &[&str]) -> Ve
 
 /// 检查本机 ffmpeg 可用性与版本首行
 pub fn detect_ffmpeg_version() -> MediaIoResult<String> {
-    let output = Command::new(resolve_ffmpeg_bin()).arg("-version").output()?;
+    let output = command(resolve_ffmpeg_bin()).arg("-version").output()?;
     if !output.status.success() {
         return Err(MediaIoError::Process("ffmpeg 返回非零退出码".into()));
     }
@@ -163,7 +197,7 @@ pub fn detect_ffmpeg_version() -> MediaIoResult<String> {
 
 /// 第一帧画面在文件时间轴上的时间（秒）；没有画面或读不到时为 0
 pub fn video_first_frame_sec(path: &Path) -> MediaIoResult<f64> {
-    let out = Command::new(resolve_ffprobe_bin())
+    let out = command(resolve_ffprobe_bin())
         .args(["-v", "error", "-select_streams", "v:0", "-show_entries", "stream=start_time", "-of", "csv=p=0"])
         .arg(path)
         .stdin(std::process::Stdio::null())
@@ -174,7 +208,7 @@ pub fn video_first_frame_sec(path: &Path) -> MediaIoResult<f64> {
 
 /// 探测媒体文件基础元数据（一期 Phase 2 扩展至完整帧率/时码/流解析）
 pub fn probe_media_file(path: &Path) -> MediaIoResult<MediaProbeInfo> {
-    let output = Command::new(resolve_ffprobe_bin())
+    let output = command(resolve_ffprobe_bin())
         .args([
             "-v",
             "error",
@@ -263,7 +297,7 @@ fn is_sideways(degrees: f64) -> bool {
 }
 
 fn image_rotation(path: &Path) -> Option<f64> {
-    let out = Command::new(resolve_ffprobe_bin())
+    let out = command(resolve_ffprobe_bin())
         .args(["-v", "error", "-select_streams", "v:0", "-read_intervals", "%+#1", "-show_entries", "frame_side_data=rotation", "-of", "json"])
         .arg(path)
         .output()
@@ -304,7 +338,7 @@ pub fn register_local_media(path: &Path) -> MediaIoResult<MediaAsset> {
             format!("媒体文件不存在: {}", path.display()),
         )));
     }
-    let canonical = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    let canonical = opencut_pal::canonical_path(path).unwrap_or_else(|_| path.to_path_buf());
     let name = canonical
         .file_name()
         .and_then(|s| s.to_str())
@@ -353,6 +387,7 @@ pub fn register_local_media(path: &Path) -> MediaIoResult<MediaAsset> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::process::Command;
 
     #[test]
     fn parses_ebur128_integrated_summary() {

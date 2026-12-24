@@ -25,7 +25,7 @@ const LazyRowsContext = createContext<LazyRowsApi | null>(null);
 const NEAR_PX = 800;
 
 /** 可滚动的长列表：里面的 LazyRow 滚到附近才渲染 */
-export function LazyRows({ className, onDragEnd, children }: { className?: string; onDragEnd?: () => void; children: ReactNode }) {
+export function LazyRows({ className, children }: { className?: string; children: ReactNode }) {
   const rootRef = useRef<HTMLDivElement | null>(null);
   const observerRef = useRef<IntersectionObserver | null>(null);
   const callbacks = useRef(new Map<Element, (above: boolean) => void>());
@@ -75,7 +75,7 @@ export function LazyRows({ className, onDragEnd, children }: { className?: strin
   );
   return (
     <LazyRowsContext.Provider value={api}>
-      <div ref={rootRef} className={className} style={{ overflowAnchor: "none" }} onDragEnd={onDragEnd}>
+      <div ref={rootRef} className={className} style={{ overflowAnchor: "none" }}>
         {children}
       </div>
     </LazyRowsContext.Provider>

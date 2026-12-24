@@ -5,7 +5,8 @@
 
 use serde::Serialize;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use opencut_pal::command;
+use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
@@ -124,7 +125,7 @@ pub fn parse_remote_headers(raw: &str) -> RemoteInfo {
 }
 
 pub fn probe_remote(url: &str) -> Result<RemoteInfo, String> {
-    let out = Command::new("curl")
+    let out = command("curl")
         .args(["-sIL", "--max-time", "20", url])
         .output()
         .map_err(|e| format!("无法运行 curl: {e}"))?;
@@ -135,9 +136,17 @@ pub fn probe_remote(url: &str) -> Result<RemoteInfo, String> {
 }
 
 fn sha256_file(path: &Path) -> Option<String> {
-    let out = Command::new("shasum").args(["-a", "256"]).arg(path).output().ok()?;
-    let s = String::from_utf8_lossy(&out.stdout);
-    s.split_whitespace().next().map(|h| h.to_ascii_lowercase())
+    use sha2::{Digest, Sha256};
+    let mut hasher = Sha256::new();
+    let mut file = std::fs::File::open(path).ok()?;
+    let mut buf = vec![0; 1 << 20];
+    loop {
+        match std::io::Read::read(&mut file, &mut buf).ok()? {
+            0 => break,
+            n => hasher.update(&buf[..n]),
+        }
+    }
+    Some(hasher.finalize().iter().map(|b| format!("{b:02x}")).collect())
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -179,7 +188,7 @@ where
             let _ = std::fs::remove_file(&part);
         }
     }
-    let mut child = Command::new("curl")
+    let mut child = command("curl")
         .args(["-L", "--fail", "-sS", "-C", "-", "--retry", "3", "--connect-timeout", "20", "-o"])
         .arg(&part)
         .arg(&url)
@@ -231,7 +240,7 @@ where
             return Err(msg);
         }
     }
-    std::fs::rename(&part, &dest).map_err(|e| e.to_string())?;
+    opencut_pal::replace_file(&part, &dest).map_err(|e| e.to_string())?;
     on_progress(report("done", got, remote.size, None));
     Ok(dest)
 }

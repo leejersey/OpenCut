@@ -1,7 +1,7 @@
 //! 离线渲染与导出管线：
 //! Rust `wgpu` 逐帧合成（视频/变换/调色/单一真值字幕）+ 48kHz 音频全轨混音 + 平台硬件编码封装 MP4
 //!
-//! 自动适配 `crates/pal` 硬件编码策略（macOS `h264_videotoolbox`，Windows 预留 `h264_mf`/`h264_nvenc`），
+//! 自动适配 `crates/pal` 硬件编码策略（macOS `h264_videotoolbox`，Windows 按显卡选 `h264_nvenc` / `h264_amf` / `h264_qsv` / `h264_mf`），
 //! 超 4K 或硬件编码失败时自动回退软件编码（x264 或苹果自带软件编码器），确保 100% 导出成功率。
 
 use opencut_audio_engine::{
@@ -12,14 +12,15 @@ use opencut_core::ProjectDoc;
 use opencut_gpu_engine::GpuCompositor;
 use opencut_media_io::color::{BT709_TAG_ARGS, RGB_TO_BT709_FILTER};
 use opencut_media_io::{
-    extract_pcm_f32_range_to_file, h264_encoder_args, probe_media_file, read_pcm_f32_file, resolve_ffmpeg_bin, software_h264_encoder,
+    extract_pcm_f32_range_to_file, h264_encoder_args, hardware_h264_encoder, probe_media_file, read_pcm_f32_file, resolve_ffmpeg_bin, software_h264_encoder,
 };
 use opencut_pal::current_hw_codec;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use opencut_pal::command;
+use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 use thiserror::Error;
@@ -443,7 +444,7 @@ where
         output_path.to_string_lossy().to_string(),
     ]);
 
-    let mut child = Command::new(resolve_ffmpeg_bin())
+    let mut child = command(resolve_ffmpeg_bin())
         .args(&args)
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
@@ -595,6 +596,21 @@ fn partial_path(output: &Path) -> PathBuf {
     output.with_file_name(format!(".{stem}.opencut-partial.{ext}"))
 }
 
+/// 替换目标文件，返回实际保存的位置。目标正被播放器打开时（Windows 不能覆盖）另存为「名字 (2)」，不让导出白跑
+fn deliver(partial: &Path, target: &Path) -> std::io::Result<PathBuf> {
+    let error = match opencut_pal::replace_file(partial, target) {
+        Ok(()) => return Ok(target.to_path_buf()),
+        Err(e) => e,
+    };
+    let stem = target.file_stem().and_then(|s| s.to_str()).unwrap_or("export");
+    let ext = target.extension().and_then(|s| s.to_str()).unwrap_or("mp4");
+    let spare = (2..100).map(|n| target.with_file_name(format!("{stem} ({n}).{ext}"))).find(|p| !p.exists());
+    match spare {
+        Some(p) if target.is_file() && std::fs::rename(partial, &p).is_ok() => Ok(p),
+        _ => Err(error),
+    }
+}
+
 /// 导出后校验：时长与预期一致、该有的画面 / 声音轨都在
 fn verify_output(path: &Path, expected_sec: f64, expect_video: bool) -> ExportResult<()> {
     let info = probe_media_file(path).map_err(|e| ExportError::Verify(format!("无法读取导出的文件：{e}")))?;
@@ -674,7 +690,7 @@ where
         let result = if wav_out {
             std::fs::copy(&tmp_wav, &partial).map(|_| ()).map_err(ExportError::from)
         } else {
-            let out = Command::new(resolve_ffmpeg_bin())
+            let out = command(resolve_ffmpeg_bin())
                 .args(["-y", "-v", "error", "-i"])
                 .arg(&tmp_wav)
                 .args(["-c:a", "aac", "-b:a", "256k", "-movflags", "+faststart", "-f", "mp4"])
@@ -694,16 +710,16 @@ where
             let _ = std::fs::remove_file(&partial);
             return Err(e);
         }
-        std::fs::rename(&partial, &req.output_path)?;
+        let output_path = deliver(&partial, &req.output_path)?;
         return Ok(ExportSummary {
-            output_path: req.output_path.to_string_lossy().to_string(),
+            output_path: output_path.to_string_lossy().to_string(),
             width: 0,
             height: 0,
             fps: tl_fps,
             total_frames: tl_total_frames,
             used_encoder: if wav_out { "pcm".into() } else { "aac".into() },
             elapsed_ms: started.elapsed().as_millis() as u64,
-            file_size_bytes: std::fs::metadata(&req.output_path)?.len(),
+            file_size_bytes: std::fs::metadata(&output_path)?.len(),
         });
     }
 
@@ -711,7 +727,7 @@ where
     let codec = current_hw_codec();
 
     let mut used_encoder = if req.use_hardware_encoder && width <= codec.max_hardware_width() {
-        codec.preferred_h264_encoder().to_string()
+        hardware_h264_encoder().to_string()
     } else {
         software_h264_encoder().to_string()
     };
@@ -758,7 +774,12 @@ where
         );
         if let Err(fb_err) = fallback {
             let _ = std::fs::remove_file(&tmp_wav);
-            return Err(fb_err);
+            return Err(match fb_err {
+                ExportError::Encoder(e) if e.contains("could not create MFT") => ExportError::Encoder(
+                    "系统里没有 H.264 编码组件。Windows N / KN 版请在「设置 → 可选功能」里安装「媒体功能包」后重试".into(),
+                ),
+                other => other,
+            });
         }
     }
 
@@ -769,11 +790,11 @@ where
         return Err(e);
     }
     // 校验通过才替换目标文件
-    std::fs::rename(&partial, &req.output_path)?;
-    let file_size_bytes = std::fs::metadata(&req.output_path)?.len();
+    let output_path = deliver(&partial, &req.output_path)?;
+    let file_size_bytes = std::fs::metadata(&output_path)?.len();
 
     Ok(ExportSummary {
-        output_path: req.output_path.to_string_lossy().to_string(),
+        output_path: output_path.to_string_lossy().to_string(),
         width,
         height,
         fps,
@@ -787,6 +808,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::process::Command;
     use opencut_core::{ClipFilters, ClipKind, ClipTransform, TimelineItem};
     use opencut_media_io::{probe_media_file, register_local_media};
 

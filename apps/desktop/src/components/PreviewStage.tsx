@@ -1245,7 +1245,7 @@ export const PreviewStage = memo(function PreviewStage({
             title={
               effectiveUseGpu && gpuFrame
                 ? `Rust wgpu (${gpuFrame.backend}) · ${gpuFrame.width}×${gpuFrame.height} · ${gpuFrame.renderMs.toFixed(1)}ms`
-                : `Apple VideoToolbox 原画硬件直出 ${timeline.fps}fps`
+                : `原画硬件直出 ${timeline.fps}fps`
             }
           >
             <span className="status-dot-sm" />
@@ -1253,7 +1253,7 @@ export const PreviewStage = memo(function PreviewStage({
           </span>
           {previewingDraft && <span className="save-pill saving">草稿预览</span>}
           {buildingVideoProxyIds.size > 0 && (
-            <span className="save-pill saving" title="正在将视频无损重封装为 Apple 硬解 faststart 格式">
+            <span className="save-pill saving" title="正在把视频转成可以流畅播放的格式">
               硬解准备中…
             </span>
           )}
@@ -1338,6 +1338,18 @@ export const PreviewStage = memo(function PreviewStage({
                       };
                   const proxyPath = videoProxyMap[binding.asset.id] ?? editProxyMap[binding.asset.id];
 
+                  const onUnplayable = () => {
+                    const badId = binding.asset.id;
+                    setUnsupportedVideoAssets((prev) => {
+                      if (prev.has(badId)) return prev;
+                      const next = new Set(prev);
+                      next.add(badId);
+                      return next;
+                    });
+                    if (!proxyPath) {
+                      requestPlayableVideoProxy(binding.asset);
+                    }
+                  };
                   return (
                     <video
                       key={`${slotKey}-${proxyPath ? "proxy" : "raw"}`}
@@ -1369,21 +1381,14 @@ export const PreviewStage = memo(function PreviewStage({
                       className="preview-media"
                       style={style}
                       onWaiting={() => playbackDiag.waiting()}
-                      onLoadedMetadata={syncVideoElements}
+                      onLoadedMetadata={(e) => {
+                        // Windows 上解不了画面（如 HEVC）时不报错，只播声音：宽度为 0
+                        if (e.currentTarget.videoWidth === 0) onUnplayable();
+                        syncVideoElements();
+                      }}
                       onLoadedData={syncVideoElements}
                       onCanPlay={syncVideoElements}
-                      onError={() => {
-                        const badId = binding.asset.id;
-                        setUnsupportedVideoAssets((prev) => {
-                          if (prev.has(badId)) return prev;
-                          const next = new Set(prev);
-                          next.add(badId);
-                          return next;
-                        });
-                        if (!proxyPath) {
-                          requestPlayableVideoProxy(binding.asset);
-                        }
-                      }}
+                      onError={onUnplayable}
                       ref={(node) => {
                         if (node) {
                           videoElMapRef.current.set(slotKey, node);

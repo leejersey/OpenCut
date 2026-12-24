@@ -46,8 +46,6 @@ const TranscriptRow = memo(function TranscriptRow({
   dragOver,
   onWordClick,
   onRowDragStart,
-  onRowDragOver,
-  onRowDrop,
   currentRef,
 }: {
   row: TranscriptRowView;
@@ -58,9 +56,7 @@ const TranscriptRow = memo(function TranscriptRow({
   showRemoved: boolean;
   dragOver: boolean;
   onWordClick: (key: string, e: React.MouseEvent) => void;
-  onRowDragStart: (sn: number) => void;
-  onRowDragOver: (sn: number) => void;
-  onRowDrop: (sn: number) => void;
+  onRowDragStart: (sn: number, e: React.PointerEvent) => void;
   currentRef: React.RefObject<HTMLSpanElement | null>;
 }) {
   const selected = useMemo(() => new Set(selectedKeys ? selectedKeys.split(",") : []), [selectedKeys]);
@@ -91,14 +87,7 @@ const TranscriptRow = memo(function TranscriptRow({
   return (
     <div
       className={`tr-row${dragOver ? " drag-over" : ""}`}
-      onDragOver={(e) => {
-        e.preventDefault();
-        onRowDragOver(row.sn);
-      }}
-      onDrop={(e) => {
-        e.preventDefault();
-        onRowDrop(row.sn);
-      }}
+      data-sn={row.sn}
     >
       {row.pauseBeforeMs >= 800 && (
         <span className="tr-pause" title="与上一段之间的停顿">
@@ -106,15 +95,7 @@ const TranscriptRow = memo(function TranscriptRow({
         </span>
       )}
       <p>
-        <span
-          className="tr-grip"
-          draggable
-          onDragStart={(e) => {
-            e.dataTransfer.effectAllowed = "move";
-            onRowDragStart(row.sn);
-          }}
-          title="拖动调整段落顺序"
-        >
+        <span className="tr-grip" onPointerDown={(e) => onRowDragStart(row.sn, e)} title="拖动调整段落顺序">
           ⋮⋮
         </span>
         {row.speaker && <span className="tr-speaker">{row.speaker}</span>}
@@ -163,7 +144,6 @@ export const TranscriptPanel = memo(function TranscriptPanel({
   const [anchor, setAnchor] = useState<string | null>(null);
   const [query, setQuery] = useState("");
   const [showRemoved, setShowRemoved] = useState(true);
-  const [dragSn, setDragSn] = useState<number | null>(null);
   const [dragOverSn, setDragOverSn] = useState<number | null>(null);
   const [reloadTick, setReloadTick] = useState(0);
   const currentRef = useRef<HTMLSpanElement | null>(null);
@@ -292,19 +272,41 @@ export const TranscriptPanel = memo(function TranscriptPanel({
     return { kept, removed, sec: frames / fps };
   }, [fps, selection, view]);
 
-  const onRowDrop = useCallback(
-    (target: number) => {
-      setDragOverSn(null);
-      if (!view || dragSn === null || dragSn === target) return;
-      const order = moveRow(
-        view.rows.map((r) => r.sn),
-        dragSn,
-        target
-      );
-      setDragSn(null);
-      void apply({ deletions: [], restores: [], order });
+  // 拖动段落：不用网页自带的拖放，Windows 上它会被「拖文件进窗口导入」占用
+  const startRowDrag = useCallback(
+    (sn: number, e: React.PointerEvent) => {
+      if (e.button !== 0 || !view) return;
+      e.preventDefault();
+      const list = e.currentTarget.closest<HTMLElement>(".tr-body");
+      let { clientX: x, clientY: y } = e;
+      let target: number | null = null;
+      let raf = 0;
+      const tick = () => {
+        const box = list?.getBoundingClientRect();
+        // 靠近上下边缘时自动滚动
+        if (list && box) list.scrollTop += y < box.top + 32 ? -8 : y > box.bottom - 32 ? 8 : 0;
+        const over = document.elementFromPoint(x, y)?.closest<HTMLElement>(".tr-row")?.dataset.sn;
+        target = over === undefined || Number(over) === sn ? null : Number(over);
+        setDragOverSn(target);
+        raf = requestAnimationFrame(tick);
+      };
+      const stop = new AbortController();
+      const finish = (drop: boolean) => {
+        stop.abort();
+        cancelAnimationFrame(raf);
+        document.body.style.cursor = "";
+        setDragOverSn(null);
+        if (drop && target !== null) void apply({ deletions: [], restores: [], order: moveRow(view.rows.map((r) => r.sn), sn, target) });
+      };
+      const on = { signal: stop.signal };
+      window.addEventListener("pointermove", (m) => ({ clientX: x, clientY: y } = m), on);
+      window.addEventListener("pointerup", () => finish(true), on);
+      window.addEventListener("pointercancel", () => finish(false), on);
+      window.addEventListener("blur", () => finish(false), on);
+      document.body.style.cursor = "grabbing";
+      raf = requestAnimationFrame(tick);
     },
-    [apply, dragSn, view]
+    [apply, view]
   );
 
   return (
@@ -369,7 +371,7 @@ export const TranscriptPanel = memo(function TranscriptPanel({
         </button>
       </div>
 
-      <LazyRows className="tr-body" onDragEnd={() => setDragOverSn(null)}>
+      <LazyRows className="tr-body">
         {error && <div className="tr-empty">{error.includes("转写") || error.includes("口播") ? error : `读取逐字稿失败：${error}`}</div>}
         {!error && !view && <div className="tr-empty">{loading ? "读取逐字稿…" : "暂无逐字稿"}</div>}
         {view && view.rows.length === 0 && (
@@ -385,11 +387,9 @@ export const TranscriptPanel = memo(function TranscriptPanel({
                 selectedKeys={(selectedBySn.get(row.sn) ?? []).join(",")}
                 matchMask={(matchedBySn.get(row.sn) ?? []).join(",")}
                 showRemoved={showRemoved}
-                dragOver={dragOverSn === row.sn && dragSn !== row.sn}
+                dragOver={dragOverSn === row.sn}
                 onWordClick={onWordClick}
-                onRowDragStart={setDragSn}
-                onRowDragOver={setDragOverSn}
-                onRowDrop={onRowDrop}
+                onRowDragStart={startRowDrag}
                 currentRef={currentRef}
               />
             </LazyRow>

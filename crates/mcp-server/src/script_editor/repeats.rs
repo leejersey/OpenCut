@@ -263,11 +263,11 @@ fn edit_distance(a: &str, b: &str) -> usize {
 
 /// 本机语音识别；不可用时返回 `None`
 pub fn local_listener() -> Option<impl Fn(&[f32]) -> Option<String> + Sync> {
-    use opencut_inference::{AppleSpeechRuntime, LocalTranscribeRequest};
-    AppleSpeechRuntime::status().ready.then_some(|pcm: &[f32]| {
+    use opencut_inference::{local_asr_status, transcribe_local, LocalTranscribeRequest};
+    local_asr_status().ready.then_some(|pcm: &[f32]| {
         let path = std::env::temp_dir().join(format!("opencut_join_{}.wav", uuid::Uuid::new_v4().simple()));
         opencut_audio_engine::write_wav_i16(&path, pcm, RATE, 1).ok()?;
-        let heard = AppleSpeechRuntime::transcribe_blocking(&LocalTranscribeRequest {
+        let heard = transcribe_local(&LocalTranscribeRequest {
             media_path: path.to_string_lossy().into(),
             language: Some("zh_CN".into()),
             model_path: None,
