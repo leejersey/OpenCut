@@ -111,6 +111,8 @@ export type AtomicAction =
   | { type: "tl.switch"; timelineId: string }
   /** 主轨磁吸开关 */
   | { type: "tl.setMagnetic"; enabled: boolean }
+  /** 换画布尺寸（画幅）：片段的缩放与位置按画面比例保存，不用改 */
+  | { type: "tl.setCanvas"; width: number; height: number }
   | { type: "tl.setFps"; fps: number };
 
 export type AnyAction = AtomicAction | { type: "batch"; actions: AtomicAction[] };
@@ -167,6 +169,7 @@ export const MUTATING_ACTION_TYPES = new Set<AtomicAction["type"]>([
   "item.paste",
   "marker.add",
   "marker.remove",
+  "tl.setCanvas",
   "tl.setFps",
 ]);
 
@@ -205,8 +208,11 @@ function fitCanvasToFirstClip(doc: ProjectDoc, tl: Timeline, item: TimelineItem)
   const mismatch =
     (asset.width > asset.height && tl.width < tl.height) || (asset.width < asset.height && tl.width > tl.height);
   if (!mismatch) return tl;
-  const wasPortrait = tl.height > tl.width;
-  return { ...tl, width: tl.height, height: tl.width, captionStyle: followOrientation(captionStyleOf(tl), wasPortrait, !wasPortrait) };
+  return resizeCanvas(tl, tl.height, tl.width);
+}
+
+function resizeCanvas(tl: Timeline, width: number, height: number): Timeline {
+  return { ...tl, width, height, captionStyle: followOrientation(captionStyleOf(tl), tl.height > tl.width, height > width) };
 }
 
 function nextTrackId(tl: Timeline, kind: TrackKind): string {
@@ -820,6 +826,12 @@ function reduceAction(doc: ProjectDoc, action: AtomicAction): ProjectDoc {
       if (doc.activeTimelineId === action.timelineId) return doc;
       if (!doc.timelines.some((t) => t.id === action.timelineId)) return doc;
       return { ...doc, activeTimelineId: action.timelineId };
+    }
+
+    case "tl.setCanvas": {
+      const { width, height } = action;
+      if (!(width >= 16 && height >= 16 && width <= 8192 && height <= 8192)) return doc;
+      return updateActiveTimeline(doc, (tl) => (tl.width === width && tl.height === height ? tl : resizeCanvas(tl, width, height)));
     }
 
     case "tl.setFps": {

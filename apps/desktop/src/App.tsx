@@ -36,6 +36,7 @@ import {
   type DraggingAssetState,
 } from "./components/TimelinePanel";
 import { buildClipFromAsset, buildTextClip } from "./editor/commands";
+import { canvasSizeFor } from "./editor/canvas";
 import { captionStyleOf } from "./editor/captions";
 import { ProjectSaver, SaveConflictError } from "./editor/projectSaver";
 import { findNextAdjacent } from "./editor/transitions";
@@ -1601,6 +1602,23 @@ export function App() {
     [timeline.fps]
   );
 
+  const handleChangeCanvas = useCallback(
+    (aspect: string) => {
+      const size = canvasSizeFor(aspect, timeline.width, timeline.height);
+      if (!size) return;
+      dispatch({ type: "tl.setCanvas", ...size });
+      const landscapeSource = size.height > size.width && timeline.items.some((i) => {
+        const a = i.kind === "video" ? doc.assets.find((x) => x.id === i.sourceAssetId) : undefined;
+        return Boolean(a?.width && a.height && a.width > a.height);
+      });
+      setStatusMessage(
+        `画幅已改为 ${aspect}（${size.width}×${size.height}，⌘Z 可撤回）` +
+          (landscapeSource ? "；横屏素材上下会留黑边，想填满并跟随人脸请用时间轴工具栏的「一键转 9:16 竖屏」" : "")
+      );
+    },
+    [dispatch, doc.assets, timeline.height, timeline.items, timeline.width]
+  );
+
   const handleAddTextClip = () => {
     const clip = buildTextClip(doc, "OpenCut 文字层", playheadFrameRef.current, timeline.fps * 3);
     dispatch({ type: "item.add", item: clip });
@@ -2121,6 +2139,7 @@ export function App() {
                   onEndGesture={() => dispatch({ type: "history.endGesture" })}
                   onUpdateItem={(itemId, patch) => dispatch({ type: "item.update", itemId, patch })}
                   onChangeFps={handleChangeTimelineFps}
+                  onChangeCanvas={handleChangeCanvas}
                 />
               )}
             </WithPlayhead>

@@ -7,6 +7,7 @@ import {
   useRef,
   useState,
   type MutableRefObject,
+  type CSSProperties,
 } from "react";
 import {
   IconGpu,
@@ -18,6 +19,7 @@ import {
   IconVolume,
   IconVolumeMute,
 } from "./Icons";
+import { aspectOf, CANVAS_ASPECTS, portraitInLandscape } from "../editor/canvas";
 import { captionCss, captionPreset, captionStyleOf } from "../editor/captions";
 import { TextLayerCache, textLayerRequest, upcomingTextItems, type RenderedText } from "../editor/textLayers";
 import { evalFilters, evalTransform, setPropValue, valueAt } from "../editor/keyframes";
@@ -60,6 +62,8 @@ interface PreviewStageProps {
   onEndGesture: () => void;
   onUpdateItem: (itemId: string, patch: Partial<TimelineItem>) => void;
   onChangeFps?: (fps: number) => void;
+  /** 换画幅（"9:16" 等） */
+  onChangeCanvas?: (aspect: string) => void;
   masterClockRef?: MutableRefObject<(() => number | null) | null>;
   /** 剪辑代理（素材 ID → 代理路径，关闭代理时为空）：短 GOP 720p，拖动播放头 / 倒放更流畅 */
   editProxyMap?: Record<string, string>;
@@ -131,6 +135,7 @@ export const PreviewStage = memo(function PreviewStage({
   onEndGesture,
   onUpdateItem,
   onChangeFps,
+  onChangeCanvas,
   masterClockRef,
   editProxyMap = NO_PROXIES,
   useEditProxies = false,
@@ -140,6 +145,8 @@ export const PreviewStage = memo(function PreviewStage({
   onChangeProxyMode,
 }: PreviewStageProps) {
   const renderStartMs = performance.now();
+  const canvasAspect = aspectOf(timeline.width, timeline.height);
+  const needsPortrait = useMemo(() => portraitInLandscape(timeline, assets), [timeline, assets]);
   // 暂停时拖动播放头：上一次 seek 尚未完成时只记下最新目标，seeked 后再跳过去（不打断正在进行的解码）
   const pendingSeekRef = useRef<WeakMap<HTMLVideoElement, number>>(new WeakMap());
   // 每个视频上次微移到的时间。系统 WebKit 在刚加载完、或停在没有画面的位置之后，单独一次定位完成时
@@ -1193,9 +1200,30 @@ export const PreviewStage = memo(function PreviewStage({
     <section className="panel preview-stage">
       <div className="panel-header preview-header">
         <span className="monitor-title-row">
-          <span className="monitor-res mono">
-            {timeline.width}×{timeline.height}
-          </span>
+          {onChangeCanvas ? (
+            <select
+              className="quality-select canvas-select"
+              value={canvasAspect ?? ""}
+              onChange={(e) => onChangeCanvas(e.target.value)}
+              title={`画幅：发抖音 / 视频号选 9:16，发 B 站选 16:9。当前画布 ${timeline.width}×${timeline.height}`}
+            >
+              {canvasAspect === null && <option value="">{`${timeline.width}×${timeline.height}`}</option>}
+              {CANVAS_ASPECTS.map((a) => (
+                <option key={a.id} value={a.id}>
+                  {a.label}
+                </option>
+              ))}
+            </select>
+          ) : (
+            <span className="monitor-res mono">
+              {timeline.width}×{timeline.height}
+            </span>
+          )}
+          {onChangeCanvas && needsPortrait && (
+            <button className="btn-pill canvas-hint" onClick={() => onChangeCanvas("9:16")} title="素材是竖拍的，画布却是横屏，两侧会是黑边。点击改成 9:16 竖屏（⌘Z 可撤回）">
+              素材是竖拍，改成竖屏
+            </button>
+          )}
           {onChangeFps ? (
             <select
               className="quality-select"
@@ -1289,7 +1317,7 @@ export const PreviewStage = memo(function PreviewStage({
         <div
           ref={canvasBoxRef}
           className="preview-canvas"
-          style={{ aspectRatio: `${timeline.width} / ${timeline.height}` }}
+          style={{ aspectRatio: `${timeline.width} / ${timeline.height}`, "--canvas-ratio": timeline.width / timeline.height } as CSSProperties}
         >
           {effectiveUseGpu && gpuFrame ? (
             <canvas ref={gpuCanvasRef} aria-label="GPU 合成帧" className="preview-media" />

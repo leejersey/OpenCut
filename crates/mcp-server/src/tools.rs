@@ -345,11 +345,11 @@ pub fn tool_definitions() -> Value {
         },
         {
             "name": "reframe_timeline",
-            "description": "横屏转竖屏（或 1:1 / 4:5）智能重构图：复制当前时间轴为新画布，口播主轨视频按「填满画面 + 裁切窗口水平跟随主讲人脸」重构（死区防抖、限速平移、不露黑边）；人脸很小或常不在画面时（录屏 + 角落摄像头、远景）自动改为完整保留原画面。原时间轴不变，并切换到新时间轴。人脸轨迹每个素材只计算一次。",
+            "description": "横屏转竖屏（或 1:1 / 4:5）智能重构图：复制当前时间轴为新画布，口播主轨视频按「填满画面 + 裁切窗口水平跟随主讲人脸」重构（死区防抖、限速平移、不露黑边）；人脸很小或常不在画面时（录屏 + 角落摄像头、远景）自动改为完整保留原画面。素材本来就是目标画幅（竖拍素材放在横屏画布里）时只换画布，配合 inPlace=true 直接改好当前时间轴。原时间轴不变，并切换到新时间轴。人脸轨迹每个素材只计算一次。",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "aspect": { "type": "string", "description": "9:16（默认）| 1:1 | 4:5" },
+                    "aspect": { "type": "string", "description": "9:16（默认，抖音 / 视频号）| 3:4（小红书）| 4:5 | 1:1 | 16:9" },
                     "mode": { "type": "string", "description": "auto（默认，按人脸大小自动选择）| follow（强制跟随）| fit（完整保留）" },
                     "inPlace": { "type": "boolean", "description": "true = 直接转换当前时间轴（如高光切片时间轴），不另建新时间轴；默认 false" },
                     "name": { "type": "string", "description": "新时间轴名称" }
@@ -589,7 +589,7 @@ pub fn tool_definitions() -> Value {
         },
         {
             "name": "validate_timeline",
-            "description": "【改完必调自查工具】确定性成片技术质检：主轨黑缝 / 开头黑场、同轨重叠、素材缺失、字幕越界 / 超长、残留长气口、没识别出文字但有声音的停顿（UNSCRIPTED_SOUND，默认保留）、切点声音质量、分离原声与画面错位（AV_OUT_OF_SYNC）、混音爆音（AUDIO_CLIPPING）、画面看不见（INVISIBLE_CLIP / OFF_CANVAS / TOO_SMALL / CROP_TOO_MUCH）、关键帧落在片段外、极短碎片（TINY_CLIP）、复合片段缺失 / 为空、视频结束后仍有声音或叠加画面、低帧率素材慢放卡顿。每条问题带 severity（blocker 必须修 / warn 应修 / info 提示）、itemId 与时间。返回 jumpCutFrames 供 view_timeline_frames 视觉抽检。",
+            "description": "【改完必调自查工具】确定性成片技术质检：主轨黑缝 / 开头黑场、同轨重叠、素材缺失、字幕越界 / 超长、残留长气口、没识别出文字但有声音的停顿（UNSCRIPTED_SOUND，默认保留）、切点声音质量、分离原声与画面错位（AV_OUT_OF_SYNC）、混音爆音（AUDIO_CLIPPING）、竖拍素材用着横屏画布（CANVAS_ORIENTATION）、画面看不见（INVISIBLE_CLIP / OFF_CANVAS / TOO_SMALL / CROP_TOO_MUCH）、关键帧落在片段外、极短碎片（TINY_CLIP）、复合片段缺失 / 为空、视频结束后仍有声音或叠加画面、低帧率素材慢放卡顿。每条问题带 severity（blocker 必须修 / warn 应修 / info 提示）、itemId 与时间。返回 jumpCutFrames 供 view_timeline_frames 视觉抽检。",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -2475,7 +2475,7 @@ fn dispatch_tool(state: &McpServerState, name: &str, args: &Value) -> Result<Val
         "reframe_timeline" => {
             use crate::reframe::{canvas_for, cover_scale, decide_mode, follow_keyframes, ReframeMode};
             let aspect = args["aspect"].as_str().unwrap_or("9:16");
-            let (cw, ch) = canvas_for(aspect).ok_or_else(|| format!("不支持的画幅 {aspect}，可选 9:16 / 1:1 / 4:5"))?;
+            let (cw, ch) = canvas_for(aspect).ok_or_else(|| format!("不支持的画幅 {aspect}，可选 9:16 / 3:4 / 4:5 / 1:1 / 16:9"))?;
             let forced = args["mode"].as_str().unwrap_or("auto");
             let mut doc = load_target_doc(state)?;
             let expected = doc.revision;
@@ -2529,7 +2529,9 @@ fn dispatch_tool(state: &McpServerState, name: &str, args: &Value) -> Result<Val
                     _ => 16.0 / 9.0,
                 };
                 if !tracks_cache.contains_key(&asset.id) {
-                    let track = asset_face_track(state, asset).unwrap_or_default();
+                    // 素材本来就是目标画幅（竖拍素材放错了横屏画布）：换画布即可填满，不用分析人脸
+                    let same_shape = (source_aspect / canvas_aspect - 1.0).abs() < 0.02;
+                    let track = if same_shape { Vec::new() } else { asset_face_track(state, asset).unwrap_or_default() };
                     let (auto_mode, median_w, coverage) = decide_mode(&track);
                     let mode = match forced {
                         "follow" => ReframeMode::Follow,
@@ -2542,6 +2544,7 @@ fn dispatch_tool(state: &McpServerState, name: &str, args: &Value) -> Result<Val
                         "faceCoverage": (coverage * 100.0).round() / 100.0,
                         "medianFaceWidth": (median_w * 1000.0).round() / 1000.0,
                         "reason": if forced != "auto" { "按指定模式".to_string() }
+                            else if same_shape { "素材与目标画幅一致：直接填满".to_string() }
                             else if mode == ReframeMode::Follow { "人脸清晰且大部分时间在画面中：裁切跟随人脸".to_string() }
                             else { "人脸太小或常不在画面中（如录屏 + 摄像头小窗）：完整保留原画面".to_string() },
                     }));

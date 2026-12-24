@@ -24,17 +24,25 @@ const BASE: CaptionStyle = {
 
 /** 竖屏画布更窄：同样按画面高度取字号会把一句话折成三行，字号按比例收小（与 Rust 一致） */
 const PORTRAIT_FONT_RATIO = 0.7;
+/** 竖屏默认位置上移：抖音等平台的账号、文案会盖住画面最下面约五分之一 */
+const PORTRAIT_POSITION_Y = 0.74;
 
 /** 按画布横竖取预设 */
 export function captionPresetFor(name: string, portrait: boolean): CaptionStyle {
   const style = captionPreset(name);
-  return portrait ? { ...style, fontScale: style.fontScale * PORTRAIT_FONT_RATIO } : style;
+  return portrait ? { ...style, fontScale: style.fontScale * PORTRAIT_FONT_RATIO, positionY: Math.min(style.positionY, PORTRAIT_POSITION_Y) } : style;
 }
 
-/** 画布横竖变化时换成对应的默认字号；手动改过的字号不动 */
+/** 画布横竖变化时换成对应的默认字号与位置；手动改过的不动 */
 export function followOrientation(style: CaptionStyle, wasPortrait: boolean, portrait: boolean): CaptionStyle {
-  const isDefault = Math.abs(style.fontScale - captionPresetFor(style.preset, wasPortrait).fontScale) < 0.0005;
-  return isDefault ? { ...style, fontScale: captionPresetFor(style.preset, portrait).fontScale } : style;
+  const was = captionPresetFor(style.preset, wasPortrait);
+  const now = captionPresetFor(style.preset, portrait);
+  const same = (a: number, b: number) => Math.abs(a - b) < 0.0005;
+  return {
+    ...style,
+    fontScale: same(style.fontScale, was.fontScale) ? now.fontScale : style.fontScale,
+    positionY: same(style.positionY, was.positionY) ? now.positionY : style.positionY,
+  };
 }
 
 export function captionPreset(name: string): CaptionStyle {

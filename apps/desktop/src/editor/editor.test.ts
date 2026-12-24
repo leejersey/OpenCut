@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { aspectOf, canvasSizeFor, portraitInLandscape } from "./canvas.ts";
 import { makeDraft } from "./commands.ts";
 import { createEditorHistory, historyReduce } from "./reducer.ts";
 import { findAdjacentEditPoint } from "./shortcuts.ts";
@@ -339,4 +340,25 @@ test("第一个画面决定画布横竖，之后加入的不再改变", () => {
   assert.ok(getActiveTimeline(draft.doc).captionStyle!.fontScale < 0.05, "竖屏默认字号收小，一句话不折成三行");
   draft.addAssetToTimeline(sampleVideo, { trackId: "V1", startFrame: 900 });
   assert.deepEqual(size(draft.doc), [1080, 1920]);
+});
+
+test("切换画幅：短边不变、默认字幕跟着换、可撤回；竖拍素材在横屏画布里会提示", () => {
+  const base = createLocalProjectDoc("画幅");
+  const portrait = { ...sampleVideo, id: "asset_portrait", width: 1080, height: 1920 };
+  const draft = makeDraft(base);
+  draft.addAssetToTimeline(portrait, { trackId: "V1", startFrame: 0 });
+  let h = createEditorHistory(draft.doc);
+  const tl = () => getActiveTimeline(h.present);
+  assert.equal(portraitInLandscape(tl(), h.present.assets), false);
+  assert.equal(tl().captionStyle!.positionY, 0.74, "竖屏字幕避开平台底部的账号与文案");
+  h = historyReduce(h, { type: "tl.setCanvas", ...canvasSizeFor("16:9", tl().width, tl().height)! });
+  assert.deepEqual([tl().width, tl().height], [1920, 1080]);
+  assert.equal(tl().captionStyle!.positionY, 0.86);
+  assert.equal(portraitInLandscape(tl(), h.present.assets), true, "竖拍素材 + 横屏画布要提示");
+  h = historyReduce(h, { type: "undo" });
+  assert.deepEqual([tl().width, tl().height], [1080, 1920]);
+  assert.deepEqual(canvasSizeFor("3:4", 1920, 1080), { width: 1080, height: 1440 });
+  assert.deepEqual(canvasSizeFor("9:16", 3840, 2160), { width: 2160, height: 3840 });
+  assert.equal(aspectOf(1080, 1350), "4:5");
+  assert.equal(aspectOf(1000, 333), null);
 });

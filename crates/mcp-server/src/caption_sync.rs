@@ -256,6 +256,21 @@ mod tests {
         // 之后加入的画面不再改变画布
         call(&state, "add_clip", json!({ "kind": "video", "startFrame": 600, "sourceAssetId": "other" }));
         assert_eq!(canvas(), (1080, 1920));
+
+        // 旧工程里竖拍素材仍用着横屏画布：自查要报，照提示原地改成竖屏后不再报
+        let mut doc = state.store.load_project(&id).unwrap().unwrap();
+        doc.timelines[0].items.retain(|i| i.source_asset_id.as_deref() == Some("talk"));
+        (doc.timelines[0].width, doc.timelines[0].height) = (1920, 1080);
+        let rev = doc.revision;
+        state.store.save_project(doc, Some(rev)).unwrap();
+        let reported = || {
+            let d = state.store.load_project(&id).unwrap().unwrap();
+            crate::script_editor::validate_active_timeline(&d, &d.timelines[0], &state.store).to_string().contains("CANVAS_ORIENTATION")
+        };
+        assert!(reported());
+        call(&state, "reframe_timeline", json!({ "aspect": "9:16", "inPlace": true }));
+        assert_eq!(canvas(), (1080, 1920));
+        assert!(!reported());
     }
 
     #[test]

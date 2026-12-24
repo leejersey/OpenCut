@@ -97,23 +97,29 @@ pub fn caption_preset(name: &str) -> Option<CaptionStyle> {
 
 /// 竖屏画布更窄：同样按画面高度取字号会把一句话折成三行，字号按比例收小
 const PORTRAIT_FONT_RATIO: f32 = 0.7;
+/// 竖屏默认位置上移：抖音等平台的账号、文案会盖住画面最下面约五分之一
+const PORTRAIT_POSITION_Y: f32 = 0.74;
 
 /// 按画布横竖取预设
 pub fn caption_preset_for(name: &str, portrait: bool) -> Option<CaptionStyle> {
     let mut style = caption_preset(name)?;
     if portrait {
         style.font_scale *= PORTRAIT_FONT_RATIO;
+        style.position_y = style.position_y.min(PORTRAIT_POSITION_Y);
     }
     Some(style)
 }
 
 impl CaptionStyle {
-    /// 画布横竖变化时换成对应的默认字号；手动改过的字号不动
+    /// 画布横竖变化时换成对应的默认字号与位置；手动改过的不动
     pub fn follow_orientation(&mut self, was_portrait: bool, portrait: bool) {
-        let size = |p: bool| caption_preset_for(&self.preset, p).map(|s| s.font_scale);
-        if let (Some(old), Some(new)) = (size(was_portrait), size(portrait)) {
-            if (self.font_scale - old).abs() < 0.0005 {
-                self.font_scale = new;
+        let preset = |p: bool| caption_preset_for(&self.preset, p);
+        if let (Some(old), Some(new)) = (preset(was_portrait), preset(portrait)) {
+            if (self.font_scale - old.font_scale).abs() < 0.0005 {
+                self.font_scale = new.font_scale;
+            }
+            if (self.position_y - old.position_y).abs() < 0.0005 {
+                self.position_y = new.position_y;
             }
         }
     }
@@ -141,9 +147,10 @@ mod tests {
         assert_eq!(style, caption_preset_for("boxed", true).unwrap());
         style.follow_orientation(true, false);
         assert!((style.font_scale - 0.058).abs() < 1e-6);
-        style.font_scale = 0.05;
+        assert!((style.position_y - 0.86).abs() < 1e-6);
+        (style.font_scale, style.position_y) = (0.05, 0.5);
         style.follow_orientation(false, true);
-        assert_eq!(style.font_scale, 0.05, "手动改过的字号不动");
+        assert_eq!((style.font_scale, style.position_y), (0.05, 0.5), "手动改过的字号与位置不动");
     }
 
     #[test]

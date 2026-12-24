@@ -3338,6 +3338,28 @@ pub fn validate_active_timeline(doc: &ProjectDoc, tl: &Timeline, store: &Project
         }
     }
 
+    // 竖拍素材用着横屏画布：两侧全是黑边，字幕还会伸到黑边里
+    if tl.width > tl.height {
+        let (mut portrait, mut total) = (0_i64, 0_i64);
+        for clip in tl.items.iter().filter(|i| i.kind == ClipKind::Video && !i.disabled) {
+            let size = clip.source_asset_id.as_ref().and_then(|id| doc.assets.iter().find(|a| &a.id == id)).and_then(|a| a.width.zip(a.height));
+            if let Some((w, h)) = size {
+                total += clip.duration_in_frames;
+                portrait += if h > w { clip.duration_in_frames } else { 0 };
+            }
+        }
+        if portrait * 2 > total {
+            issues.push(json!({
+                "severity": "warn",
+                "code": "CANVAS_ORIENTATION",
+                "finding": format!(
+                    "素材是竖拍的，画布却是横屏 {}×{}，两侧全是黑边；除非用户要横屏成片，否则调用 reframe_timeline({{ aspect: \"9:16\", inPlace: true }}) 改成竖屏",
+                    tl.width, tl.height
+                ),
+            }));
+        }
+    }
+
     // 2. 检查媒体文件可读性
     for asset in &doc.assets {
         let raw = asset.original_file_path.as_deref().unwrap_or(&asset.src);
