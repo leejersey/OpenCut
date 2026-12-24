@@ -77,6 +77,7 @@ pub fn tool_label(name: &str) -> &'static str {
         "reattach_audio" => "恢复原声",
         "jl_cut" => "J/L 剪辑",
         "refine_cuts" => "修复切点吞字",
+        "fix_repeats" => "清理连读口误",
         "find_transcript" => "查找台词位置",
         "read_captions" => "读取字幕",
         "edit_captions" => "修改字幕",

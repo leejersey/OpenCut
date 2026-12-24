@@ -96,6 +96,7 @@ const BUILTIN_SKILLS: &[BuiltinSkill] = &[
 3. **重读后语义精剪**：`clean_script` 会重排时间轴，必须重新 `read_script({ showSilence: true })` 拿最新 `timeline.md`，再按下列下刀规则编辑：
    - **只在停顿处下刀**：优先整句、整短语删除（以逗号 / 句号为界）。句中只删前后都有停顿的独立口癖或卡壳重复。
    - **不删与前后字连读的词**：句子中间删一个连读的词会吞字、语调断裂，这种词宁可保留。
+   - **连读的重复用 `fix_repeats`**：「我去我去招人」中间没有停顿，`apply_script` 剪不干净。放在其他删减都做完之后：先 `fix_repeats()` 列出疑似，逐条读 `context` 判断，只把口误的 `id` 传回 `fix_repeats({ ids })`；叠词（通通、慢慢）、强调、「业务发展随着业务发展」这类正常行文不删。返回 `kept` 的是接不干净、已保留原样的，不要再用 `apply_script` 硬删，汇报时说明即可。
    - **重拍只留一遍**：保留最后一遍完整说对的，整段删掉失败尝试；**不要把两遍各取半句拼起来**（语气、音量、距离不一致）。
    - **停顿要有层次**：句内 80~130ms、短语间 130~210ms、句间 210~270ms、换话题 / 段落可到 400ms；用 `[silence=1.2s→0.5s]` 精调时遵守这个层次，不要一律压到同一个值。
    - **收口**：删完口误重拍后再跑一次同档 `clean_script`，收掉删除处留下的空档。
@@ -135,7 +136,7 @@ const BUILTIN_SKILLS: &[BuiltinSkill] = &[
 完整规则见 `talking-head-guide`，核心要点：
 1. `read_script`（未转写先 `transcribe_asset_local`）。
 2. 有长气口或 `呃/额/um/uh` 时：`clean_script({ only: "fillers,silence" })`（分档压缩，保留句内短、句间长的节奏；不要用 `max:` 统一封顶），然后重新 `read_script`。
-3. 在 `timeline.md` 中用 `~~...~~` 删口误与失败重拍：只在停顿处下刀、优先整句整短语、重拍只留最后完整的一遍、保留新句前的换气；`apply_script({ timelineMd, syncCaptions: true })`。
+3. 在 `timeline.md` 中用 `~~...~~` 删口误与失败重拍：只在停顿处下刀、优先整句整短语、重拍只留最后完整的一遍、保留新句前的换气；`apply_script({ timelineMd, syncCaptions: true })`。一口气说出来的连读重复用 `fix_repeats`（先列出、判断后传 ids）。
 4. `validate_timeline` 自查：`CUT_IN_SPEECH` → `refine_cuts`；`CUT_IN_CONNECTED_SPEECH` → 把删除扩到完整短语再 `apply_script`；`CUT_PAUSE_TOO_SHORT` → 放宽停顿；再 `view_timeline_frames({ cuts: true })` 翻页抽检全部切点，达标后白话汇报。
 "#,
     },

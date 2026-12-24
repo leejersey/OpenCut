@@ -11,7 +11,7 @@ use crate::script_editor::{
     apply_segment_plan, apply_timeline_script, build_timeline_script, clean_timeline_script,
     edit_captions_on_timeline, find_in_transcript, load_transcript_words, read_captions_summary,
     rebuild_synced_captions, refine_timeline_cuts, render_timed_script_markdown,
-    resolve_speech_track, validate_active_timeline,
+    resolve_speech_track, validate_active_timeline, list_repeats, local_listener, remove_repeats,
 };
 use crate::skills::{list_skills, load_skill};
 use crate::McpServerState;
@@ -529,6 +529,17 @@ pub fn tool_definitions() -> Value {
                     "track": { "type": "string", "description": "可选口播轨道 ID，默认自动选择" },
                     "syncCaptions": { "type": "boolean", "description": "是否同步重建 C1 字幕，默认 true" },
                     "rippleLinkedTracks": { "type": "boolean", "description": "其他轨道是否联动，默认 true" }
+                }
+            }
+        },
+        {
+            "name": "fix_repeats",
+            "description": "删连读口误：「我去我去招人」这类一口气说出来的重复，中间没有停顿，apply_script 剪了会吞字或留接痕，用本工具删。先不带 ids 调用，列出当前时间轴里的疑似重复（context 里【】是会删掉的字，kind=exact 是一字不差的重复，restart 是说到一半改口重说）；逐条判断是不是口误，再把确认的 id 传入 ids。工具会逐处试接并用本机语音识别听写核对，接得干净才删，否则保留原样并在 kept 里说明原因。字幕与其他轨道自动跟随。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "ids": { "type": "array", "items": { "type": "string" }, "description": "要删掉的重复；省略 = 只列出、不修改" },
+                    "track": { "type": "string", "description": "可选口播轨道 ID，默认自动选择" }
                 }
             }
         },
@@ -3279,6 +3290,24 @@ fn dispatch_tool(state: &McpServerState, name: &str, args: &Value) -> Result<Val
             let saved = save_and_notify(state, doc, expected)?;
             if let Some(obj) = res.as_object_mut() {
                 obj.insert("projectRevision".into(), json!(saved.revision));
+            }
+            Ok(text_result(res))
+        }
+
+        "fix_repeats" => {
+            let mut doc = load_target_doc(state)?;
+            let track = args["track"].as_str();
+            let ids: Vec<String> =
+                args["ids"].as_array().into_iter().flatten().filter_map(|v| v.as_str().map(str::to_string)).collect();
+            if ids.is_empty() {
+                return Ok(text_result(list_repeats(&doc, &state.store, track)?));
+            }
+            let expected = doc.revision;
+            let listener = local_listener();
+            let listen = listener.as_ref().map(|l| l as &(dyn Fn(&[f32]) -> Option<String> + Sync));
+            let mut res = remove_repeats(&mut doc, &state.store, track, &ids, listen)?;
+            if res["removedCount"] != 0 {
+                res["projectRevision"] = json!(save_and_notify(state, doc, expected)?.revision);
             }
             Ok(text_result(res))
         }

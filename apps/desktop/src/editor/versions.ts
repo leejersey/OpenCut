@@ -18,6 +18,7 @@ const TOOL_NAMES: Record<string, string> = {
   apply_transcript_edits: "逐字稿剪辑",
   apply_transcript_deletions: "逐字稿删字",
   refine_cuts: "修复切点",
+  fix_repeats: "删连读口误",
   normalize_loudness: "响度标准化",
   reframe_timeline: "转竖屏",
   auto_place_captions: "字幕避脸",

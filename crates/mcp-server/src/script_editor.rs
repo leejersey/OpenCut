@@ -23,6 +23,9 @@ use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
+mod repeats;
+pub use repeats::{list_repeats, local_listener, remove_repeats};
+
 /// 确定无意义语气词（严格遵循 OpenChatCut talking-head-guide：不碰 `然后/就是/对/所以/但是/那个` 等上下文词）
 const FIXED_FILLERS: &[&str] = &["um", "uh", "er", "ah", "呃", "额"];
 
@@ -1258,6 +1261,9 @@ fn settle_planned_cuts(spans: &mut [PlannedSpan], store: &ProjectStore, sources:
         let same_asset = a.asset_id == b.asset_id;
         // 取整后重叠一帧的本来就是连着的
         if same_asset && (a_start..=a_end).contains(&b_start) {
+            continue;
+        }
+        if same_asset && repeats::is_checked_join(store, &a.asset_id, fps, a_end, b_start) {
             continue;
         }
         let (Some(sa), Some(sb)) = (loaded.side(&a.asset_id), loaded.side(&b.asset_id)) else {
@@ -3144,6 +3150,12 @@ fn check_audio_cut_quality(doc: &ProjectDoc, tl: &Timeline, store: &ProjectStore
                 continue;
             };
             checked += 1;
+            // 删连读口误时已经听写核对过的接点：切在发音里是有意的
+            if a.source_asset_id == b.source_asset_id
+                && repeats::is_checked_join(store, a.source_asset_id.as_deref().unwrap_or(""), fps, src_out_frame(a), b.src_in_frame)
+            {
+                continue;
+            }
             let out_ms = (a_out_f / fps * 1000.0).round().max(0.0) as u64;
             let in_ms = (b.src_in_frame as f64 / fps * 1000.0).round().max(0.0) as u64;
             let cut_sec = ((b.start_frame as f64 / fps) * 100.0).round() / 100.0;

@@ -417,7 +417,8 @@ pub fn tighten_words_with_pcm_energy(
     if speech_db - floor_db < 12.0 {
         return;
     }
-    let thr = (floor_db + 8.0).clamp(floor_db + 4.0, speech_db - 16.0);
+    // 带背景音乐或环境嘈杂时两者只差十几 dB，上限可能低于下限，不能用 clamp（会直接崩溃）
+    let thr = (floor_db + 8.0).min(speech_db - 16.0).max(floor_db + 4.0);
 
     let mut prev_end: u64 = 0;
     for w in words.iter_mut() {
@@ -698,5 +699,19 @@ whisper_vad: vad_segment_info: orig_start: 28.26, orig_end: 30.02, vad_start: 19
         // 19.26s -> 28.26 + (19.26 - 19.09) = 28.43s
         assert!((28_400..=28_500).contains(&words[2].start_ms), "实际: {:?}", words[2]);
         assert!(words[3].end_ms <= 30_020);
+    }
+
+    #[test]
+    fn small_dynamic_range_does_not_crash() {
+        // 人声下面垫着背景音乐：最响与最轻只差 12~20 dB
+        for quiet_db in [-13.0_f32, -15.0, -17.0, -19.0, -21.0] {
+            let quiet = 0.5 * 10f32.powf(quiet_db / 20.0);
+            let pcm: Vec<f32> = (0..32_000)
+                .map(|i| (i as f32 * 0.3).sin() * if (i / 8_000) % 2 == 0 { 0.5 } else { quiet })
+                .collect();
+            let mut words = vec![TranscriptWord { text: "我".into(), start_ms: 0, end_ms: 1_900 }];
+            tighten_words_with_pcm_energy(&mut words, &pcm, 16_000);
+            assert!(words[0].start_ms < words[0].end_ms && words[0].end_ms <= 1_900);
+        }
     }
 }
