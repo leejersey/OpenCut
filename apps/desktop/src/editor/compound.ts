@@ -21,6 +21,17 @@ export function hasCompounds(tl: Timeline): boolean {
   return tl.items.some(isCompound);
 }
 
+/** 复合片段都能展开播放：没有套进自己，也没有超过嵌套层数 */
+export function nestingFits(doc: ProjectDoc): boolean {
+  const byId = new Map(doc.timelines.map((t) => [t.id, t]));
+  const fits = (tl: Timeline, depth: number): boolean =>
+    tl.items.every((i) => {
+      const sub = isCompound(i) ? byId.get(i.sourceAssetId!) : undefined;
+      return !sub || (depth < MAX_COMPOUND_DEPTH && fits(sub, depth + 1));
+    });
+  return doc.timelines.every((t) => fits(t, 0));
+}
+
 /** 引擎整条展开（不走缓存）：测试里用来核对缓存拼装的结果 */
 export function flattenTimelineFull(doc: ProjectDoc, tl: Timeline): Timeline {
   if (!hasCompounds(tl)) return tl;

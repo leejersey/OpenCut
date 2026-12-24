@@ -35,6 +35,7 @@ import {
   type AssetDropPreview,
   type DraggingAssetState,
 } from "./components/TimelinePanel";
+import { copyItems, type ClipboardContent } from "./editor/clipboard";
 import { buildClipFromAsset, buildTextClip } from "./editor/commands";
 import { canvasSizeFor } from "./editor/canvas";
 import { captionStyleOf } from "./editor/captions";
@@ -305,7 +306,7 @@ export function App() {
   const [previewingDraft, setPreviewingDraft] = useState(false);
   const [transcribingAssetId, setTranscribingAssetId] = useState<string | null>(null);
   const [waveforms, setWaveforms] = useState<Record<string, WaveformData>>({});
-  const [clipboardItems, setClipboardItems] = useState<TimelineItem[]>([]);
+  const [clipboard, setClipboard] = useState<ClipboardContent | null>(null);
   const [draggingAsset, setDraggingAsset] = useState<DraggingAssetState | null>(null);
   const assetDropPreviewRef = useRef<AssetDropPreview | null>(null);
   const floatingDragRef = useRef<HTMLDivElement | null>(null);
@@ -989,14 +990,37 @@ export function App() {
     setPlayheadFrame(target.startFrame);
   }, [timeline]);
 
+  /** 复制选中片段（连同用到的素材和复合片段内容，可粘贴到别的工程）；返回片段数 */
+  const copySelected = useCallback((): number => {
+    const clip = copyItems(doc, timeline.selectedIds);
+    if (clip.items.length > 0) setClipboard(clip);
+    return clip.items.length;
+  }, [doc, timeline.selectedIds]);
+
+  const handleCopySelected = useCallback(() => {
+    const n = copySelected();
+    if (n > 0) setStatusMessage(`已复制 ${n} 个片段`);
+  }, [copySelected]);
+
   const handleCutSelected = useCallback(() => {
-    if (timeline.selectedIds.length === 0) return;
-    const set = new Set(timeline.selectedIds);
-    const picked = timeline.items.filter((i) => set.has(i.id));
-    setClipboardItems(picked);
+    const n = copySelected();
+    if (n === 0) return;
     dispatch({ type: "item.remove", itemIds: timeline.selectedIds });
-    setStatusMessage(`已剪切 ${picked.length} 个片段`);
-  }, [timeline.items, timeline.selectedIds]);
+    setStatusMessage(`已剪切 ${n} 个片段`);
+  }, [copySelected, dispatch, timeline.selectedIds]);
+
+  const handlePasteAt = useCallback(
+    (frame: number) => {
+      if (!clipboard) return;
+      const action = { type: "item.paste" as const, clip: clipboard, atFrame: frame };
+      if (projectReduce(doc, action) === doc) {
+        setStatusMessage(`无法粘贴：复合片段不能放进它自己里面，嵌套也不能超过 ${MAX_COMPOUND_DEPTH} 层`);
+        return;
+      }
+      dispatch(action);
+    },
+    [clipboard, dispatch, doc]
+  );
 
   const loadSettingsTabData = useCallback(
     async (tab: "asr" | "mcp" | "system") => {
@@ -1137,22 +1161,15 @@ export function App() {
       else if (mod && key === "c") {
         if (timeline.selectedIds.length > 0) {
           e.preventDefault();
-          const set = new Set(timeline.selectedIds);
-          const picked = timeline.items.filter((i) => set.has(i.id));
-          setClipboardItems(picked);
-          setStatusMessage(`已复制 ${picked.length} 个片段`);
+          handleCopySelected();
         }
       } else if (mod && key === "x") {
         e.preventDefault();
         handleCutSelected();
       } else if (mod && key === "v") {
-        if (clipboardItems.length > 0) {
+        if (clipboard) {
           e.preventDefault();
-          dispatch({
-            type: "item.paste",
-            items: clipboardItems,
-            atFrame: playheadFrameRef.current,
-          });
+          handlePasteAt(playheadFrameRef.current);
         }
       } else if (mod && key === "a") {
         e.preventDefault();
@@ -1242,7 +1259,9 @@ export function App() {
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [
-    clipboardItems,
+    clipboard,
+    handleCopySelected,
+    handlePasteAt,
     handleCutSelected,
     handleImportClick,
     handleOpenSettingsModal,
@@ -2304,7 +2323,7 @@ export function App() {
           playheadStore={playheadStore}
           toolMode={toolMode}
           snapEnabled={snapEnabled}
-          hasClipboard={clipboardItems.length > 0}
+          hasClipboard={clipboard !== null}
           zoomCommand={zoomCommand}
           draggingAsset={draggingAsset}
           onChangeToolMode={setToolMode}
@@ -2377,20 +2396,9 @@ export function App() {
               dispatch({ type: "item.rippleDelete", itemIds: timeline.selectedIds });
             }
           }}
-          onCopySelected={() => {
-            if (timeline.selectedIds.length > 0) {
-              const set = new Set(timeline.selectedIds);
-              const picked = timeline.items.filter((i) => set.has(i.id));
-              setClipboardItems(picked);
-              setStatusMessage(`已复制 ${picked.length} 个片段`);
-            }
-          }}
+          onCopySelected={handleCopySelected}
           onCutSelected={handleCutSelected}
-          onPasteAtFrame={(frame) => {
-            if (clipboardItems.length > 0) {
-              dispatch({ type: "item.paste", items: clipboardItems, atFrame: frame });
-            }
-          }}
+          onPasteAtFrame={handlePasteAt}
           onDuplicateItem={(itemId) => dispatch({ type: "item.duplicate", itemId })}
           onFreezeFrame={(itemId) => void handleFreezeFrame(itemId)}
           onReverse={(itemId) => void handleReverse(itemId)}

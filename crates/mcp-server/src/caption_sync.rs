@@ -402,6 +402,25 @@ mod tests {
         assert_eq!(items().len(), 2);
     }
 
+    #[test]
+    fn undo_keeps_a_new_project_name() {
+        let (state, id) = setup(vec![video("a", "talk", 0, 600, 0)]);
+        call(&state, "split_clip", json!({ "itemId": "a", "splitFrame": 300 }));
+        state.store.rename_project(&id, "用户起的新名字").unwrap();
+        call(&state, "undo_edit", json!({}));
+        let doc = state.store.load_project(&id).unwrap().unwrap();
+        assert_eq!((doc.name.as_str(), doc.timelines[0].items.len()), ("用户起的新名字", 1));
+    }
+
+    #[test]
+    fn edits_that_break_the_project_structure_are_rejected() {
+        let (state, id) = setup(vec![video("a", "talk", 0, 600, 0)]);
+        let res = handle_tool_call(&state, "add_clip", &json!({ "kind": "video", "startFrame": 600, "sourceAssetId": "不存在" }));
+        assert_eq!(res["isError"], true);
+        assert!(res.to_string().contains("不在工程里"), "{res}");
+        assert_eq!(state.store.load_project(&id).unwrap().unwrap().timelines[0].items.len(), 1);
+    }
+
     fn transcribe(state: &McpServerState) {
         call(state, "transcribe_asset_local", json!({ "assetId": "talk" }));
     }

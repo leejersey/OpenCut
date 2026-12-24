@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { copyItems } from "./clipboard.ts";
 import { aspectOf, canvasSizeFor, portraitInLandscape } from "./canvas.ts";
 import { makeDraft } from "./commands.ts";
 import { createEditorHistory, historyReduce } from "./reducer.ts";
@@ -158,7 +159,7 @@ test("cross-track move, moveBatch, rippleDelete and paste work like a pro NLE", 
   assert.equal(tl.items[0].startFrame, 60);
 
   // 4. 复制并粘贴到第 500 帧
-  h = historyReduce(h, { type: "item.paste", items: [tl.items[0]], atFrame: 500 });
+  h = historyReduce(h, { type: "item.paste", clip: copyItems(h.present, [tl.items[0].id]), atFrame: 500 });
   tl = getActiveTimeline(h.present);
   assert.equal(tl.items.length, 2);
   assert.equal(tl.items[1].startFrame, 500);

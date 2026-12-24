@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { copyItems } from "./clipboard.ts";
 import { makeDraft } from "./commands.ts";
 import { createLocalProjectDoc, getActiveTimeline, type MediaAsset, type ProjectDoc } from "./types.ts";
 
@@ -138,7 +139,7 @@ test("reattach, duplicate, paste and unlink keep links consistent", () => {
   assert.equal(get(draft.doc, b).startFrame, 600);
 
   const before = getActiveTimeline(draft.doc).items.length;
-  draft.dispatch({ type: "item.paste", items: [get(draft.doc, a)], atFrame: 900 });
+  draft.dispatch({ type: "item.paste", clip: copyItems(draft.doc, [a]), atFrame: 900 });
   const pasted = getActiveTimeline(draft.doc).items.slice(before);
   assert.equal(pasted.length, 1);
   assert.equal(pasted[0].audioDetached, false, "只复制了视频：粘贴后恢复原声");

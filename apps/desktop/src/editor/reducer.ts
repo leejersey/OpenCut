@@ -27,7 +27,8 @@ import {
   engineTrimRight,
   engineTrimToPlayhead,
 } from "./engine.ts";
-import { partnersOf, relinkPasted, unlinkItems } from "./linked.ts";
+import { duplicateItem, pasteItems, type ClipboardContent } from "./clipboard.ts";
+import { partnersOf, unlinkItems } from "./linked.ts";
 import { applyZoomPreset, planJumpCutZoom, ZOOM_PRESETS } from "./keyframes.ts";
 import { findNextAdjacent } from "./transitions.ts";
 
@@ -102,7 +103,7 @@ export type AtomicAction =
   | { type: "item.remove"; itemIds: string[] }
   | { type: "item.rippleDelete"; itemIds: string[] }
   | { type: "item.duplicate"; itemId: string; copyId?: string }
-  | { type: "item.paste"; items: TimelineItem[]; atFrame: number }
+  | { type: "item.paste"; clip: ClipboardContent; atFrame: number }
   | { type: "marker.add"; fromFrame: number; label?: string; color?: string }
   | { type: "marker.remove"; markerId: string }
   /** solo：只选中点击的片段，不连带关联片段（⌥ 点击） */
@@ -708,63 +709,13 @@ function reduceAction(doc: ProjectDoc, action: AtomicAction): ProjectDoc {
       });
 
     case "item.paste":
-      return updateActiveTimeline(doc, (tl) => {
-        if (action.items.length === 0) return tl;
-        const minStart = Math.min(...action.items.map((i) => i.startFrame));
-        const pasted: TimelineItem[] = [];
-        for (const src of action.items) {
-          const targetTrack = tl.tracks[src.trackId];
-          const trackId =
-            targetTrack && !targetTrack.locked && isClipCompatibleWithTrack(src.kind, targetTrack.kind)
-              ? src.trackId
-              : tl.trackOrder.find(
-                  (id) =>
-                    tl.tracks[id] &&
-                    !tl.tracks[id].locked &&
-                    isClipCompatibleWithTrack(src.kind, tl.tracks[id].kind)
-                );
-          if (!trackId) continue;
-          pasted.push({
-            ...structuredClone(src),
-            id: `clip_${crypto.randomUUID().replace(/-/g, "")}`,
-            trackId,
-            startFrame: Math.max(0, Math.round(action.atFrame + (src.startFrame - minStart))),
-          });
-        }
-        if (pasted.length === 0) return tl;
-        const ids = pasted.map((p) => p.id);
-        return {
-          ...tl,
-          items: [...tl.items, ...relinkPasted(pasted)],
-          selectedIds: ids,
-          selectedId: ids[0] ?? null,
-        };
-      });
+      return pasteItems(doc, action.clip, action.atFrame, fitCanvasToFirstClip);
 
     case "item.duplicate":
       return updateActiveTimeline(doc, (tl) => {
         const item = tl.items.find((i) => i.id === action.itemId);
         if (!item || tl.tracks[item.trackId]?.locked) return tl;
-        const copyId = action.copyId ?? `clip_${crypto.randomUUID().replace(/-/g, "")}`;
-        const copy: TimelineItem = {
-          ...item,
-          id: copyId,
-          startFrame: item.startFrame + item.durationInFrames,
-          linkGroup: item.linkGroup ? `lnk_${copyId}` : item.linkGroup,
-        };
-        // 关联片段一起复制，副本组成新的关联组
-        const partnerCopies: TimelineItem[] = partnersOf(tl, item).map((p, n) => ({
-          ...p,
-          id: `${copyId}_${p.kind === "audio" ? "a" : "l"}${n}`,
-          startFrame: p.startFrame + item.durationInFrames,
-          linkGroup: `lnk_${copyId}`,
-        }));
-        return {
-          ...tl,
-          items: [...tl.items, copy, ...partnerCopies],
-          selectedId: copyId,
-          selectedIds: [copyId],
-        };
+        return duplicateItem(tl, item, partnersOf(tl, item), action.copyId ?? `clip_${crypto.randomUUID().replace(/-/g, "")}`);
       });
 
     case "marker.add":

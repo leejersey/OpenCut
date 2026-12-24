@@ -185,7 +185,7 @@ impl ProjectStore {
             )
             .optional()?;
         match raw {
-            Some(s) => Ok(Some(serde_json::from_str(&s)?)),
+            Some(s) => Ok(Some(parse_doc(&s)?)),
             None => Ok(None),
         }
     }
@@ -403,7 +403,7 @@ impl ProjectStore {
             .query_row("SELECT doc_json FROM snapshots WHERE id = ?1", params![snapshot_id], |row| row.get(0))
             .optional()?;
         Ok(match raw {
-            Some(s) => Some(serde_json::from_str(&s)?),
+            Some(s) => Some(parse_doc(&s)?),
             None => None,
         })
     }
@@ -462,9 +462,29 @@ impl ProjectStore {
     }
 }
 
+/// 读出工程文档，顺便修好结构问题（编号重复、轨道缺失等，早期版本的缺陷可能留下）；下次保存时写回
+fn parse_doc(raw: &str) -> StorageResult<ProjectDoc> {
+    let mut doc: ProjectDoc = serde_json::from_str(raw)?;
+    opencut_core::integrity::repair(&mut doc);
+    Ok(doc)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 早期版本解包嵌套复合片段会留下重复编号：载入时修好，界面与 AI 读到的编号一致，保存后写回
+    #[test]
+    fn loading_repairs_duplicate_clip_ids() {
+        let store = ProjectStore::open_in_memory().unwrap();
+        let mut doc = ProjectDoc::new("旧工程");
+        let item = |start: i64| serde_json::from_value(serde_json::json!({ "id": "x", "kind": "text", "trackId": "C1", "startFrame": start, "durationInFrames": 30 })).unwrap();
+        doc.timelines[0].items = vec![item(0), item(30)];
+        let id = store.save_project(doc, None).unwrap().id;
+        let loaded = store.load_project(&id).unwrap().unwrap();
+        assert_eq!(loaded.timelines[0].items.iter().map(|i| i.id.as_str()).collect::<Vec<_>>(), ["x", "x_2"]);
+        assert_eq!(store.load_project(&id).unwrap().unwrap(), loaded);
+    }
 
     #[test]
     fn sqlite_full_crud_and_cas() {

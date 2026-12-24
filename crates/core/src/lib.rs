@@ -7,6 +7,7 @@ pub mod clip_ops;
 pub mod ext;
 pub mod compound;
 pub mod edit;
+pub mod integrity;
 pub mod keyframes;
 pub mod magnetic;
 pub mod project;

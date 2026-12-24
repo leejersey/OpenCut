@@ -816,6 +816,14 @@ fn save_and_notify(state: &McpServerState, mut doc: ProjectDoc, expected_rev: u6
             return Err(msg);
         }
     }
+    // 结构护栏：不允许写入引用不存在的素材、编号重复、复合片段套进自己等修改
+    if let Some(before) = &before {
+        let new = opencut_core::integrity::introduced(before, &doc);
+        if !new.is_empty() {
+            let list: Vec<&str> = new.iter().take(5).map(|p| p.message.as_str()).collect();
+            return Err(format!("本次修改会让工程结构出错，已拒绝：{}", list.join("；")));
+        }
+    }
     record_touched(before.as_ref(), &doc, &tool);
     if crate::edit_session::update_doc(&project_id, &owner, doc.clone(), &tool)? {
         // 草稿不落盘，只通知界面刷新草稿审阅卡片
@@ -905,7 +913,8 @@ fn undo_edits(state: &McpServerState, count: usize) -> Result<Value, String> {
     if undone.is_empty() {
         return Err("没有可以撤销的修改：本轮还没改过，或之后工程已在别处被修改".into());
     }
-    target.revision = doc.revision;
+    // 只撤销剪辑内容：期间改过的工程名等保留
+    target = ProjectDoc { timelines: target.timelines, assets: target.assets, active_timeline_id: target.active_timeline_id, ..doc.clone() };
     crate::edit_session::prepare(&state.store, &project_id, &owner, doc.revision)?;
     let saved = if crate::edit_session::update_doc(&project_id, &owner, target.clone(), "undo_edit")? {
         let _ = state.change_tx.send(format!("draft:{project_id}"));
