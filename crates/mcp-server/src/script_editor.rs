@@ -598,7 +598,9 @@ fn heard_words(ranges: &[Option<(u64, u64)>], words: &[TranscriptWord], fps: f64
             let whole = group.len() > 1 && first.start_ms == w.start_ms && last.end_ms == w.end_ms;
             // 片尾起音已在片内的最后一个字
             let starts_inside = last.start_ms == w.start_ms && last.end_ms < w.end_ms && heard >= 30;
-            if heard * 2 >= w.end_ms - w.start_ms || whole || starts_inside {
+            // 识别时间里吞了一段停顿的字：字音在末尾，停顿被裁掉后末尾还在就是还在（残留的零头上面已经去掉）
+            let ends_inside = w.end_ms - w.start_ms > SpokenWords::MAX_TRUSTED_MS && last.end_ms == w.end_ms;
+            if heard * 2 >= w.end_ms - w.start_ms || whole || starts_inside || ends_inside {
                 out.extend(group.drain(..).max_by_key(|p| p.end_ms - p.start_ms));
             }
             group.clear();
@@ -1319,11 +1321,63 @@ fn dedupe_adjacent_overlap(spans: &mut [PlannedSpan]) {
     }
 }
 
+/// 素材里时间可信的字。句尾越说越轻的字（的、了）音量会低到像余音，收紧停顿时不能切进去；
+/// 识别时间过长的字多半吞了停顿，不算
+struct SpokenWords(HashMap<String, Vec<(u64, u64)>>);
+
+impl SpokenWords {
+    const MAX_TRUSTED_MS: u64 = 400;
+
+    fn load<'a>(store: &ProjectStore, assets: impl Iterator<Item = &'a str>) -> Self {
+        let mut out: HashMap<String, Vec<(u64, u64)>> = HashMap::new();
+        for id in assets {
+            if out.contains_key(id) {
+                continue;
+            }
+            let mut words: Vec<(u64, u64)> = load_transcript_words(store, id)
+                .map(|resp| flatten_response_words(&resp))
+                .unwrap_or_default()
+                .iter()
+                .filter(|w| !split_leading_punct(&w.text).1.trim().is_empty())
+                .filter(|w| w.end_ms > w.start_ms && w.end_ms - w.start_ms <= Self::MAX_TRUSTED_MS)
+                .map(|w| (w.start_ms, w.end_ms))
+                .collect();
+            words.sort_unstable();
+            out.insert(id.to_string(), words);
+        }
+        Self(out)
+    }
+
+    /// 与 `[lo, hi)` 有重叠的字
+    fn within(&self, asset: &str, lo: u64, hi: u64) -> impl Iterator<Item = (u64, u64)> + '_ {
+        let words = self.0.get(asset).map_or(&[][..], Vec::as_slice);
+        let from = words.partition_point(|w| w.0 + Self::MAX_TRUSTED_MS < lo);
+        words[from..].iter().copied().take_while(move |w| w.0 < hi).filter(move |w| w.1 > lo)
+    }
+
+    /// `[lo, hi)` 去掉字占用的时间后剩下的部分
+    fn gaps(&self, asset: &str, lo: u64, hi: u64) -> Vec<(u64, u64)> {
+        let mut out = Vec::new();
+        let mut from = lo;
+        for (s, e) in self.within(asset, lo, hi) {
+            if s > from {
+                out.push((from, s));
+            }
+            from = from.max(e);
+        }
+        if from < hi {
+            out.push((from, hi));
+        }
+        out
+    }
+}
+
 /// 扫描已规划片段内部的真实 PCM 音频能量，把被 ASR 时间戳吞噬掉的超长死寂空白（如无 VAD 时单字拉长数秒）
 /// 直接按真实波形切开并压缩到 `rule` 允许的停顿时长，同时裁掉片段首尾多余的长死寂。
 fn split_spans_on_real_silences(
     spans: &mut Vec<PlannedSpan>,
     sources: &SnapSources,
+    spoken: &SpokenWords,
     rule: PauseRule,
 ) -> usize {
     let trigger_ms = match rule {
@@ -1349,7 +1403,12 @@ fn split_spans_on_real_silences(
             out.push(sp);
             continue;
         };
-        let silences = env.find_silences(sp.src_start_ms, sp.src_end_ms, trigger_ms);
+        let silences: Vec<(u64, u64)> = env
+            .find_silences(sp.src_start_ms, sp.src_end_ms, trigger_ms)
+            .into_iter()
+            .flat_map(|(lo, hi)| spoken.gaps(&sp.asset_id, lo, hi))
+            .filter(|(lo, hi)| hi - lo >= trigger_ms)
+            .collect();
         if silences.is_empty() {
             out.push(sp);
             continue;
@@ -1445,7 +1504,7 @@ fn split_spans_on_real_silences(
 
 /// 最后按听感再量一遍：切点两侧从话音落下到下一句响起，超过目标的部分裁掉。
 /// 前面的规划依据逐字稿时间，字尾余音、换气、杂音都会让实际停顿比目标长
-fn tighten_audible_pauses(spans: &mut [PlannedSpan], sources: &SnapSources, rule: PauseRule, fps: f64) {
+fn tighten_audible_pauses(spans: &mut [PlannedSpan], sources: &SnapSources, spoken: &SpokenWords, rule: PauseRule, fps: f64) {
     const LOOK_MS: u64 = 3000;
     const MIN_SIDE_MS: u64 = 50;
     let ms = |f: i64| (f.max(0) as f64 / fps * 1000.0).round() as u64;
@@ -1477,11 +1536,13 @@ fn tighten_audible_pauses(spans: &mut [PlannedSpan], sources: &SnapSources, rule
         let keep_head = target.saturating_sub(keep_tail).max(MIN_SIDE_MS).min(head);
         let keep_tail = target.saturating_sub(keep_head).max(keep_tail).min(tail);
         if keep_tail < tail {
-            a.src_end_ms = end_ms - tail + keep_tail;
+            let cut = end_ms - tail + keep_tail;
+            a.src_end_ms = spoken.within(&a.asset_id, cut, end_ms).map(|w| w.1.min(end_ms)).max().unwrap_or(cut).max(cut);
             a.fixed_end_frame = None;
         }
         if keep_head < head {
-            b.src_start_ms = start_ms + head - keep_head;
+            let cut = start_ms + head - keep_head;
+            b.src_start_ms = spoken.within(&b.asset_id, start_ms, cut).map(|w| w.0.max(start_ms)).min().unwrap_or(cut).min(cut);
             b.fixed_start_frame = None;
         }
     }
@@ -1923,8 +1984,9 @@ fn write_spans_to_timeline(
     if let Some(sources) = snap {
         snap_planned_spans(&mut spans, store, sources);
         if let Some(rule) = internal_silence_rule {
-            split_spans_on_real_silences(&mut spans, sources, rule);
-            tighten_audible_pauses(&mut spans, sources, rule, fps);
+            let spoken = SpokenWords::load(store, spans.iter().filter(|s| !s.passthrough).map(|s| s.asset_id.as_str()));
+            split_spans_on_real_silences(&mut spans, sources, &spoken, rule);
+            tighten_audible_pauses(&mut spans, sources, &spoken, rule, fps);
         }
         settle_planned_cuts(&mut spans, store, sources, fps, true);
     } else {
@@ -3523,6 +3585,9 @@ mod tests {
         assert_eq!(run(&[(0, 400), (1000, 1500)]), list(&[(0, "的"), (1, "真"), (1, "花")]));
         // 删掉的短字两侧只剩余量：不算
         assert_eq!(run(&[(0, 1560), (1640, 1900)]), list(&[(0, "的"), (0, "真"), (0, "花")]));
+        // 「真」吞掉的停顿被裁掉，只剩末尾的字音：字还在；只剩切口余量则不算
+        assert_eq!(run(&[(0, 200), (1200, 1500)]), list(&[(0, "的"), (1, "真"), (1, "花")]));
+        assert_eq!(run(&[(0, 200), (1240, 1500)]), list(&[(0, "的"), (1, "花")]));
         // 同一句放两遍：各算一次
         assert_eq!(run(&[(200, 1300), (200, 1300)]), list(&[(0, "真"), (1, "真")]));
     }
@@ -3877,6 +3942,29 @@ mod tests {
         let edits = TranscriptEdits { restores: vec![(sn, after, 4800, 5200)], ..Default::default() };
         apply_transcript_edits(&mut doc, &store, None, view["stamp"].as_str().unwrap(), &edits).unwrap();
         assert!((before - track_sec(&doc)).abs() < 0.1, "{before} → {}", track_sec(&doc));
+    }
+
+    #[test]
+    fn soft_final_words_are_not_cut_away_with_the_pause() {
+        // 「的」850~1100ms 音量低到像余音，后面跟着单独成字的句号
+        let store = ProjectStore::open_in_memory().unwrap();
+        let word = |t: &str, s: u64, e: u64| TranscriptWord { text: t.into(), start_ms: s, end_ms: e };
+        let tr = LocalTranscribeResponse {
+            used_backend: "test".into(),
+            model_path: String::new(),
+            segments: vec![TranscriptSegment {
+                id: "1".into(),
+                start_ms: 600,
+                end_ms: 4000,
+                text: String::new(),
+                words: vec![word("样", 600, 850), word("的", 850, 1100), word("。", 1100, 1130), word("停", 1500, 3600)],
+            }],
+            cues: vec![],
+        };
+        store.set_kv("transcript:v2:a", &serde_json::to_string(&tr).unwrap()).unwrap();
+        let spoken = SpokenWords::load(&store, ["a"].into_iter());
+        assert_eq!(spoken.gaps("a", 800, 3000), [(1100, 3000)], "可信的字不算停顿，标点和吞了停顿的长字不挡");
+        assert_eq!(spoken.within("a", 900, 1200).map(|w| w.1).max(), Some(1100));
     }
 
     #[test]
