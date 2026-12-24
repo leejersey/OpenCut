@@ -196,6 +196,22 @@ const CASES: Case[] = [
     action: { type: "item.packCompound", itemIds: ["a", "b"], compoundId: "C", subTimelineId: "sub" },
     tool: { name: "pack_compound", args: { itemIds: ["a", "b"] } },
   },
+  {
+    name: "添加片段压住 B-Roll（放到上方新轨道，原内容不动）",
+    doc: talkDoc(),
+    action: { type: "item.add", item: clip("new", "V2", 210, 60, 0) },
+    tool: { name: "add_clip", args: { kind: "video", sourceAssetId: "talk", trackId: "V2", startFrame: 210, durationInFrames: 60 } },
+  },
+  {
+    name: "挪动 B-Roll 压住同轨片段（换轨道）",
+    doc: (() => {
+      const doc = talkDoc();
+      getActiveTimeline(doc).items.push(clip("broll2", "V2", 20, 40, 0));
+      return doc;
+    })(),
+    action: { type: "item.move", itemId: "broll", startFrame: 30 },
+    tool: { name: "update_clip", args: { itemId: "broll", startFrame: 30 } },
+  },
 ];
 
 const r3 = (v: number) => Math.round(v * 1000) / 1000;

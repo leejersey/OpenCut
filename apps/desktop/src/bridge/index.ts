@@ -143,6 +143,8 @@ export interface EditSessionView {
   projectId: string;
   mode: "manual" | "auto";
   baseRevision: number;
+  /** 草稿内容的版本：每次修改都变，批准时带上看到的那一版 */
+  draftRevision: number;
   toolCalls: string[];
   summary: { changed: boolean; steps: string[]; durationBeforeSec: number; durationAfterSec: number };
   doc: ProjectDoc;
@@ -902,8 +904,9 @@ export const desktopBridge = {
     return invoke<EditSessionView | null>("get_edit_session", { projectId });
   },
 
-  async commitEditSession(projectId: string): Promise<number> {
-    return invoke<number>("commit_edit_session", { projectId });
+  /** 应用草稿；`draftRevision` 不是最新一版时（看过之后又改了）会失败 */
+  async commitEditSession(projectId: string, draftRevision: number): Promise<number> {
+    return invoke<number>("commit_edit_session", { projectId, draftRevision });
   },
 
   async discardEditSession(projectId: string): Promise<boolean> {

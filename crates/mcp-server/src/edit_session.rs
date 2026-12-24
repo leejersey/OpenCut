@@ -6,6 +6,8 @@
 //!
 //! 审批模式（是否在每轮 Agent 运行前自动开启 manual 会话）存于 KV。手动审批的一轮 Agent 在整轮里都不能直接落盘：
 //! 它改到哪个工程就为哪个工程开草稿；用户中途批准后接着改会进入新草稿，中途放弃后这个工程不再接受本轮的修改。
+//!
+//! 全部写入（草稿或落盘）都经过 `write`，写完才放锁：一轮 Agent 停止或结束后，还在执行的工具也不能再写入。
 
 use opencut_core::{ClipKind, ProjectDoc, TimelineItem};
 use opencut_storage::ProjectStore;
@@ -27,6 +29,8 @@ pub struct DraftSession {
     /// 草稿归属的调用方（见 `caller`）：其他调用方不能写入 / 提交 / 放弃
     pub owner: String,
     pub doc: ProjectDoc,
+    /// 草稿内容的版本：每次修改都变，用户批准时核对是不是自己看过的那一版
+    pub draft_revision: u64,
     /// 会话内执行过的修改类工具
     pub tool_calls: Vec<String>,
 }
@@ -34,6 +38,10 @@ pub struct DraftSession {
 #[derive(Default)]
 struct Sessions {
     drafts: HashMap<String, DraftSession>,
+    /// 正在运行的各轮 Agent：不在其中的一律不能写入
+    active: HashSet<String>,
+    /// 草稿版本计数（全部草稿共用，放弃后重开也不会重复）
+    revisions: u64,
     /// 全部修改都要经用户确认的调用方（手动审批的一轮 Agent）
     approval: HashSet<String>,
     /// 被用户放弃过草稿的 (调用方, 工程)
@@ -50,6 +58,19 @@ fn lock() -> Result<std::sync::MutexGuard<'static, Sessions>, String> {
 }
 
 impl Sessions {
+    /// 一轮 Agent 只有在运行期间才能写入；其他调用方不受限
+    fn check_running(&self, owner: &str) -> Result<(), String> {
+        if !crate::caller::is_turn(owner) || self.active.contains(owner) {
+            return Ok(());
+        }
+        Err("本轮 AI 剪辑已结束或被停止，这次修改没有写入".into())
+    }
+
+    fn next_revision(&mut self) -> u64 {
+        self.revisions += 1;
+        self.revisions
+    }
+
     /// 没有草稿时能否继续修改
     fn check_rejected(&self, project_id: &str, owner: &str) -> Result<(), String> {
         if !self.rejected.contains(&(owner.to_string(), project_id.to_string())) {
@@ -73,6 +94,7 @@ impl Sessions {
             mode: mode.to_string(),
             owner: owner.to_string(),
             doc,
+            draft_revision: self.next_revision(),
             tool_calls: Vec::new(),
         };
         self.drafts.insert(project_id.to_string(), session.clone());
@@ -80,11 +102,26 @@ impl Sessions {
     }
 }
 
-/// 这一轮 Agent 的全部修改都要经用户确认（到 `forget_turn` 为止）
-pub fn require_approval(owner: &str) {
+/// 一轮 Agent 开始：之后它才能写入。`approval` = 全部修改都要经用户确认
+pub fn start_turn(owner: &str, approval: bool) {
     if let Ok(mut s) = lock() {
-        s.approval.insert(owner.to_string());
+        s.active.insert(owner.to_string());
+        if approval {
+            s.approval.insert(owner.to_string());
+        }
     }
+}
+
+/// 停止一轮 Agent 的写入。返回时正在进行的写入已完成，之后的一律拒绝；已有的草稿留给用户处理
+pub fn stop_turn(owner: &str) {
+    if let Ok(mut s) = lock() {
+        s.active.remove(owner);
+    }
+}
+
+/// 该调用方现在能否写入（一轮 Agent 须在运行中）
+pub fn is_running(owner: &str) -> bool {
+    lock().is_ok_and(|s| s.check_running(owner).is_ok())
 }
 
 pub fn needs_approval(owner: &str) -> bool {
@@ -94,6 +131,7 @@ pub fn needs_approval(owner: &str) -> bool {
 /// 一轮 Agent 结束：清除它的规则（留下的草稿继续等用户处理）
 pub fn forget_turn(owner: &str) {
     if let Ok(mut s) = lock() {
+        s.active.remove(owner);
         s.approval.remove(owner);
         s.rejected.retain(|(o, _)| o != owner);
     }
@@ -121,6 +159,7 @@ pub fn settle(store: &ProjectStore, owner: &str) -> Vec<String> {
 /// 返回 `None` 表示可以直接落盘；别人的草稿、用户已放弃时报错
 pub fn prepare(store: &ProjectStore, project_id: &str, owner: &str, revision: u64) -> Result<Option<DraftSession>, String> {
     let mut s = lock()?;
+    s.check_running(owner)?;
     if let Some(d) = s.drafts.get(project_id) {
         return if d.owner == owner { Ok(Some(d.clone())) } else { Err(foreign_draft_error()) };
     }
@@ -165,13 +204,22 @@ pub fn own(project_id: &str, owner: &str) -> Result<Option<DraftSession>, String
     }
 }
 
-/// 新一轮 Agent 接手该工程上还没处理的草稿，在它的基础上继续修改
-pub fn adopt(project_id: &str, owner: &str) {
-    if let Ok(mut s) = lock() {
-        if let Some(d) = s.drafts.get_mut(project_id) {
-            d.owner = owner.to_string();
-        }
+/// 新一轮 Agent 接手上一轮留下的草稿，在它的基础上继续修改。
+/// 外部客户端的、或另一轮还在写的草稿不能接手，报错让用户先处理
+pub fn adopt(project_id: &str, owner: &str) -> Result<(), String> {
+    let mut s = lock()?;
+    let needs_approval = s.approval.contains(owner);
+    let Some(d) = s.drafts.get(project_id) else { return Ok(()) };
+    if d.owner != owner && (!crate::caller::is_turn(&d.owner) || s.active.contains(&d.owner)) {
+        return Err(foreign_draft_error());
     }
+    let d = s.drafts.get_mut(project_id).expect("草稿存在");
+    d.owner = owner.to_string();
+    // 上一轮开的是「可自行提交」的草稿：需要确认的一轮接手后也必须由用户确认
+    if needs_approval {
+        d.mode = "manual".into();
+    }
+    Ok(())
 }
 
 /// 开启会话；自己已有会话时直接返回（不覆盖未确认的草稿）
@@ -180,6 +228,7 @@ pub fn begin(store: &ProjectStore, project_id: &str, mode: &str, owner: &str) ->
         return Err(format!("会话模式只能是 auto 或 manual: {mode}"));
     }
     let mut s = lock()?;
+    s.check_running(owner)?;
     if let Some(existing) = s.drafts.get(project_id) {
         if existing.owner != owner {
             return Err(foreign_draft_error());
@@ -200,26 +249,43 @@ pub fn get(project_id: &str) -> Option<DraftSession> {
     lock().ok()?.drafts.get(project_id).cloned()
 }
 
-/// 自己的会话存在时把工具修改后的文档写入草稿（返回 false 表示没有会话，应正常落盘；别人的草稿报错）
-pub fn update_doc(project_id: &str, owner: &str, doc: ProjectDoc, tool: &str) -> Result<bool, String> {
+/// 写入工具修改后的文档：有自己的草稿就进草稿，否则直接落盘。返回 (写入后的文档, 是否进了草稿)。
+/// 检查和写入在同一把锁里完成，停止、批准、放弃不会插进中间。`expected_rev` = 调用方读到的工程版本
+pub fn write(
+    store: &ProjectStore,
+    owner: &str,
+    doc: ProjectDoc,
+    expected_rev: u64,
+    tool: &str,
+) -> Result<(ProjectDoc, bool), String> {
+    let project_id = doc.id.clone();
     let mut s = lock()?;
-    if !s.drafts.contains_key(project_id) {
+    s.check_running(owner)?;
+    if !s.drafts.contains_key(&project_id) {
         // 刚才还在的草稿被用户批准或放弃了：不能退回直接落盘
-        s.check_rejected(project_id, owner)?;
+        s.check_rejected(&project_id, owner)?;
         if s.approval.contains(owner) {
             return Err("草稿刚被用户处理，这次修改没有写入，请重新读取工程后再改".into());
         }
-        return Ok(false);
+        // 工具（Agent / 逐字稿剪辑等）改工程前先存一个版本，20 秒内的连续修改只存一次
+        let _ = store.create_snapshot(&project_id, "tool", Some(tool), 20);
+        return store.save_project(doc, Some(expected_rev)).map(|d| (d, false)).map_err(|e| e.to_string());
     }
-    let session = s.drafts.get_mut(project_id).expect("草稿存在");
+    let draft_revision = s.next_revision();
+    let session = s.drafts.get_mut(&project_id).expect("草稿存在");
     if session.owner != owner {
         return Err(foreign_draft_error());
     }
-    session.doc = doc;
+    // 读取之后草稿被批准、又开了新的一份：旧内容不能盖掉新草稿
+    if session.base_revision != expected_rev {
+        return Err("草稿刚被用户处理，这次修改没有写入，请重新读取工程后再改".into());
+    }
+    session.doc = doc.clone();
+    session.draft_revision = draft_revision;
     if !tool.is_empty() {
         session.tool_calls.push(tool.to_string());
     }
-    Ok(true)
+    Ok((doc, true))
 }
 
 pub fn discard(project_id: &str) -> bool {
@@ -234,11 +300,40 @@ pub fn reject(project_id: &str) -> bool {
     true
 }
 
+/// 用户批准草稿。`reviewed` = 用户看到的草稿版本，之后 AI 又改过就不应用，让用户重新确认
+pub fn commit(store: &ProjectStore, project_id: &str, reviewed: u64) -> Result<ProjectDoc, String> {
+    commit_if(store, project_id, |_, d| {
+        if d.draft_revision == reviewed {
+            return Ok(());
+        }
+        Err("草稿在你查看后又有新的修改，这次没有应用；请看过最新内容后重新确认".into())
+    })
+}
+
+/// Agent 自行提交：只限自己的、不需要用户确认的草稿
+pub fn commit_own(store: &ProjectStore, project_id: &str, owner: &str) -> Result<ProjectDoc, String> {
+    commit_if(store, project_id, |s, d| {
+        s.check_running(owner)?;
+        if d.owner != owner {
+            return Err(foreign_draft_error());
+        }
+        if d.mode != "auto" || s.approval.contains(owner) {
+            return Err("当前为需要用户确认的草稿（manual），请告诉用户在 OpenCut 的 AI 面板中点击「应用」".into());
+        }
+        Ok(())
+    })
+}
+
 /// 把草稿一次性写回数据库：以开启会话时的 revision 做 CAS，期间工程被改过则拒绝覆盖
-pub fn commit(store: &ProjectStore, project_id: &str) -> Result<ProjectDoc, String> {
+fn commit_if(
+    store: &ProjectStore,
+    project_id: &str,
+    allow: impl FnOnce(&Sessions, &DraftSession) -> Result<(), String>,
+) -> Result<ProjectDoc, String> {
     // 写回期间一直持锁：AI 同时在改的话，要么进这份草稿，要么进下一份，不会丢
     let mut s = lock()?;
     let session = s.drafts.get(project_id).cloned().ok_or_else(|| "当前没有待提交的草稿".to_string())?;
+    allow(&s, &session)?;
     // 批准 AI 草稿前先存一个版本，随时可以回到 AI 修改之前
     let _ = store.create_snapshot(project_id, "tool", Some("批准 AI 草稿"), 0);
     let saved = store
@@ -362,6 +457,7 @@ pub fn view(store: &ProjectStore, project_id: &str) -> Option<Value> {
         "projectId": project_id,
         "mode": session.mode,
         "baseRevision": session.base_revision,
+        "draftRevision": session.draft_revision,
         "toolCalls": session.tool_calls,
         "summary": summary,
         "doc": session.doc,
@@ -439,7 +535,7 @@ mod tests {
         // manual 模式下 Agent 不能自行提交
         assert!(call("commit_edit_session", json!({})).get("isError").is_some());
 
-        let saved = commit(&state.store, &pid).unwrap();
+        let saved = commit(&state.store, &pid, get(&pid).unwrap().draft_revision).unwrap();
         assert_eq!(saved.timelines[0].items.len(), 2);
         assert!(get(&pid).is_none());
     }
@@ -453,7 +549,7 @@ mod tests {
         let mut real = state.store.load_project(&pid).unwrap().unwrap();
         real.name = "用户改名".into();
         state.store.save_project(real.clone(), Some(real.revision)).unwrap();
-        let err = commit(&state.store, &pid).unwrap_err();
+        let err = commit(&state.store, &pid, get(&pid).unwrap().draft_revision).unwrap_err();
         assert!(err.contains("已被修改"), "{err}");
         assert!(discard(&pid));
         assert_eq!(state.store.load_project(&pid).unwrap().unwrap().timelines[0].items.len(), 1);

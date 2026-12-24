@@ -199,7 +199,7 @@ pub fn call_str(op: &str, input: &str) -> String {
     let result: Result<Patch, String> = (|| match op {
         "split" | "remove" | "rippleDelete" | "move" | "trimLeft" | "trimRight" | "trimToPlayhead" | "roll" | "jlCut"
         | "detachAudio" | "reattachAudio" | "speedCurve" | "freeze" | "reverse" | "unreverse"
-        | "convertFps" => {
+        | "convertFps" | "avoidOverlaps" => {
             use opencut_core::edit;
             let inp: EditInput = serde_json::from_str(input).map_err(|e| format!("输入解析失败: {e}"))?;
             let mut tl = inp.timeline.clone();
@@ -218,6 +218,7 @@ pub fn call_str(op: &str, input: &str) -> String {
                     edit::convert_fps(&mut tl, inp.fps);
                     json!(tl.fps)
                 }
+                "avoidOverlaps" => json!(opencut_core::tracks::avoid_overlaps(&mut tl, &inp.item_ids)),
                 "detachAudio" => json!(tl.detach_audio(&inp.item_ids)),
                 "speedCurve" => json!(opencut_core::clip_ops::set_speed_curve(&mut tl, &inp.item_id, inp.curve.as_deref())),
                 "freeze" => json!(opencut_core::clip_ops::freeze_frame(

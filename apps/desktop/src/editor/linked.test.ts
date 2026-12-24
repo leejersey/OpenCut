@@ -21,8 +21,9 @@ function setup(detach = true) {
   const draft = makeDraft(createLocalProjectDoc("关联片段"));
   draft.dispatch({ type: "tl.setMagnetic", enabled: false });
   const a = draft.addAssetToTimeline(talk, { trackId: "V1", startFrame: 0 });
-  const b = draft.addAssetToTimeline(talk, { trackId: "V1", startFrame: 300 });
+  // 先裁短再放下一段，不压住前一段
   draft.dispatch({ type: "item.update", itemId: a.id, patch: { durationInFrames: 300, srcInFrame: 0 } });
+  const b = draft.addAssetToTimeline(talk, { trackId: "V1", startFrame: 300 });
   draft.dispatch({ type: "item.update", itemId: b.id, patch: { durationInFrames: 300, srcInFrame: 300 } });
   draft.dispatch({ type: "tl.setMagnetic", enabled: true });
   if (detach) draft.dispatch({ type: "item.detachAudio", itemIds: [a.id, b.id] });

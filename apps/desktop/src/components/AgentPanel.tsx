@@ -106,6 +106,22 @@ function AgentBrandIcon({ id }: { id: string }) {
   );
 }
 
+/** 卡片内容刚变化时先锁一会儿：正要点的时候草稿更新了，不会批准还没看到的内容（按提案 id 作 key，内容一变就重新计时） */
+const APPROVE_SETTLE_MS = 1500;
+
+function ApproveButton({ onApprove }: { onApprove: () => void }) {
+  const [ready, setReady] = useState(false);
+  useEffect(() => {
+    const t = setTimeout(() => setReady(true), APPROVE_SETTLE_MS);
+    return () => clearTimeout(t);
+  }, []);
+  return (
+    <button className="btn-xs primary" disabled={!ready} title={ready ? undefined : "内容刚更新，请先看一下"} onClick={onApprove}>
+      ✓ 批准应用
+    </button>
+  );
+}
+
 export function AgentPanel({
   doc,
   getPlayheadFrame,
@@ -497,12 +513,7 @@ export function AgentPanel({
               >
                 {previewingDraft ? "退出草稿预览" : "👁 预览草稿"}
               </button>
-              <button
-                className="btn-xs primary"
-                onClick={() => onApproveProposal(pendingProposal)}
-              >
-                ✓ 批准应用
-              </button>
+              <ApproveButton key={pendingProposal.id} onApprove={() => onApproveProposal(pendingProposal)} />
               <button className="btn-xs danger" onClick={onDiscardProposal}>
                 丢弃
               </button>

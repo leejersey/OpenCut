@@ -920,10 +920,10 @@ fn get_edit_session(state: State<'_, AppState>, project_id: String) -> Option<se
     opencut_mcp_server::edit_session::view(&state.mcp.store, &project_id)
 }
 
-/// 用户确认应用草稿：写回工程并通知前端（前端按外部修改载入，可 ⌘Z 撤回）
+/// 用户确认应用草稿（`draft_revision` = 界面上看到的那一版）：写回工程并通知前端（前端按外部修改载入，可 ⌘Z 撤回）
 #[tauri::command]
-fn commit_edit_session(state: State<'_, AppState>, project_id: String) -> Result<u64, String> {
-    let saved = opencut_mcp_server::edit_session::commit(&state.mcp.store, &project_id)?;
+fn commit_edit_session(state: State<'_, AppState>, project_id: String, draft_revision: u64) -> Result<u64, String> {
+    let saved = opencut_mcp_server::edit_session::commit(&state.mcp.store, &project_id, draft_revision)?;
     let _ = state.mcp.change_tx.send(saved.id.clone());
     let _ = state.mcp.change_tx.send(format!("draft:{}", saved.id));
     Ok(saved.revision)
@@ -971,6 +971,8 @@ async fn save_builtin_agent_settings(
 
 #[tauri::command]
 fn cancel_external_agent_turn(state: State<'_, AppState>) -> bool {
+    // 先断写入再结束进程：点了停止之后，执行到一半的工具也不会再改工程
+    state.mcp.cancel_turns();
     cancel_running_agent(&state.agent_pid)
 }
 

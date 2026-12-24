@@ -207,6 +207,9 @@ pub struct TrackFlags {
     /// 闪避深度（dB，负数），默认 -12
     #[serde(default = "default_ducking_db")]
     pub ducking_db: f32,
+    /// 字幕轨：上面的文字使用时间轴的字幕样式（C1 固定如此，不看这个标记）
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub captions: bool,
 }
 
 fn default_ducking_db() -> f32 {
@@ -223,6 +226,7 @@ impl TrackFlags {
             collapsed: false,
             ducking: false,
             ducking_db: default_ducking_db(),
+            captions: false,
         }
     }
 }

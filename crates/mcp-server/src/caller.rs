@@ -83,14 +83,24 @@ fn explicit(project: &str) -> Target {
 }
 
 impl CallerContext {
-    /// 草稿归属：同一轮 Agent 的全部调用算同一个调用方
+    /// 草稿归属：同一轮 Agent 的全部调用算同一个调用方。那一轮结束后仍算它的，
+    /// 重新选过工程才算独立的客户端（否则结束时还在执行的工具会变成不受约束的外部修改）
     pub fn owner(&self) -> String {
-        if let Some(open) = self.open_turn() {
-            if self.session.member.lock().expect("member").as_deref() == Some(open.id.as_str()) {
-                return open.id;
-            }
+        self.session.member.lock().expect("member").clone().unwrap_or_else(|| self.session.id.clone())
+    }
+
+    /// 所属的一轮 Agent 停止或结束后不再执行工具；已结束的允许重新选择工程，之后按独立客户端继续
+    pub fn check_running(&self, tool: &str) -> Result<(), String> {
+        let owner = self.owner();
+        if crate::edit_session::is_running(&owner) {
+            return Ok(());
         }
-        self.session.id.clone()
+        let can_rejoin = !self.session.turn && self.open_turn().is_none_or(|t| t.id != owner);
+        match (can_rejoin, tool) {
+            (true, "target_project" | "list_projects" | "opencut_status") => Ok(()),
+            (true, _) => Err("本轮 AI 剪辑已结束，不能再修改工程。用户要求继续时，先调用 target_project 明确要操作的工程".into()),
+            (false, _) => Err("本轮 AI 剪辑已结束或被停止，不能再修改工程".into()),
+        }
     }
 
     fn open_turn(&self) -> Option<OpenTurn> {
@@ -108,6 +118,12 @@ impl CallerContext {
         // 本轮期间确认要操作本轮工程的会话归本轮
         if let Some(open) = self.open_turn().filter(|t| t.project == project && !self.session.turn && !self.session.follow_ui) {
             *self.session.member.lock().expect("member") = Some(open.id);
+            return;
+        }
+        // 原来那一轮已经结束：重新选过工程，按独立客户端继续
+        let mut member = self.session.member.lock().expect("member");
+        if member.as_deref().is_some_and(|m| !crate::edit_session::is_running(m)) {
+            *member = None;
         }
     }
 }
@@ -136,10 +152,16 @@ impl McpServerState {
             }
         }
         // 审批要求跟着整轮走：中途丢了草稿、换了工程也不会变成直接落盘
-        if crate::edit_session::approval_mode(&self.store) == "manual" {
-            crate::edit_session::require_approval(&id);
-        }
+        crate::edit_session::start_turn(&id, crate::edit_session::approval_mode(&self.store) == "manual");
         Turn { id, state: self.with_session(session), registry: Arc::clone(registry) }
+    }
+
+    /// 用户点了停止：正在运行的各轮 Agent 立刻不能再写入（返回时已写到一半的也已写完）
+    pub fn cancel_turns(&self) {
+        let ids: Vec<String> = self.caller.registry.turns.lock().expect("turns").keys().cloned().collect();
+        for id in &ids {
+            crate::edit_session::stop_turn(id);
+        }
     }
 
     /// 按请求头确定调用方。返回 (该调用方的状态, 要回给客户端的会话 ID)
@@ -394,10 +416,121 @@ mod tests {
         // 下一轮接手未处理的草稿
         drop(turn);
         let next = s.begin_turn(&a, true);
-        edit_session::adopt(&a, &next.id);
+        edit_session::adopt(&a, &next.id).unwrap();
         mark(&s, &[(TURN_HEADER, &next.id)]).await.unwrap();
         assert_eq!(draft_markers(&a), 2);
         edit_session::discard(&a);
+    }
+
+    /// 用户批准当前看到的草稿
+    fn approve(state: &McpServerState, id: &str) -> Result<(), String> {
+        let seen = edit_session::view(&state.store, id).expect("有草稿")["draftRevision"].as_u64().unwrap();
+        edit_session::commit(&state.store, id, seen).map(|_| ())
+    }
+
+    /// 上一轮留下「可自行提交」的草稿，需要确认的一轮接手后不能自己提交；外部客户端的草稿不能接手
+    #[tokio::test]
+    async fn a_turn_under_approval_cannot_commit_an_adopted_draft() {
+        let (s, a, b) = setup();
+        let first = s.begin_turn(&a, true);
+        let h = [(TURN_HEADER, first.id.as_str())];
+        tool(&s, &h, "begin_edit_session", json!({ "mode": "auto" })).await.unwrap();
+        mark(&s, &h).await.unwrap();
+        // 上一轮还在运行时不能抢它的草稿
+        let early = s.begin_turn(&a, true);
+        assert!(edit_session::adopt(&a, &early.id).is_err());
+        drop((first, early));
+
+        edit_session::set_approval_mode(&s.store, "manual").unwrap();
+        let next = s.begin_turn(&a, true);
+        let h = [(TURN_HEADER, next.id.as_str())];
+        edit_session::adopt(&a, &next.id).unwrap();
+        mark(&s, &h).await.unwrap();
+        assert!(tool(&s, &h, "commit_edit_session", json!({})).await.unwrap_err().contains("确认"));
+        assert_eq!((draft_markers(&a), markers(&s, &a)), (2, 0));
+        approve(&s, &a).unwrap();
+        assert_eq!(markers(&s, &a), 2);
+
+        // 外部客户端自己开的草稿：下一轮不接手，也不改动它
+        let sid = connect(&s).await;
+        let ext = [(SESSION_HEADER, sid.as_str())];
+        tool(&s, &ext, "target_project", json!({ "projectId": b })).await.unwrap();
+        tool(&s, &ext, "begin_edit_session", json!({ "mode": "auto" })).await.unwrap();
+        mark(&s, &ext).await.unwrap();
+        assert!(edit_session::adopt(&b, &next.id).unwrap_err().contains("应用"));
+        tool(&s, &ext, "commit_edit_session", json!({})).await.unwrap();
+        assert_eq!(markers(&s, &b), 1);
+    }
+
+    /// 点「停止」或本轮结束后，执行到一半的工具不能写入（不论是否需要审批、是否带凭证）
+    #[tokio::test]
+    async fn work_in_flight_is_not_written_after_stop() {
+        for (approval, tagged, stop) in [(false, true, true), (true, true, true), (false, true, false), (true, true, false), (false, false, true), (true, false, true), (false, false, false), (true, false, false)] {
+            let case = format!("审批 {approval}，凭证 {tagged}，停止 {stop}");
+            let (s, a, _) = setup();
+            edit_session::set_approval_mode(&s.store, if approval { "manual" } else { "auto" }).unwrap();
+            let turn = s.begin_turn(&a, tagged);
+            let sid = connect(&s).await;
+            let turn_id = turn.id.clone();
+            let h = if tagged { [(TURN_HEADER, turn_id.as_str())] } else { [(SESSION_HEADER, sid.as_str())] };
+            mark(&s, &h).await.unwrap();
+            // 工具已读到工程、正准备写入
+            let caller = if tagged {
+                turn.state.clone()
+            } else {
+                let mut headers = HeaderMap::new();
+                headers.insert(SESSION_HEADER, sid.parse().unwrap());
+                s.for_request(&headers, false).unwrap().0
+            };
+            let mut doc = edit_session::get(&a).map(|d| d.doc).unwrap_or_else(|| s.store.load_project(&a).unwrap().unwrap());
+            let (rev, before) = (doc.revision, markers(&s, &a));
+            doc.timelines[0].markers.clear();
+            let kept = if stop {
+                s.cancel_turns();
+                Some(turn)
+            } else {
+                drop(turn);
+                None
+            };
+            let late = edit_session::write(&s.store, &caller.caller.owner(), doc, rev, "late");
+            assert!(late.unwrap_err().contains("停止"), "{case}");
+            assert!(mark(&s, &h).await.is_err(), "{case}：之后的调用也不执行");
+            assert_eq!(markers(&s, &a), before, "{case}");
+            if approval {
+                assert_eq!(draft_markers(&a), 1, "{case}：停止前的草稿留给用户处理");
+            }
+            drop(kept);
+            edit_session::discard(&a);
+            // 没有凭证的客户端重新选过工程后按独立客户端继续；停止不影响新的一轮
+            if !tagged {
+                tool(&s, &h, "target_project", json!({ "projectId": a })).await.unwrap();
+                mark(&s, &h).await.unwrap();
+                assert_eq!(markers(&s, &a), before + 1, "{case}");
+            }
+            let next = s.begin_turn(&a, true);
+            mark(&s, &[(TURN_HEADER, &next.id)]).await.unwrap();
+            edit_session::discard(&a);
+        }
+    }
+
+    /// 用户看过之后 AI 又改了：不应用没看过的内容
+    #[tokio::test]
+    async fn approval_only_applies_the_version_the_user_saw() {
+        let (s, a, _) = setup();
+        edit_session::set_approval_mode(&s.store, "manual").unwrap();
+        let turn = s.begin_turn(&a, true);
+        let h = [(TURN_HEADER, turn.id.as_str())];
+        mark(&s, &h).await.unwrap();
+        let seen = edit_session::view(&s.store, &a).unwrap()["draftRevision"].as_u64().unwrap();
+        mark(&s, &h).await.unwrap();
+        assert!(edit_session::commit(&s.store, &a, seen).unwrap_err().contains("重新确认"));
+        assert_eq!((draft_markers(&a), markers(&s, &a)), (2, 0));
+        // 放弃后重开的草稿也不会与看过的版本撞号
+        edit_session::discard(&a);
+        mark(&s, &h).await.unwrap();
+        assert!(edit_session::commit(&s.store, &a, seen).is_err());
+        approve(&s, &a).unwrap();
+        assert_eq!(markers(&s, &a), 1);
     }
 
     fn undo(state: &McpServerState) -> bool {
@@ -414,7 +547,7 @@ mod tests {
         let h = [(TURN_HEADER, turn.id.as_str())];
         mark(&s, &h).await.unwrap();
         // 用户中途批准：已看过的落盘，之后的进新草稿（撤销也一样）
-        edit_session::commit(&s.store, &a).unwrap();
+        approve(&s, &a).unwrap();
         assert!(undo(&turn.state));
         assert_eq!((draft_markers(&a), markers(&s, &a)), (0, 1));
         mark(&s, &h).await.unwrap();

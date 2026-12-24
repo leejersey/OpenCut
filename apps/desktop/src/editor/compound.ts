@@ -130,6 +130,12 @@ export function packCompound(
   return { ...doc, timelines };
 }
 
+/** 这些片段不能打包的原因（锁定、嵌套太深、所在轨道已静音等）；可以打包时为 null */
+export function packRefusal(doc: ProjectDoc, tl: Timeline, itemIds: string[]): string | null {
+  const out = engineRaw("pack", { doc, timelineId: tl.id, itemIds, compoundId: "check", subTimelineId: "check_sub" }) as { error?: string };
+  return out.error ?? null;
+}
+
 /** 解包：内层片段放回原轨道（外层变换已烘焙进内层），子时间轴没有其他引用时删除 */
 export function unpackCompound(doc: ProjectDoc, tl: Timeline, compoundId: string, idSuffix: string): ProjectDoc {
   const out = engineRaw("unpack", { doc, timelineId: tl.id, itemId: compoundId, suffix: idSuffix }) as {

@@ -42,6 +42,7 @@ interface InspectorPanelProps {
   onPickLut?: () => Promise<string | null>;
   onApplyZoom?: (itemId: string, preset: string) => void;
   /** 时间轴字幕样式（选中 C1 字幕时编辑，作用于全部字幕） */
+  /** 选中的是字幕（在使用字幕样式的轨道上）时才传 */
   captionStyle?: CaptionStyle;
   onSetCaptionStyle?: (preset: string | null, patch?: Partial<CaptionStyle>) => void;
   onAutoPlaceCaptions?: () => void;
@@ -625,7 +626,7 @@ export function InspectorPanel({
           </>
         )}
 
-        {item.kind === "text" && item.trackId === "C1" && captionStyle && onSetCaptionStyle && (
+        {item.kind === "text" && captionStyle && onSetCaptionStyle && (
           <div className="field-section">
             <h3>字幕样式（作用于全部字幕）</h3>
             <label className="slider-row">

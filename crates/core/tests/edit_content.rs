@@ -278,3 +278,146 @@ fn packing_deeper_than_can_be_played_is_refused() {
     assert!(pack(&mut doc, &[&top], "X", "sx").unwrap_err().contains("层"));
     assert_eq!(doc, before, "拒绝时工程不变");
 }
+
+/// 第 `f` 帧看得见的画面 / 文字、听得到的声音（轨道与片段两级的隐藏、静音、闪避、透明度、音量都算进去）
+fn perceived(doc: &ProjectDoc, f: i64) -> (Vec<String>, Vec<String>) {
+    use opencut_core::ClipKind;
+    let tl = doc.timelines.iter().find(|t| t.id == doc.active_timeline_id).unwrap();
+    let flat = compound::flattened(doc, tl);
+    let (mut seen, mut heard) = (Vec::new(), Vec::new());
+    for track in flat.track_order.iter().rev() {
+        let flags = &flat.tracks[track];
+        for i in flat.items.iter().filter(|i| &i.track_id == track && !i.disabled && f >= i.start_frame && f < i.start_frame + i.duration_in_frames) {
+            let name = i.text.clone().or(i.source_asset_id.clone()).unwrap();
+            let t = i.transform.at((f - i.start_frame) as f32);
+            if i.kind != ClipKind::Audio && !flags.hidden && t.opacity > 0.0 {
+                let style = if i.kind == ClipKind::Text && opencut_core::tracks::uses_caption_style(track, Some(flags)) { "字幕" } else { "" };
+                seen.push(format!("{name}{style}"));
+            }
+            if matches!(i.kind, ClipKind::Audio | ClipKind::Video) && !flags.muted && i.volume > 0.0 {
+                heard.push(format!("{name}{}", if flags.ducking { flags.ducking_db.to_string() } else { String::new() }));
+            }
+        }
+    }
+    heard.sort();
+    (seen, heard)
+}
+
+fn of(kind: &str, mut i: TimelineItem) -> TimelineItem {
+    i.kind = serde_json::from_value(json!(kind)).unwrap();
+    if kind == "text" {
+        (i.text, i.source_asset_id) = (i.source_asset_id.take(), None);
+    }
+    i
+}
+
+/// 主轨、叠加、字幕、声音、闪避的背景音乐各一条，都在 0~2 秒
+fn layered() -> ProjectDoc {
+    let mut doc = ProjectDoc::new("多轨");
+    let tl = main_tl(&mut doc);
+    tl.fps = FPS;
+    tl.items = vec![
+        clip("m", "M", 0, 60, 0),
+        on("V2", clip("b", "B", 0, 60, 0)),
+        on("C1", of("text", clip("t", "T", 0, 60, 0))),
+        on("A1", of("audio", clip("s", "S", 0, 60, 0))),
+        on("A2", of("audio", clip("bgm", "BGM", 0, 60, 0))),
+    ];
+    let bgm = tl.tracks.get_mut("A2").unwrap();
+    (bgm.ducking, bgm.ducking_db) = (true, -18.0);
+    doc
+}
+
+#[test]
+fn packing_and_unpacking_keep_what_is_seen_and_heard() {
+    use opencut_core::Timeline;
+    let all = ["m", "b", "t", "s", "bgm"];
+    let flag = |tl: &Timeline, t: &str| (tl.tracks[t].hidden, tl.tracks[t].muted);
+    // 每条轨道的隐藏 / 静音任意组合；磁吸开关各一遍；解包前外面同名轨道的开关又被改过
+    for bits in 0..1024_u32 {
+        for magnetic in [true, false] {
+            let mut doc = layered();
+            let tl = main_tl(&mut doc);
+            tl.magnetic = magnetic;
+            for (k, t) in ["V1", "V2", "C1", "A1", "A2"].iter().enumerate() {
+                let f = tl.tracks.get_mut(*t).unwrap();
+                f.hidden = bits >> (2 * k) & 1 == 1;
+                f.muted = bits >> (2 * k + 1) & 1 == 1;
+            }
+            let want = perceived(&doc, 30);
+            let case = format!("{bits:010b} 磁吸 {magnetic}");
+            pack(&mut doc, &all, "C", "sub").unwrap();
+            assert_eq!(perceived(&doc, 30), want, "{case} 打包");
+            // 主轨上还有别的（正常显示的）内容时，解包后它不能跟着隐藏 / 静音
+            let mut shared = doc.clone();
+            if flag(&shared.timelines[0], "V1") == (false, false) {
+                main_tl(&mut shared).items.push(clip("rest", "REST", 60, 60, 0));
+                let rest = perceived(&shared, 90);
+                unpack(&mut shared, "C");
+                assert_sound(&shared);
+                assert_eq!((perceived(&shared, 30), perceived(&shared, 90)), (want.clone(), rest), "{case} 主轨有别的内容时解包");
+            }
+            for (t, f) in main_tl(&mut doc).tracks.iter_mut().filter(|(t, _)| *t != "V1") {
+                (f.hidden, f.muted, f.ducking) = (f.hidden ^ (t != "A2"), !f.muted, false);
+            }
+            assert_eq!(perceived(&doc, 30), want, "{case} 外面其他轨道的开关不影响里面");
+            unpack(&mut doc, "C");
+            assert_sound(&doc);
+            assert_eq!(perceived(&doc, 30), want, "{case} 解包");
+            let v1 = flag(&doc.timelines[0], "V1");
+            assert_eq!(v1, (bits & 1 == 1, bits >> 1 & 1 == 1), "{case} 主轨的开关还原到轨道上");
+        }
+    }
+}
+
+#[test]
+fn packing_with_a_muted_track_that_stays_in_use_is_refused() {
+    let mut doc = layered();
+    main_tl(&mut doc).items.push(clip("m2", "M2", 60, 60, 0));
+    main_tl(&mut doc).tracks.get_mut("V1").unwrap().muted = true;
+    let before = doc.clone();
+    assert!(pack(&mut doc, &["m", "s"], "C", "sub").unwrap_err().contains("静音"));
+    assert_eq!(doc, before);
+    // 只打包这条轨道自己的内容没有影响
+    pack(&mut doc, &["m"], "C", "sub").unwrap();
+    assert_eq!(perceived(&doc, 30), perceived(&before, 30));
+}
+
+#[test]
+fn placed_clips_move_off_occupied_tracks_without_changing_how_they_play() {
+    use opencut_core::tracks::avoid_overlaps;
+    let mut doc = layered();
+    let tl = main_tl(&mut doc);
+    tl.tracks.get_mut("A2").unwrap().muted = true;
+    tl.items.extend([
+        on("V2", clip("b1", "B1", 30, 30, 0)),
+        on("V2", clip("b2", "B2", 60, 30, 0)),
+        on("C1", of("text", clip("t1", "T1", 20, 30, 0))),
+        on("A1", of("audio", clip("s1", "S1", 20, 30, 0))),
+        clip("m1", "M1", 10, 30, 0),
+    ]);
+    tl.transitions = serde_json::from_value(json!([
+        { "id": "tr", "type": "crossfade", "durationInFrames": 4, "outgoingItemId": "b1", "incomingItemId": "b2", "trackId": "V2", "enabled": true }
+    ]))
+    .unwrap();
+    let old: Vec<_> = tl.items[..5].to_vec();
+    let ids: Vec<String> = ["b1", "b2", "t1", "s1", "m1"].map(String::from).to_vec();
+    assert!(avoid_overlaps(tl, &ids));
+    assert_eq!(tl.items[..5], old[..], "已有内容不动");
+    let track = |id: &str| tl.items.iter().find(|i| i.id == id).unwrap().track_id.clone();
+    assert_eq!(track("m1"), "V1", "磁吸主轨由插入规则处理");
+    assert_eq!((track("b1"), track("b2")), ("V3".into(), "V3".into()), "一起放进来的留在同一条轨道");
+    assert_eq!(tl.transitions[0].track_id, "V3");
+    let pos = |t: &str| tl.track_order.iter().position(|x| x == t).unwrap();
+    assert!(pos("V3") < pos("V2"));
+    assert_eq!(track("s1"), "A3", "不能放进静音的 A2");
+    assert!(!tl.tracks["A3"].muted);
+    assert_eq!(track("t1"), "C2");
+    assert!(opencut_core::tracks::uses_caption_style("C2", tl.tracks.get("C2")), "字幕换轨道后样式不变");
+    assert!(!avoid_overlaps(tl, &ids[..4]), "已经不重叠，不再挪动");
+    // 不开磁吸时主轨也不能压住
+    tl.magnetic = false;
+    assert!(avoid_overlaps(tl, &["m1".into()]));
+    assert_eq!(tl.items.iter().find(|i| i.id == "m1").unwrap().track_id, "V4", "V2、V3 都占着");
+    assert_sound(&doc);
+}

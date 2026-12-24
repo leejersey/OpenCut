@@ -30,7 +30,13 @@ export interface TrackFlags {
   ducking?: boolean;
   /** 闪避深度 dB，默认 -12 */
   duckingDb?: number;
+  /** 字幕轨：上面的文字使用时间轴的字幕样式（C1 固定如此，不看这个标记） */
+  captions?: boolean;
 }
+
+/** 这条轨道上的文字使用时间轴的字幕样式（与引擎 tracks::uses_caption_style 一致） */
+export const usesCaptionStyle = (tl: { tracks: Record<string, TrackFlags> }, trackId: string): boolean =>
+  trackId === "C1" || Boolean(tl.tracks[trackId]?.captions);
 
 export interface MediaAsset {
   id: string;

@@ -214,6 +214,8 @@ fn flatten_inner(doc: &ProjectDoc, tl: &Timeline, depth: usize) -> Timeline {
                 f.hidden = f.hidden || parent.as_ref().is_some_and(|p| p.hidden);
                 f.muted = f.muted || parent.as_ref().is_some_and(|p| p.muted);
                 f.locked = true;
+                // 虚拟轨道换了编号，里面的字幕仍按字幕样式画
+                f.captions = crate::tracks::uses_caption_style(inner_track, Some(flags));
                 out.tracks.insert(vt.clone(), f);
                 out.track_order.push(vt.clone());
                 for i in inner.items.iter().filter(|x| &x.track_id == inner_track) {
@@ -295,6 +297,18 @@ pub fn pack_compound(doc: &mut ProjectDoc, timeline_id: &str, item_ids: &[String
         .find(|t| tl.tracks.get(*t).is_some_and(|f| f.kind == crate::TrackKind::Video))
         .cloned()
         .unwrap_or_else(|| sel[0].track_id.clone());
+    // 复合片段随所在轨道一起隐藏 / 静音：其他轨道上原本看得见、听得到的内容不能跟着没了
+    let host_flags = tl.tracks.get(&host).cloned();
+    let differs = |flag: fn(&crate::TrackFlags) -> bool, affected: fn(&ClipKind) -> bool| {
+        host_flags.as_ref().is_some_and(flag)
+            && sel.iter().any(|i| affected(&i.kind) && !i.disabled && tl.tracks.get(&i.track_id).is_some_and(|t| !flag(t)))
+    };
+    let show = differs(|t| t.hidden, |k| !matches!(k, ClipKind::Audio));
+    let unmute = differs(|t| t.muted, has_sound);
+    if (show || unmute) && tl.items.iter().any(|i| i.track_id == host && !sel.iter().any(|s| s.id == i.id)) {
+        let (state, lost) = if show { ("隐藏", "画面") } else { ("静音", "声音") };
+        return Err(format!("{host} 轨道已{state}，打包到一起后其他轨道的{lost}也会没有。请先取消 {host} 的{state}，或只选其他轨道的片段打包"));
+    }
     let n = doc.timelines.iter().filter(|t| t.is_compound).count() + 1;
     let sel_ids: std::collections::HashSet<String> = sel.iter().map(|i| i.id.clone()).collect();
     let mut sub = tl.clone();
@@ -318,7 +332,7 @@ pub fn pack_compound(doc: &mut ProjectDoc, timeline_id: &str, item_ids: &[String
     let mut c = sel[0].clone();
     c.id = compound_id.to_string();
     c.kind = ClipKind::Sequence;
-    c.track_id = host;
+    c.track_id = host.clone();
     c.start_frame = min_start;
     c.duration_in_frames = max_end - min_start;
     c.src_in_frame = 0;
@@ -338,6 +352,11 @@ pub fn pack_compound(doc: &mut ProjectDoc, timeline_id: &str, item_ids: &[String
     let first_idx = tl.items.iter().position(|i| sel_ids.contains(&i.id)).unwrap_or(0);
     let (original, depth) = (doc.timelines.clone(), nesting_depth(doc));
     let main = &mut doc.timelines[tl_idx];
+    // 整条轨道的内容都进了复合片段：隐藏 / 静音记在里面的轨道上，外面的轨道恢复正常
+    if let Some(f) = main.tracks.get_mut(&host) {
+        f.hidden &= !show;
+        f.muted &= !unmute;
+    }
     main.items.retain(|i| !sel_ids.contains(&i.id));
     let at = first_idx.min(main.items.len());
     main.items.insert(at, c);
@@ -372,8 +391,11 @@ fn nesting_depth(doc: &ProjectDoc) -> usize {
 /// 解包后各内层轨道放到哪条真实轨道。
 ///
 /// 最下层的视频轨放在复合片段所在的轨道（打包时就是从那里拿走的；复合片段挪过轨道则跟着走）；
-/// 其余优先放回同名轨道，该轨道被锁定、已有别的内容或上下顺序不对时新建一条，不压住现有片段。
-fn place_inner_tracks(tl: &mut Timeline, c: &TimelineItem, flat: &Timeline, prefix: &str) -> std::collections::HashMap<String, String> {
+/// 其余优先放回同名轨道，该轨道被锁定、已有别的内容、上下顺序不对，或隐藏 / 静音 / 闪避 / 字幕样式与里面的不同时
+/// 新建一条，不压住现有片段，看到的和听到的也不变。
+///
+/// 主轨开着磁吸又有别的内容时不能换轨道（后面的内容会前移），开关不同也留在主轨：返回的 `Kept` 要记到片段上
+fn place_inner_tracks(tl: &mut Timeline, c: &TimelineItem, flat: &Timeline, prefix: &str) -> (std::collections::HashMap<String, String>, Option<Kept>) {
     use crate::TrackKind;
     let inner: Vec<(&String, &str, &crate::TrackFlags)> = flat
         .track_order
@@ -385,8 +407,24 @@ fn place_inner_tracks(tl: &mut Timeline, c: &TimelineItem, flat: &Timeline, pref
     let home_kind = tl.tracks.get(&home).map(|t| t.kind.clone()).unwrap_or(TrackKind::Video);
     let same_kind = || inner.iter().filter(|(_, _, f)| f.kind == home_kind);
     let host = if home_kind == TrackKind::Video { None } else { same_kind().find(|(_, name, _)| *name == home) }
-        .or_else(|| same_kind().last())
-        .map(|(vt, _, _)| (*vt).clone());
+        .or_else(|| same_kind().last());
+    let is_main = tl.magnetic && crate::magnetic::main_track_id(tl).as_deref() == Some(home.as_str());
+    // 所在轨道上没有别的内容：隐藏 / 静音 / 闪避直接还原到轨道上
+    let only_here = !tl.items.iter().any(|i| i.track_id == home && i.id != c.id);
+    if let Some((_, _, f)) = host.filter(|(_, _, f)| only_here && f.kind != TrackKind::Caption) {
+        if let Some(h) = tl.tracks.get_mut(&home) {
+            (h.hidden, h.muted, h.ducking, h.ducking_db) = (f.hidden, f.muted, f.ducking, f.ducking_db);
+        }
+    }
+    let home_flags = tl.tracks.get(&home).cloned();
+    let alike = |name: &str, f: &crate::TrackFlags| home_flags.as_ref().is_some_and(|h| crate::tracks::plays_alike((name, f), (&home, h)));
+    let host = host.filter(|(_, name, f)| is_main || alike(name, f));
+    let kept = host.zip(home_flags.as_ref()).map(|((vt, _, f), h)| Kept {
+        track: (*vt).clone(),
+        hidden: f.hidden && !h.hidden,
+        muted: f.muted && !h.muted,
+    });
+    let host = host.map(|(vt, _, _)| (*vt).clone());
     let mut placed = std::collections::HashMap::new();
     if let Some(vt) = &host {
         placed.insert(vt.clone(), home.clone());
@@ -409,38 +447,56 @@ fn place_inner_tracks(tl: &mut Timeline, c: &TimelineItem, flat: &Timeline, pref
                 })
             })
         };
-        let reusable = tl.tracks.get(name).is_some_and(|t| t.kind == flags.kind && !t.locked)
+        let reusable = tl.tracks.get(name).is_some_and(|t| !t.locked && crate::tracks::plays_alike((name, flags), (name, t)))
             && !placed.values().any(|t| t == name)
             && (!is_video || index(tl, name) < index(tl, &below))
-            && (flags.kind == TrackKind::Caption || free());
+            && free();
         let target = if reusable {
             name.to_string()
         } else {
-            let letter = match flags.kind {
-                TrackKind::Video => "V",
-                TrackKind::Audio => "A",
-                TrackKind::Caption => "C",
-            };
-            let id = if tl.tracks.contains_key(name) {
-                (1..).map(|n| format!("{letter}{n}")).find(|t| !tl.tracks.contains_key(t)).unwrap_or_default()
-            } else {
-                name.to_string()
-            };
             let at = match flags.kind {
                 TrackKind::Video => index(tl, &below),
                 TrackKind::Audio => tl.track_order.len(),
                 TrackKind::Caption => 0,
             };
-            tl.tracks.insert(id.clone(), crate::TrackFlags { locked: false, ..flags.clone() });
-            tl.track_order.insert(at, id.clone());
-            id
+            crate::tracks::new_track_like(tl, (name, flags), Some(name), at)
         };
         if is_video {
             below = target.clone();
         }
         placed.insert(vt.clone(), target);
     }
-    placed
+    (placed, kept)
+}
+
+/// 留在主轨上的那条内层轨道原来的隐藏 / 静音（主轨本身没有）
+struct Kept {
+    track: String,
+    hidden: bool,
+    muted: bool,
+}
+
+impl Kept {
+    /// 把轨道的隐藏 / 静音记到片段上：不出画面、不出声音，但仍占着位置
+    fn apply(&self, v: &mut TimelineItem) {
+        let silent = self.muted || !has_sound(&v.kind);
+        if self.hidden && silent {
+            v.disabled = true;
+            return;
+        }
+        if self.hidden {
+            v.transform.keyframes.retain(|k| k.prop != "opacity");
+            v.transform.opacity = 0.0;
+        }
+        if self.muted && has_sound(&v.kind) {
+            v.transform.keyframes.retain(|k| k.prop != "volume");
+            v.volume = 0.0;
+        }
+    }
+}
+
+fn has_sound(kind: &ClipKind) -> bool {
+    matches!(kind, ClipKind::Video | ClipKind::Audio | ClipKind::Sequence)
 }
 
 /// 解包一层（打包的逆操作）：内层片段放回时间轴（外层效果已烘焙进内层），里面的复合片段保持完整；
@@ -464,7 +520,7 @@ pub fn unpack_compound(doc: &mut ProjectDoc, timeline_id: &str, compound_id: &st
     let flat = flatten_inner(doc, &solo, MAX_COMPOUND_DEPTH - 1);
     let prefix = format!("{}{VIRTUAL_SEP}{}{VIRTUAL_SEP}", c.track_id, c.id);
     let mut home = tl;
-    let track_of = place_inner_tracks(&mut home, &c, &flat, &prefix);
+    let (track_of, kept) = place_inner_tracks(&mut home, &c, &flat, &prefix);
     let id_prefix = format!("{}{VIRTUAL_SEP}", c.id);
     let strip = |id: &str| format!("{}_{suffix}", id.strip_prefix(&id_prefix).unwrap_or(id));
     let mut unpacked = Vec::new();
@@ -473,6 +529,9 @@ pub fn unpack_compound(doc: &mut ProjectDoc, timeline_id: &str, compound_id: &st
         v.id = strip(&i.id);
         v.track_id = track_of[&i.track_id].clone();
         v.link_group = i.link_group.as_ref().map(|g| strip(g));
+        if let Some(k) = kept.as_ref().filter(|k| k.track == i.track_id) {
+            k.apply(&mut v);
+        }
         unpacked.push(v);
     }
     let mut new_transitions = Vec::new();

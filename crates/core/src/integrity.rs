@@ -103,16 +103,7 @@ pub fn repair(doc: &mut ProjectDoc) -> bool {
         for k in 0..tl.items.len() {
             let (track, kind) = (tl.items[k].track_id.clone(), track_kind_for(&tl.items[k].kind));
             if !tl.tracks.contains_key(&track) {
-                let flags = TrackFlags {
-                    kind,
-                    hidden: false,
-                    muted: false,
-                    locked: false,
-                    collapsed: false,
-                    ducking: false,
-                    ducking_db: -12.0,
-                };
-                tl.tracks.insert(track, flags);
+                tl.tracks.insert(track, TrackFlags::new(kind));
                 changed = true;
             }
         }

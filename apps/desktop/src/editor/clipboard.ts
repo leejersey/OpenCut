@@ -1,7 +1,7 @@
 import { hasCompounds, isCompound, nestingFits } from "./compound.ts";
 import { engineEdit } from "./engine.ts";
 import { relinkPasted } from "./linked.ts";
-import { getActiveTimeline, type MediaAsset, type ProjectDoc, type Timeline, type TimelineItem, type TrackKind } from "./types.ts";
+import { getActiveTimeline, type MediaAsset, type ProjectDoc, type Timeline, type TimelineItem, type TrackFlags, type TrackKind, usesCaptionStyle } from "./types.ts";
 
 /**
  * 剪贴板：片段连同它们离不开的东西（素材、复合片段的子时间轴、片段之间的转场）。
@@ -98,12 +98,20 @@ function bringDependencies(doc: ProjectDoc, clip: ClipboardContent): { doc: Proj
 
 const kindFor = (i: TimelineItem): TrackKind => (i.kind === "audio" ? "audio" : i.kind === "text" ? "caption" : "video");
 
+const EMPTY_TRACK: Omit<TrackFlags, "kind"> = { hidden: false, muted: false, locked: false, collapsed: false };
+
 /**
  * 给复制出来的片段安排轨道：原轨道可用就用原轨道；锁定或不存在时，找同类型、这段时间空着的未锁定轨道，
- * 没有就新建一条。绝不改动锁定轨道，也不压住已有内容。
+ * 没有就新建一条，绝不改动锁定轨道。放在原轨道上压住别的内容时，由 reducer 在磁吸之后统一避让。
  */
 export function placeCopies(tl: Timeline, copies: TimelineItem[]): { tl: Timeline; copies: TimelineItem[] } {
   let next = tl;
+  // 换到的轨道要和原来的效果一样：不会粘进隐藏 / 静音的轨道，字幕与标题的样式也不变
+  const look = (t: Timeline, id: string) => {
+    const f = t.tracks[id];
+    const caption = usesCaptionStyle(t, id);
+    return [Boolean(f?.hidden), Boolean(f?.muted), Boolean(f?.ducking), f?.kind === "video" ? false : caption].join();
+  };
   const placed = new Map<string, TimelineItem>();
   const usable = (id: string, kind: TrackKind) => next.tracks[id]?.kind === kind && !next.tracks[id].locked;
   const keeps = (i: TimelineItem) => {
@@ -117,13 +125,15 @@ export function placeCopies(tl: Timeline, copies: TimelineItem[]): { tl: Timelin
       [...next.items, ...placed.values()].some(
         (o) => o.trackId === id && o.startFrame < i.startFrame + i.durationInFrames && i.startFrame < o.startFrame + o.durationInFrames
       );
-    let trackId = next.trackOrder.find((id) => usable(id, kind) && !busy(id));
+    const captions = kind === "caption" && usesCaptionStyle(tl, i.trackId);
+    let trackId = next.trackOrder.find((id) => usable(id, kind) && !busy(id) && look(next, id) === look({ ...tl, tracks: { [i.trackId]: { ...EMPTY_TRACK, ...tl.tracks[i.trackId], kind } } }, i.trackId));
     if (!trackId) {
       const prefix = kind === "video" ? "V" : kind === "audio" ? "A" : "C";
-      for (let n = 1; !trackId; n += 1) if (!next.tracks[`${prefix}${n}`]) trackId = `${prefix}${n}`;
+      // C1 固定使用字幕样式，不能给标题文字用
+      for (let n = kind === "caption" && !captions ? 2 : 1; !trackId; n += 1) if (!next.tracks[`${prefix}${n}`]) trackId = `${prefix}${n}`;
       next = {
         ...next,
-        tracks: { ...next.tracks, [trackId]: { kind, hidden: false, muted: false, locked: false, collapsed: false } },
+        tracks: { ...next.tracks, [trackId]: { ...EMPTY_TRACK, ...tl.tracks[i.trackId], kind, locked: false, collapsed: false, ...(captions && trackId !== "C1" ? { captions } : {}) } },
         trackOrder: kind === "audio" ? [...next.trackOrder, trackId] : [trackId, ...next.trackOrder],
       };
     }

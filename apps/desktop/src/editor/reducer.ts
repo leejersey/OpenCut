@@ -234,8 +234,37 @@ export function projectReduce(doc: ProjectDoc, action: AtomicAction): ProjectDoc
   if (prevTl.id !== nextTl.id || prevTl === nextTl) return next;
   const enabling = action.type === "tl.setMagnetic" && action.enabled;
   const magnetized = magnetize(prevTl, nextTl, enabling);
-  if (magnetized === nextTl) return next;
-  return { ...next, timelines: next.timelines.map((t) => (t.id === magnetized.id ? magnetized : t)) };
+  // 磁吸会挪动其他片段，避让放在它之后判断
+  const settled = PLACING_ACTION_TYPES.has(action.type) ? avoidOverlaps(magnetized, placedIds(prevTl, nextTl)) : magnetized;
+  if (settled === nextTl) return next;
+  return { ...next, timelines: next.timelines.map((t) => (t.id === settled.id ? settled : t)) };
+}
+
+/** 把片段放到（挪到）轨道上的操作：不能压住同轨已有内容 */
+const PLACING_ACTION_TYPES = new Set<AtomicAction["type"]>(["item.add", "item.move", "item.moveBatch", "item.duplicate", "item.paste"]);
+
+/** 这一次编辑新放进来的、或换过位置 / 轨道的片段 */
+function placedIds(prev: Timeline, next: Timeline): string[] {
+  const before = new Map(prev.items.map((i) => [i.id, i]));
+  return next.items
+    .filter((i) => {
+      const o = before.get(i.id);
+      return o !== i && (!o || o.trackId !== i.trackId || o.startFrame !== i.startFrame);
+    })
+    .map((i) => i.id);
+}
+
+/** 压住别的内容的片段挪到空着的同类轨道或新轨道（规则在 Rust opencut-core::tracks）；先快速判断，没有重叠就不调引擎 */
+function avoidOverlaps(tl: Timeline, ids: string[]): Timeline {
+  if (ids.length === 0) return tl;
+  const placed = new Set(ids);
+  const moved = tl.items.filter((i) => placed.has(i.id));
+  const clash = tl.items.some(
+    (o) =>
+      !placed.has(o.id) &&
+      moved.some((i) => o.trackId === i.trackId && o.startFrame < i.startFrame + i.durationInFrames && i.startFrame < o.startFrame + o.durationInFrames)
+  );
+  return clash ? engineEdit("avoidOverlaps", tl, { itemIds: ids }) : tl;
 }
 
 function reduceAction(doc: ProjectDoc, action: AtomicAction): ProjectDoc {

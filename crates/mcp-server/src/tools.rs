@@ -781,7 +781,19 @@ fn format_transcript_segments_for_agent(resp: &LocalTranscribeResponse) -> Vec<V
     out
 }
 
+/// 保存后的片段（磁吸、避让会改变它的位置和轨道）
+fn saved_clip<'a>(doc: &'a ProjectDoc, id: &str) -> Option<&'a TimelineItem> {
+    doc.timelines.iter().find(|t| t.id == doc.active_timeline_id)?.items.iter().find(|i| i.id == id)
+}
+
 fn load_target_doc(state: &McpServerState) -> Result<ProjectDoc, String> {
+    let doc = read_target_doc(state)?;
+    // 素材可能换过位置（重新链接）：之后按现在的文件判断逐字稿是否还对得上
+    crate::caption_sync::follow_media(&state.store, &doc);
+    Ok(doc)
+}
+
+fn read_target_doc(state: &McpServerState) -> Result<ProjectDoc, String> {
     let id = state.target_project_id()?;
     // 自己的草稿会话期间读写都针对草稿副本；别人的草稿对其他调用方不可见
     if let Some(session) = crate::edit_session::get(&id).filter(|s| s.owner == state.caller.owner()) {
@@ -807,7 +819,12 @@ fn save_and_notify(state: &McpServerState, mut doc: ProjectDoc, expected_rev: u6
             before.timelines.iter().find(|t| t.id == doc.active_timeline_id),
             doc.timelines.iter_mut().find(|t| t.id == before.active_timeline_id),
         ) {
+            let placed = opencut_core::tracks::placed_ids(prev, next);
             opencut_core::magnetic::magnetize(prev, next);
+            // 添加 / 挪动片段不压住同轨已有内容（磁吸会挪动其他片段，放在它之后判断）
+            if matches!(tool.as_str(), "add_clip" | "update_clip") {
+                opencut_core::tracks::avoid_overlaps(next, &placed);
+            }
         }
     }
     // 统一护栏：锁定轨道上的内容不允许被任何工具改动
@@ -824,20 +841,10 @@ fn save_and_notify(state: &McpServerState, mut doc: ProjectDoc, expected_rev: u6
             return Err(format!("本次修改会让工程结构出错，已拒绝：{}", list.join("；")));
         }
     }
-    record_touched(before.as_ref(), &doc, &tool);
-    if crate::edit_session::update_doc(&project_id, &owner, doc.clone(), &tool)? {
-        // 草稿不落盘，只通知界面刷新草稿审阅卡片
-        let _ = state.change_tx.send(format!("draft:{project_id}"));
-        remember_undo(&project_id, &owner, &tool, before, &doc);
-        return Ok(doc);
-    }
-    // 工具（Agent / 逐字稿剪辑等）改工程前先存一个版本，20 秒内的连续修改只存一次
-    let _ = state.store.create_snapshot(&project_id, "tool", Some(tool.as_str()), 20);
-    let saved = state
-        .store
-        .save_project(doc, Some(expected_rev))
-        .map_err(|e| e.to_string())?;
-    let _ = state.change_tx.send(saved.id.clone());
+    let (saved, drafted) = crate::edit_session::write(&state.store, &owner, doc, expected_rev, &tool)?;
+    // 草稿不落盘，只通知界面刷新草稿审阅卡片
+    let _ = state.change_tx.send(if drafted { format!("draft:{project_id}") } else { project_id.clone() });
+    record_touched(before.as_ref(), &saved, &tool);
     remember_undo(&project_id, &owner, &tool, before, &saved);
     Ok(saved)
 }
@@ -916,15 +923,8 @@ fn undo_edits(state: &McpServerState, count: usize) -> Result<Value, String> {
     // 只撤销剪辑内容：期间改过的工程名等保留
     target = ProjectDoc { timelines: target.timelines, assets: target.assets, active_timeline_id: target.active_timeline_id, ..doc.clone() };
     crate::edit_session::prepare(&state.store, &project_id, &owner, doc.revision)?;
-    let saved = if crate::edit_session::update_doc(&project_id, &owner, target.clone(), "undo_edit")? {
-        let _ = state.change_tx.send(format!("draft:{project_id}"));
-        target
-    } else {
-        let _ = state.store.create_snapshot(&project_id, "tool", Some("undo_edit"), 20);
-        let saved = state.store.save_project(target, Some(doc.revision)).map_err(|e| e.to_string())?;
-        let _ = state.change_tx.send(saved.id.clone());
-        saved
-    };
+    let (saved, drafted) = crate::edit_session::write(&state.store, &owner, target, doc.revision, "undo_edit")?;
+    let _ = state.change_tx.send(if drafted { format!("draft:{project_id}") } else { project_id.clone() });
     steps.truncate(steps.len() - undone.len());
     record_touched(Some(&doc), &saved, "undo_edit");
     Ok(json!({
@@ -1330,7 +1330,8 @@ pub fn handle_tool_call(state: &McpServerState, name: &str, args: &Value) -> Val
         crate::activity::tool_start(call_id, name, args);
     }
     let started = std::time::Instant::now();
-    let res = match dispatch_tool(state, name, args) {
+    // 一轮 Agent 停止或结束后，迟到的调用一律不执行（执行到一半的由 `edit_session::write` 拦下）
+    let res = match state.caller.check_running(name).and_then(|_| dispatch_tool(state, name, args)) {
         Ok(res) => res,
         Err(err) => error_result(err),
     };
@@ -1531,7 +1532,7 @@ fn dispatch_tool(state: &McpServerState, name: &str, args: &Value) -> Result<Val
 
             let saved = save_and_notify(state, doc, expected)?;
             Ok(text_result(json!({
-                "clip": item,
+                "clip": saved_clip(&saved, &item.id).unwrap_or(&item),
                 "projectRevision": saved.revision,
             })))
         }
@@ -1662,7 +1663,7 @@ fn dispatch_tool(state: &McpServerState, name: &str, args: &Value) -> Result<Val
             let updated = item.clone();
             let saved = save_and_notify(state, doc, expected)?;
             Ok(text_result(json!({
-                "clip": updated,
+                "clip": saved_clip(&saved, item_id).unwrap_or(&updated),
                 "projectRevision": saved.revision,
             })))
         }
@@ -2639,11 +2640,7 @@ fn dispatch_tool(state: &McpServerState, name: &str, args: &Value) -> Result<Val
 
         "commit_edit_session" => {
             let id = state.target_project_id()?;
-            let session = crate::edit_session::own(&id, &state.caller.owner())?.ok_or_else(|| "当前没有草稿会话".to_string())?;
-            if session.mode != "auto" {
-                return Err("当前为需要用户确认的草稿（manual），请告诉用户在 OpenCut 的 AI 面板中点击「应用」".into());
-            }
-            let saved = crate::edit_session::commit(&state.store, &id)?;
+            let saved = crate::edit_session::commit_own(&state.store, &id, &state.caller.owner())?;
             let _ = state.change_tx.send(saved.id.clone());
             Ok(text_result(json!({ "committed": true, "projectRevision": saved.revision })))
         }

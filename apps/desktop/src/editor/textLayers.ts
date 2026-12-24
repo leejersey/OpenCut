@@ -1,5 +1,5 @@
 import { captionStyleOf } from "./captions.ts";
-import type { CaptionStyle, Timeline, TimelineItem } from "./types.ts";
+import { usesCaptionStyle, type CaptionStyle, type Timeline, type TimelineItem } from "./types.ts";
 
 /** 画好的一条文字（位置与尺寸为占画面的比例） */
 export interface RenderedText {
@@ -21,11 +21,11 @@ export interface TextLayerRequest {
 /** 预览文字图的最长边；排版只按比例换算，分辨率不影响换行 */
 const MAX_SIDE = 1920;
 
-/** 与合成器一致：C1 用时间轴字幕样式，其他文字层用默认样式；内容为空时不画 */
+/** 与合成器一致：字幕轨用时间轴字幕样式，其他文字层用默认样式；内容为空时不画 */
 export function textLayerRequest(item: TimelineItem, timeline: Timeline): TextLayerRequest | null {
   const text = item.text ?? item.label ?? "";
   if (item.kind !== "text" || !text.trim()) return null;
-  const style = item.trackId === "C1" ? captionStyleOf(timeline) : null;
+  const style = usesCaptionStyle(timeline, item.trackId) ? captionStyleOf(timeline) : null;
   const k = Math.min(1, MAX_SIDE / Math.max(timeline.width, timeline.height, 1));
   const width = Math.max(2, Math.round(timeline.width * k));
   const height = Math.max(2, Math.round(timeline.height * k));

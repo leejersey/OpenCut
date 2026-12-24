@@ -25,12 +25,13 @@ function setup() {
   const draft = makeDraft(createLocalProjectDoc("主轨磁吸"));
   draft.dispatch({ type: "tl.setMagnetic", enabled: false }); // 先自由摆好布局，再开启磁吸
   const src = video("talk", 30);
-  const a = draft.addAssetToTimeline(src, { trackId: "V1", startFrame: 0 });
-  const b = draft.addAssetToTimeline(src, { trackId: "V1", startFrame: 300 });
-  const c = draft.addAssetToTimeline(src, { trackId: "V1", startFrame: 600 });
-  draft.dispatch({ type: "item.update", itemId: a.id, patch: { durationInFrames: 300, srcInFrame: 0 } });
-  draft.dispatch({ type: "item.update", itemId: b.id, patch: { durationInFrames: 300, srcInFrame: 300 } });
-  draft.dispatch({ type: "item.update", itemId: c.id, patch: { durationInFrames: 300, srcInFrame: 600 } });
+  // 放一段裁一段：下一段放进来时不压住前一段
+  const place = (start: number) => {
+    const clip = draft.addAssetToTimeline(src, { trackId: "V1", startFrame: start });
+    draft.dispatch({ type: "item.update", itemId: clip.id, patch: { durationInFrames: 300, srcInFrame: start } });
+    return clip;
+  };
+  const [a, b, c] = [place(0), place(300), place(600)];
   const broll = draft.addAssetToTimeline(video("broll", 2), { trackId: "V2", startFrame: 400 });
   const caption = buildTextClip(draft.doc, "字幕", 700, 60);
   draft.dispatch({ type: "item.add", item: caption });

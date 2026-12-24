@@ -3,12 +3,12 @@
   "name": "分割普通片段",
   "doc": {
    "version": 3,
-   "id": "proj_e91277cd4a0042989f4d5cdd30641fab",
+   "id": "proj_7efadcb2a516496d94959d25840a44b3",
    "name": "一致性",
    "revision": 1,
-   "createdAt": "2026-12-21T13:49:38.958Z",
-   "updatedAt": "2026-12-21T13:49:38.958Z",
-   "activeTimelineId": "tl_3b69407381b14330a9bd0e6350716644",
+   "createdAt": "2026-12-24T14:07:49.723Z",
+   "updatedAt": "2026-12-24T14:07:49.723Z",
+   "activeTimelineId": "tl_3f774ea862884f6aa33ee7729de075a5",
    "assets": [
     {
      "id": "talk",
@@ -23,7 +23,7 @@
    ],
    "timelines": [
     {
-     "id": "tl_3b69407381b14330a9bd0e6350716644",
+     "id": "tl_3f774ea862884f6aa33ee7729de075a5",
      "name": "主时间轴",
      "order": 0,
      "fps": 30,
@@ -355,12 +355,12 @@
   "name": "分割带分离原声的片段（关联音频一起切）",
   "doc": {
    "version": 3,
-   "id": "proj_3919096d717b4554a985a63f26174b70",
+   "id": "proj_b32e5ee22d364c9ba50146025a250cd5",
    "name": "一致性",
    "revision": 1,
-   "createdAt": "2026-12-21T13:49:38.959Z",
-   "updatedAt": "2026-12-21T13:49:38.959Z",
-   "activeTimelineId": "tl_da1da973681e4d419abd25971d3fc94b",
+   "createdAt": "2026-12-24T14:07:49.725Z",
+   "updatedAt": "2026-12-24T14:07:49.725Z",
+   "activeTimelineId": "tl_0c3afebd09fb439ab597fce843159cfa",
    "assets": [
     {
      "id": "talk",
@@ -375,7 +375,7 @@
    ],
    "timelines": [
     {
-     "id": "tl_da1da973681e4d419abd25971d3fc94b",
+     "id": "tl_0c3afebd09fb439ab597fce843159cfa",
      "name": "主时间轴",
      "order": 0,
      "fps": 30,
@@ -674,12 +674,12 @@
   "name": "分割锁定轨道上的片段（拒绝）",
   "doc": {
    "version": 3,
-   "id": "proj_ef3280a67bda4f0886b48abe9c5ce9f0",
+   "id": "proj_d9d889d252384e81853c76f514a7d84d",
    "name": "一致性",
    "revision": 1,
-   "createdAt": "2026-12-21T13:49:38.959Z",
-   "updatedAt": "2026-12-21T13:49:38.959Z",
-   "activeTimelineId": "tl_a494a4ddf2f240c2b798908d0c15efc0",
+   "createdAt": "2026-12-24T14:07:49.725Z",
+   "updatedAt": "2026-12-24T14:07:49.725Z",
+   "activeTimelineId": "tl_67bf04eeba9c40a39f61e7605d72460f",
    "assets": [
     {
      "id": "talk",
@@ -694,7 +694,7 @@
    ],
    "timelines": [
     {
-     "id": "tl_a494a4ddf2f240c2b798908d0c15efc0",
+     "id": "tl_67bf04eeba9c40a39f61e7605d72460f",
      "name": "主时间轴",
      "order": 0,
      "fps": 30,
@@ -1011,12 +1011,12 @@
   "name": "删除主轨中间片段（磁吸：后面内容前移补位）",
   "doc": {
    "version": 3,
-   "id": "proj_8ec04feec2f041a5802e40ce744fb94f",
+   "id": "proj_79bb88426a0e43c78eb20d5f0a6c1f2e",
    "name": "一致性",
    "revision": 1,
-   "createdAt": "2026-12-21T13:49:38.959Z",
-   "updatedAt": "2026-12-21T13:49:38.959Z",
-   "activeTimelineId": "tl_5215f807f23a4baa8443736b8d867bf9",
+   "createdAt": "2026-12-24T14:07:49.725Z",
+   "updatedAt": "2026-12-24T14:07:49.725Z",
+   "activeTimelineId": "tl_7e58ded2e18242cabb11728ef3a375ca",
    "assets": [
     {
      "id": "talk",
@@ -1031,7 +1031,7 @@
    ],
    "timelines": [
     {
-     "id": "tl_5215f807f23a4baa8443736b8d867bf9",
+     "id": "tl_7e58ded2e18242cabb11728ef3a375ca",
      "name": "主时间轴",
      "order": 0,
      "fps": 30,
@@ -1332,12 +1332,12 @@
   "name": "删除主轨片段（关闭磁吸：保留空隙）",
   "doc": {
    "version": 3,
-   "id": "proj_492e3122efd04c89be3d53fb4bb1b3a9",
+   "id": "proj_232e15e9c03d45a599dfcb7dfa37d9f6",
    "name": "一致性",
    "revision": 1,
-   "createdAt": "2026-12-21T13:49:38.959Z",
-   "updatedAt": "2026-12-21T13:49:38.959Z",
-   "activeTimelineId": "tl_611381deea944d9494822e2a2a63f5b9",
+   "createdAt": "2026-12-24T14:07:49.725Z",
+   "updatedAt": "2026-12-24T14:07:49.725Z",
+   "activeTimelineId": "tl_aa775751195248dda145b7b10f230471",
    "assets": [
     {
      "id": "talk",
@@ -1352,7 +1352,7 @@
    ],
    "timelines": [
     {
-     "id": "tl_611381deea944d9494822e2a2a63f5b9",
+     "id": "tl_aa775751195248dda145b7b10f230471",
      "name": "主时间轴",
      "order": 0,
      "fps": 30,
@@ -1654,12 +1654,12 @@
   "name": "删除带分离原声的片段（关联音频一起删）",
   "doc": {
    "version": 3,
-   "id": "proj_be3395ff9f7448cf85fe616895cddfef",
+   "id": "proj_f1c87be9ae2742f8a013a0e09c2b6cea",
    "name": "一致性",
    "revision": 1,
-   "createdAt": "2026-12-21T13:49:38.959Z",
-   "updatedAt": "2026-12-21T13:49:38.959Z",
-   "activeTimelineId": "tl_93151505eebf47a1872a4380fb0823aa",
+   "createdAt": "2026-12-24T14:07:49.725Z",
+   "updatedAt": "2026-12-24T14:07:49.725Z",
+   "activeTimelineId": "tl_8885eb7be14e4d13beadeec7c3cbb8ee",
    "assets": [
     {
      "id": "talk",
@@ -1674,7 +1674,7 @@
    ],
    "timelines": [
     {
-     "id": "tl_93151505eebf47a1872a4380fb0823aa",
+     "id": "tl_8885eb7be14e4d13beadeec7c3cbb8ee",
      "name": "主时间轴",
      "order": 0,
      "fps": 30,
@@ -1912,12 +1912,12 @@
   "name": "删除 B-Roll（非主轨，不影响主轨）",
   "doc": {
    "version": 3,
-   "id": "proj_8df25c68c1ff40c6941a9739acd02919",
+   "id": "proj_d6f60f13508d4b2081dbaaa5a924fe8e",
    "name": "一致性",
    "revision": 1,
-   "createdAt": "2026-12-21T13:49:38.960Z",
-   "updatedAt": "2026-12-21T13:49:38.960Z",
-   "activeTimelineId": "tl_25d88ec14b9f49a582f19e5ca5736471",
+   "createdAt": "2026-12-24T14:07:49.725Z",
+   "updatedAt": "2026-12-24T14:07:49.725Z",
+   "activeTimelineId": "tl_a0db4d8dabf145a4812f9dedc97f315e",
    "assets": [
     {
      "id": "talk",
@@ -1932,7 +1932,7 @@
    ],
    "timelines": [
     {
-     "id": "tl_25d88ec14b9f49a582f19e5ca5736471",
+     "id": "tl_a0db4d8dabf145a4812f9dedc97f315e",
      "name": "主时间轴",
      "order": 0,
      "fps": 30,
@@ -2233,12 +2233,12 @@
   "name": "波纹删除主轨中间片段",
   "doc": {
    "version": 3,
-   "id": "proj_a77125f8314242bd8d96b53ebd2ff845",
+   "id": "proj_0c86f27d24f040af86ca35fd39c038ed",
    "name": "一致性",
    "revision": 1,
-   "createdAt": "2026-12-21T13:49:38.960Z",
-   "updatedAt": "2026-12-21T13:49:38.960Z",
-   "activeTimelineId": "tl_4d63965c109f4dafac045cdea0b5a475",
+   "createdAt": "2026-12-24T14:07:49.725Z",
+   "updatedAt": "2026-12-24T14:07:49.725Z",
+   "activeTimelineId": "tl_07999eb62b9d4f70806989c44e161eb0",
    "assets": [
     {
      "id": "talk",
@@ -2253,7 +2253,7 @@
    ],
    "timelines": [
     {
-     "id": "tl_4d63965c109f4dafac045cdea0b5a475",
+     "id": "tl_07999eb62b9d4f70806989c44e161eb0",
      "name": "主时间轴",
      "order": 0,
      "fps": 30,
@@ -2554,12 +2554,12 @@
   "name": "波纹删除带分离原声的片段",
   "doc": {
    "version": 3,
-   "id": "proj_309beff237a64856b276eef29e27c270",
+   "id": "proj_d817460e82a94507a3accd3104cbe739",
    "name": "一致性",
    "revision": 1,
-   "createdAt": "2026-12-21T13:49:38.960Z",
-   "updatedAt": "2026-12-21T13:49:38.960Z",
-   "activeTimelineId": "tl_effe69aa1067412698876b5b6264d4fe",
+   "createdAt": "2026-12-24T14:07:49.725Z",
+   "updatedAt": "2026-12-24T14:07:49.725Z",
+   "activeTimelineId": "tl_fda8dac0572441c694d57146602393e7",
    "assets": [
     {
      "id": "talk",
@@ -2574,7 +2574,7 @@
    ],
    "timelines": [
     {
-     "id": "tl_effe69aa1067412698876b5b6264d4fe",
+     "id": "tl_fda8dac0572441c694d57146602393e7",
      "name": "主时间轴",
      "order": 0,
      "fps": 30,
@@ -2812,12 +2812,12 @@
   "name": "套用子弹时间曲线（时长变化，后面内容顺延）",
   "doc": {
    "version": 3,
-   "id": "proj_3c9a5d1a46b9460da1a0e579e02093c1",
+   "id": "proj_22a840bc735c48f0bd66eac496637caf",
    "name": "一致性",
    "revision": 1,
-   "createdAt": "2026-12-21T13:49:38.960Z",
-   "updatedAt": "2026-12-21T13:49:38.960Z",
-   "activeTimelineId": "tl_221628672c6b43b9a902ccec2bd02ee8",
+   "createdAt": "2026-12-24T14:07:49.725Z",
+   "updatedAt": "2026-12-24T14:07:49.725Z",
+   "activeTimelineId": "tl_ee5a63a72da54d69aaca5d401c3df683",
    "assets": [
     {
      "id": "talk",
@@ -2832,7 +2832,7 @@
    ],
    "timelines": [
     {
-     "id": "tl_221628672c6b43b9a902ccec2bd02ee8",
+     "id": "tl_ee5a63a72da54d69aaca5d401c3df683",
      "name": "主时间轴",
      "order": 0,
      "fps": 30,
@@ -3170,12 +3170,12 @@
   "name": "删除主轨第一个片段",
   "doc": {
    "version": 3,
-   "id": "proj_4e02a77a37ca403b83ad3fb6ae3039fd",
+   "id": "proj_683a426ab5b8434f83f2a6c166e9f4b9",
    "name": "一致性",
    "revision": 1,
-   "createdAt": "2026-12-21T13:49:38.960Z",
-   "updatedAt": "2026-12-21T13:49:38.960Z",
-   "activeTimelineId": "tl_a4df52bc20ae49dd9d9b35004250e31a",
+   "createdAt": "2026-12-24T14:07:49.725Z",
+   "updatedAt": "2026-12-24T14:07:49.725Z",
+   "activeTimelineId": "tl_300c3d8e400f4459937f21fb1a583691",
    "assets": [
     {
      "id": "talk",
@@ -3190,7 +3190,7 @@
    ],
    "timelines": [
     {
-     "id": "tl_a4df52bc20ae49dd9d9b35004250e31a",
+     "id": "tl_300c3d8e400f4459937f21fb1a583691",
      "name": "主时间轴",
      "order": 0,
      "fps": 30,
@@ -3491,12 +3491,12 @@
   "name": "波纹删除非主轨片段（只影响本轨）",
   "doc": {
    "version": 3,
-   "id": "proj_092cf77a74c645b8a7bdd5677976dfd6",
+   "id": "proj_890538b605674bd5ad3be1344fcd14ed",
    "name": "一致性",
    "revision": 1,
-   "createdAt": "2026-12-21T13:49:38.960Z",
-   "updatedAt": "2026-12-21T13:49:38.960Z",
-   "activeTimelineId": "tl_08dcd79a96c9408e915d2a7f421e2172",
+   "createdAt": "2026-12-24T14:07:49.725Z",
+   "updatedAt": "2026-12-24T14:07:49.725Z",
+   "activeTimelineId": "tl_a9b13a8fb3a649ab8be209f9e9c5b047",
    "assets": [
     {
      "id": "talk",
@@ -3511,7 +3511,7 @@
    ],
    "timelines": [
     {
-     "id": "tl_08dcd79a96c9408e915d2a7f421e2172",
+     "id": "tl_a9b13a8fb3a649ab8be209f9e9c5b047",
      "name": "主时间轴",
      "order": 0,
      "fps": 30,
@@ -3764,12 +3764,12 @@
   "name": "解包复合片段",
   "doc": {
    "version": 3,
-   "id": "proj_8d258100698642ddb7fed53a95ec985a",
+   "id": "proj_2df185701e924cb896d5a89123454e7c",
    "name": "一致性",
    "revision": 1,
-   "createdAt": "2026-12-21T13:49:38.960Z",
-   "updatedAt": "2026-12-21T13:49:38.960Z",
-   "activeTimelineId": "tl_8989346abdb2400dab80515405807655",
+   "createdAt": "2026-12-24T14:07:49.725Z",
+   "updatedAt": "2026-12-24T14:07:49.725Z",
+   "activeTimelineId": "tl_5ab0c556e86f4f77805cce0d134d47a1",
    "assets": [
     {
      "id": "talk",
@@ -3784,7 +3784,7 @@
    ],
    "timelines": [
     {
-     "id": "tl_8989346abdb2400dab80515405807655",
+     "id": "tl_5ab0c556e86f4f77805cce0d134d47a1",
      "name": "主时间轴",
      "order": 0,
      "fps": 30,
@@ -3798,76 +3798,93 @@
       "A2"
      ],
      "tracks": {
-      "C1": {
-       "kind": "caption",
-       "hidden": false,
-       "muted": false,
-       "locked": false,
-       "collapsed": false
-      },
-      "V2": {
-       "kind": "video",
-       "hidden": false,
-       "muted": false,
-       "locked": false,
-       "collapsed": false
-      },
-      "V1": {
-       "kind": "video",
-       "hidden": false,
-       "muted": false,
-       "locked": false,
-       "collapsed": false
-      },
       "A1": {
        "kind": "audio",
        "hidden": false,
        "muted": false,
        "locked": false,
-       "collapsed": false
+       "collapsed": false,
+       "ducking": false,
+       "duckingDb": -12
       },
       "A2": {
        "kind": "audio",
        "hidden": false,
        "muted": false,
        "locked": false,
-       "collapsed": false
+       "collapsed": false,
+       "ducking": false,
+       "duckingDb": -12
+      },
+      "C1": {
+       "kind": "caption",
+       "hidden": false,
+       "muted": false,
+       "locked": false,
+       "collapsed": false,
+       "ducking": false,
+       "duckingDb": -12
+      },
+      "V1": {
+       "kind": "video",
+       "hidden": false,
+       "muted": false,
+       "locked": false,
+       "collapsed": false,
+       "ducking": false,
+       "duckingDb": -12
+      },
+      "V2": {
+       "kind": "video",
+       "hidden": false,
+       "muted": false,
+       "locked": false,
+       "collapsed": false,
+       "ducking": false,
+       "duckingDb": -12
       }
      },
      "items": [
       {
-       "id": "C",
-       "kind": "sequence",
-       "trackId": "V1",
-       "startFrame": 0,
+       "audioDetached": false,
+       "disabled": false,
        "durationInFrames": 180,
-       "srcInFrame": 0,
-       "playbackRate": 1,
-       "sourceAssetId": "sub",
-       "text": null,
-       "transform": {
-        "x": 0,
-        "y": 0,
-        "scaleX": 1,
-        "scaleY": 1,
-        "rotation": 0,
-        "opacity": 1
-       },
-       "filters": {
-        "brightness": 1,
-        "contrast": 1,
-        "saturation": 1,
-        "blur": 0
-       },
-       "volume": 1,
        "fadeInFrames": 0,
        "fadeOutFrames": 0,
-       "disabled": false,
+       "filters": {
+        "blur": 0,
+        "brightness": 1,
+        "contrast": 1,
+        "lutPath": null,
+        "lutStrength": 1,
+        "saturation": 1
+       },
+       "id": "C",
+       "kind": "sequence",
        "label": "复合片段 1",
        "linkGroup": null,
-       "audioDetached": false,
+       "playbackRate": 1,
        "preservePitch": true,
-       "reversedFrom": null
+       "reversedFrom": null,
+       "sourceAssetId": "sub",
+       "srcInFrame": 0,
+       "startFrame": 0,
+       "text": null,
+       "trackId": "V1",
+       "transform": {
+        "cropBottom": 0,
+        "cropLeft": 0,
+        "cropRight": 0,
+        "cropTop": 0,
+        "keyframes": [],
+        "opacity": 1,
+        "rotation": 0,
+        "scaleX": 1,
+        "scaleY": 1,
+        "x": 0,
+        "y": 0
+       },
+       "volume": 1
       },
       {
        "id": "c",
@@ -3885,13 +3902,20 @@
         "scaleX": 1,
         "scaleY": 1,
         "rotation": 0,
-        "opacity": 1
+        "opacity": 1,
+        "cropBottom": 0,
+        "cropLeft": 0,
+        "cropRight": 0,
+        "cropTop": 0,
+        "keyframes": []
        },
        "filters": {
         "brightness": 1,
         "contrast": 1,
         "saturation": 1,
-        "blur": 0
+        "blur": 0,
+        "lutPath": null,
+        "lutStrength": 1
        },
        "volume": 1,
        "fadeInFrames": 0,
@@ -3900,7 +3924,8 @@
        "label": "c",
        "linkGroup": null,
        "audioDetached": false,
-       "preservePitch": true
+       "preservePitch": true,
+       "reversedFrom": null
       },
       {
        "id": "broll",
@@ -3918,13 +3943,20 @@
         "scaleX": 1,
         "scaleY": 1,
         "rotation": 0,
-        "opacity": 1
+        "opacity": 1,
+        "cropBottom": 0,
+        "cropLeft": 0,
+        "cropRight": 0,
+        "cropTop": 0,
+        "keyframes": []
        },
        "filters": {
         "brightness": 1,
         "contrast": 1,
         "saturation": 1,
-        "blur": 0
+        "blur": 0,
+        "lutPath": null,
+        "lutStrength": 1
        },
        "volume": 1,
        "fadeInFrames": 0,
@@ -3933,7 +3965,8 @@
        "label": "broll",
        "linkGroup": null,
        "audioDetached": false,
-       "preservePitch": true
+       "preservePitch": true,
+       "reversedFrom": null
       },
       {
        "id": "bgm",
@@ -3951,13 +3984,20 @@
         "scaleX": 1,
         "scaleY": 1,
         "rotation": 0,
-        "opacity": 1
+        "opacity": 1,
+        "cropBottom": 0,
+        "cropLeft": 0,
+        "cropRight": 0,
+        "cropTop": 0,
+        "keyframes": []
        },
        "filters": {
         "brightness": 1,
         "contrast": 1,
         "saturation": 1,
-        "blur": 0
+        "blur": 0,
+        "lutPath": null,
+        "lutStrength": 1
        },
        "volume": 1,
        "fadeInFrames": 0,
@@ -3966,7 +4006,8 @@
        "label": "bgm",
        "linkGroup": null,
        "audioDetached": false,
-       "preservePitch": true
+       "preservePitch": true,
+       "reversedFrom": null
       }
      ],
      "transitions": [],
@@ -3975,101 +4016,145 @@
      "selectedId": "C",
      "selectedIds": [
       "C"
-     ]
+     ],
+     "captionStyle": {
+      "background": "#080A10B2",
+      "bold": true,
+      "color": "#FFFFFF",
+      "fontScale": 0.058,
+      "maxWidth": 0.84,
+      "positionY": 0.86,
+      "preset": "boxed",
+      "shadow": true,
+      "strokeColor": "#000000",
+      "strokeWidth": 0
+     },
+     "magnetic": true
     },
     {
+     "captionStyle": {
+      "background": "#080A10B2",
+      "bold": true,
+      "color": "#FFFFFF",
+      "fontScale": 0.058,
+      "maxWidth": 0.84,
+      "positionY": 0.86,
+      "preset": "boxed",
+      "shadow": true,
+      "strokeColor": "#000000",
+      "strokeWidth": 0
+     },
+     "captionsHidden": false,
+     "fps": 30,
+     "height": 1080,
      "id": "sub",
+     "isCompound": true,
+     "items": [
+      {
+       "audioDetached": false,
+       "disabled": false,
+       "durationInFrames": 90,
+       "fadeInFrames": 0,
+       "fadeOutFrames": 0,
+       "filters": {
+        "blur": 0,
+        "brightness": 1,
+        "contrast": 1,
+        "lutPath": null,
+        "lutStrength": 1,
+        "saturation": 1
+       },
+       "id": "a",
+       "kind": "video",
+       "label": "a",
+       "linkGroup": null,
+       "playbackRate": 1,
+       "preservePitch": true,
+       "reversedFrom": null,
+       "sourceAssetId": "talk",
+       "srcInFrame": 0,
+       "startFrame": 0,
+       "text": null,
+       "trackId": "V1",
+       "transform": {
+        "cropBottom": 0,
+        "cropLeft": 0,
+        "cropRight": 0,
+        "cropTop": 0,
+        "keyframes": [],
+        "opacity": 1,
+        "rotation": 0,
+        "scaleX": 1,
+        "scaleY": 1,
+        "x": 0,
+        "y": 0
+       },
+       "volume": 1
+      },
+      {
+       "audioDetached": false,
+       "disabled": false,
+       "durationInFrames": 90,
+       "fadeInFrames": 0,
+       "fadeOutFrames": 0,
+       "filters": {
+        "blur": 0,
+        "brightness": 1,
+        "contrast": 1,
+        "lutPath": null,
+        "lutStrength": 1,
+        "saturation": 1
+       },
+       "id": "b",
+       "kind": "video",
+       "label": "b",
+       "linkGroup": null,
+       "playbackRate": 1,
+       "preservePitch": true,
+       "reversedFrom": null,
+       "sourceAssetId": "talk",
+       "srcInFrame": 300,
+       "startFrame": 90,
+       "text": null,
+       "trackId": "V1",
+       "transform": {
+        "cropBottom": 0,
+        "cropLeft": 0,
+        "cropRight": 0,
+        "cropTop": 0,
+        "keyframes": [],
+        "opacity": 1,
+        "rotation": 0,
+        "scaleX": 1,
+        "scaleY": 1,
+        "x": 0,
+        "y": 0
+       },
+       "volume": 1
+      }
+     ],
+     "magnetic": true,
+     "markers": [],
      "name": "复合片段 1",
      "order": 1,
-     "fps": 30,
-     "width": 1920,
-     "height": 1080,
+     "selectedId": null,
+     "selectedIds": [],
      "trackOrder": [
       "V1"
      ],
      "tracks": {
       "V1": {
-       "kind": "video",
+       "collapsed": false,
+       "ducking": false,
+       "duckingDb": -12,
        "hidden": false,
-       "muted": false,
+       "kind": "video",
        "locked": false,
-       "collapsed": false
+       "muted": false
       }
      },
-     "items": [
-      {
-       "id": "a",
-       "kind": "video",
-       "trackId": "V1",
-       "startFrame": 0,
-       "durationInFrames": 90,
-       "srcInFrame": 0,
-       "playbackRate": 1,
-       "sourceAssetId": "talk",
-       "text": null,
-       "transform": {
-        "x": 0,
-        "y": 0,
-        "scaleX": 1,
-        "scaleY": 1,
-        "rotation": 0,
-        "opacity": 1
-       },
-       "filters": {
-        "brightness": 1,
-        "contrast": 1,
-        "saturation": 1,
-        "blur": 0
-       },
-       "volume": 1,
-       "fadeInFrames": 0,
-       "fadeOutFrames": 0,
-       "disabled": false,
-       "label": "a",
-       "linkGroup": null,
-       "audioDetached": false,
-       "preservePitch": true
-      },
-      {
-       "id": "b",
-       "kind": "video",
-       "trackId": "V1",
-       "startFrame": 90,
-       "durationInFrames": 90,
-       "srcInFrame": 300,
-       "playbackRate": 1,
-       "sourceAssetId": "talk",
-       "text": null,
-       "transform": {
-        "x": 0,
-        "y": 0,
-        "scaleX": 1,
-        "scaleY": 1,
-        "rotation": 0,
-        "opacity": 1
-       },
-       "filters": {
-        "brightness": 1,
-        "contrast": 1,
-        "saturation": 1,
-        "blur": 0
-       },
-       "volume": 1,
-       "fadeInFrames": 0,
-       "fadeOutFrames": 0,
-       "disabled": false,
-       "label": "b",
-       "linkGroup": null,
-       "audioDetached": false,
-       "preservePitch": true
-      }
-     ],
      "transitions": [],
-     "markers": [],
-     "captionsHidden": false,
-     "selectedId": null,
-     "selectedIds": [],
-     "isCompound": true
+     "width": 1920
     }
    ]
   },
@@ -4164,12 +4249,12 @@
   "name": "分离音频",
   "doc": {
    "version": 3,
-   "id": "proj_2db94fa94274410e9a4073347a5e5db1",
+   "id": "proj_834d8ce50600485789d2ee664ec91215",
    "name": "一致性",
    "revision": 1,
-   "createdAt": "2026-12-21T13:49:38.966Z",
-   "updatedAt": "2026-12-21T13:49:38.966Z",
-   "activeTimelineId": "tl_7ebc85d018204e6eacf92ca17a7beca4",
+   "createdAt": "2026-12-24T14:07:49.761Z",
+   "updatedAt": "2026-12-24T14:07:49.761Z",
+   "activeTimelineId": "tl_82aac859f72747d2a59f4a877f4288f6",
    "assets": [
     {
      "id": "talk",
@@ -4184,7 +4269,7 @@
    ],
    "timelines": [
     {
-     "id": "tl_7ebc85d018204e6eacf92ca17a7beca4",
+     "id": "tl_82aac859f72747d2a59f4a877f4288f6",
      "name": "主时间轴",
      "order": 0,
      "fps": 30,
@@ -4517,12 +4602,12 @@
   "name": "J 剪辑（下一段声音先进 15 帧）",
   "doc": {
    "version": 3,
-   "id": "proj_12b48c543ccb49729187de5e9d336c3f",
+   "id": "proj_19baae5b1b75417d9bac2a9ea0e8c7db",
    "name": "一致性",
    "revision": 1,
-   "createdAt": "2026-12-21T13:49:38.966Z",
-   "updatedAt": "2026-12-21T13:49:38.966Z",
-   "activeTimelineId": "tl_6446fdf57fcb48289ea754bac3d56131",
+   "createdAt": "2026-12-24T14:07:49.761Z",
+   "updatedAt": "2026-12-24T14:07:49.761Z",
+   "activeTimelineId": "tl_759f6c3a91cc444592d91137a77beec0",
    "assets": [
     {
      "id": "talk",
@@ -4537,7 +4622,7 @@
    ],
    "timelines": [
     {
-     "id": "tl_6446fdf57fcb48289ea754bac3d56131",
+     "id": "tl_759f6c3a91cc444592d91137a77beec0",
      "name": "主时间轴",
      "order": 0,
      "fps": 30,
@@ -4885,12 +4970,12 @@
   "name": "L 剪辑（上一段声音延续 15 帧）",
   "doc": {
    "version": 3,
-   "id": "proj_984531ee04ee49ab81f3926366231be9",
+   "id": "proj_2da71b53d91d4ab2913d7f25e55bfa4e",
    "name": "一致性",
    "revision": 1,
-   "createdAt": "2026-12-21T13:49:38.966Z",
-   "updatedAt": "2026-12-21T13:49:38.966Z",
-   "activeTimelineId": "tl_4127a4aaa03042efbe996793a52b534a",
+   "createdAt": "2026-12-24T14:07:49.761Z",
+   "updatedAt": "2026-12-24T14:07:49.761Z",
+   "activeTimelineId": "tl_c2df8168743841d88693a65122998290",
    "assets": [
     {
      "id": "talk",
@@ -4905,7 +4990,7 @@
    ],
    "timelines": [
     {
-     "id": "tl_4127a4aaa03042efbe996793a52b534a",
+     "id": "tl_c2df8168743841d88693a65122998290",
      "name": "主时间轴",
      "order": 0,
      "fps": 30,
@@ -5253,12 +5338,12 @@
   "name": "打包两个主轨片段为复合片段",
   "doc": {
    "version": 3,
-   "id": "proj_a1d1522350564c30a6a8bfd731e3e48f",
+   "id": "proj_b028d637841f49ef8d82f0305ef7d5e0",
    "name": "一致性",
    "revision": 1,
-   "createdAt": "2026-12-21T13:49:38.966Z",
-   "updatedAt": "2026-12-21T13:49:38.966Z",
-   "activeTimelineId": "tl_240ecea816a544ffa0147b2cb497e2e5",
+   "createdAt": "2026-12-24T14:07:49.761Z",
+   "updatedAt": "2026-12-24T14:07:49.761Z",
+   "activeTimelineId": "tl_958cd02b72954c64b4fd06518684eb2f",
    "assets": [
     {
      "id": "talk",
@@ -5273,7 +5358,7 @@
    ],
    "timelines": [
     {
-     "id": "tl_240ecea816a544ffa0147b2cb497e2e5",
+     "id": "tl_958cd02b72954c64b4fd06518684eb2f",
      "name": "主时间轴",
      "order": 0,
      "fps": 30,
@@ -5589,6 +5674,746 @@
      "track": "V2",
      "kind": "video",
      "start": 200,
+     "dur": 40,
+     "src": 0,
+     "rate": 1,
+     "asset": "talk",
+     "group": null,
+     "detached": false,
+     "fadeIn": 0,
+     "fadeOut": 0,
+     "keys": [],
+     "inner": null
+    }
+   ],
+   "markers": []
+  }
+ },
+ {
+  "name": "添加片段压住 B-Roll（放到上方新轨道，原内容不动）",
+  "doc": {
+   "version": 3,
+   "id": "proj_575d15b0daa74976909e1a34372c48ca",
+   "name": "一致性",
+   "revision": 1,
+   "createdAt": "2026-12-24T14:07:49.761Z",
+   "updatedAt": "2026-12-24T14:07:49.761Z",
+   "activeTimelineId": "tl_c3e7dd03393e4cc9bd228d8b3121d8a7",
+   "assets": [
+    {
+     "id": "talk",
+     "kind": "video",
+     "name": "talk.mp4",
+     "src": "/talk.mp4",
+     "durationSec": 600,
+     "fps": 30,
+     "width": 1920,
+     "height": 1080
+    }
+   ],
+   "timelines": [
+    {
+     "id": "tl_c3e7dd03393e4cc9bd228d8b3121d8a7",
+     "name": "主时间轴",
+     "order": 0,
+     "fps": 30,
+     "width": 1920,
+     "height": 1080,
+     "trackOrder": [
+      "C1",
+      "V2",
+      "V1",
+      "A1",
+      "A2"
+     ],
+     "tracks": {
+      "C1": {
+       "kind": "caption",
+       "hidden": false,
+       "muted": false,
+       "locked": false,
+       "collapsed": false
+      },
+      "V2": {
+       "kind": "video",
+       "hidden": false,
+       "muted": false,
+       "locked": false,
+       "collapsed": false
+      },
+      "V1": {
+       "kind": "video",
+       "hidden": false,
+       "muted": false,
+       "locked": false,
+       "collapsed": false
+      },
+      "A1": {
+       "kind": "audio",
+       "hidden": false,
+       "muted": false,
+       "locked": false,
+       "collapsed": false
+      },
+      "A2": {
+       "kind": "audio",
+       "hidden": false,
+       "muted": false,
+       "locked": false,
+       "collapsed": false
+      }
+     },
+     "items": [
+      {
+       "id": "a",
+       "kind": "video",
+       "trackId": "V1",
+       "startFrame": 0,
+       "durationInFrames": 90,
+       "srcInFrame": 0,
+       "playbackRate": 1,
+       "sourceAssetId": "talk",
+       "text": null,
+       "transform": {
+        "x": 0,
+        "y": 0,
+        "scaleX": 1,
+        "scaleY": 1,
+        "rotation": 0,
+        "opacity": 1
+       },
+       "filters": {
+        "brightness": 1,
+        "contrast": 1,
+        "saturation": 1,
+        "blur": 0
+       },
+       "volume": 1,
+       "fadeInFrames": 0,
+       "fadeOutFrames": 0,
+       "disabled": false,
+       "label": "a",
+       "linkGroup": null,
+       "audioDetached": false,
+       "preservePitch": true
+      },
+      {
+       "id": "b",
+       "kind": "video",
+       "trackId": "V1",
+       "startFrame": 90,
+       "durationInFrames": 90,
+       "srcInFrame": 300,
+       "playbackRate": 1,
+       "sourceAssetId": "talk",
+       "text": null,
+       "transform": {
+        "x": 0,
+        "y": 0,
+        "scaleX": 1,
+        "scaleY": 1,
+        "rotation": 0,
+        "opacity": 1
+       },
+       "filters": {
+        "brightness": 1,
+        "contrast": 1,
+        "saturation": 1,
+        "blur": 0
+       },
+       "volume": 1,
+       "fadeInFrames": 0,
+       "fadeOutFrames": 0,
+       "disabled": false,
+       "label": "b",
+       "linkGroup": null,
+       "audioDetached": false,
+       "preservePitch": true
+      },
+      {
+       "id": "c",
+       "kind": "video",
+       "trackId": "V1",
+       "startFrame": 180,
+       "durationInFrames": 90,
+       "srcInFrame": 600,
+       "playbackRate": 1,
+       "sourceAssetId": "talk",
+       "text": null,
+       "transform": {
+        "x": 0,
+        "y": 0,
+        "scaleX": 1,
+        "scaleY": 1,
+        "rotation": 0,
+        "opacity": 1
+       },
+       "filters": {
+        "brightness": 1,
+        "contrast": 1,
+        "saturation": 1,
+        "blur": 0
+       },
+       "volume": 1,
+       "fadeInFrames": 0,
+       "fadeOutFrames": 0,
+       "disabled": false,
+       "label": "c",
+       "linkGroup": null,
+       "audioDetached": false,
+       "preservePitch": true
+      },
+      {
+       "id": "broll",
+       "kind": "video",
+       "trackId": "V2",
+       "startFrame": 200,
+       "durationInFrames": 40,
+       "srcInFrame": 0,
+       "playbackRate": 1,
+       "sourceAssetId": "talk",
+       "text": null,
+       "transform": {
+        "x": 0,
+        "y": 0,
+        "scaleX": 1,
+        "scaleY": 1,
+        "rotation": 0,
+        "opacity": 1
+       },
+       "filters": {
+        "brightness": 1,
+        "contrast": 1,
+        "saturation": 1,
+        "blur": 0
+       },
+       "volume": 1,
+       "fadeInFrames": 0,
+       "fadeOutFrames": 0,
+       "disabled": false,
+       "label": "broll",
+       "linkGroup": null,
+       "audioDetached": false,
+       "preservePitch": true
+      },
+      {
+       "id": "bgm",
+       "kind": "audio",
+       "trackId": "A2",
+       "startFrame": 0,
+       "durationInFrames": 270,
+       "srcInFrame": 0,
+       "playbackRate": 1,
+       "sourceAssetId": "talk",
+       "text": null,
+       "transform": {
+        "x": 0,
+        "y": 0,
+        "scaleX": 1,
+        "scaleY": 1,
+        "rotation": 0,
+        "opacity": 1
+       },
+       "filters": {
+        "brightness": 1,
+        "contrast": 1,
+        "saturation": 1,
+        "blur": 0
+       },
+       "volume": 1,
+       "fadeInFrames": 0,
+       "fadeOutFrames": 0,
+       "disabled": false,
+       "label": "bgm",
+       "linkGroup": null,
+       "audioDetached": false,
+       "preservePitch": true
+      }
+     ],
+     "transitions": [],
+     "markers": [],
+     "captionsHidden": false,
+     "selectedId": null,
+     "selectedIds": []
+    }
+   ]
+  },
+  "tool": {
+   "name": "add_clip",
+   "args": {
+    "kind": "video",
+    "sourceAssetId": "talk",
+    "trackId": "V2",
+    "startFrame": 210,
+    "durationInFrames": 60
+   }
+  },
+  "expected": {
+   "items": [
+    {
+     "track": "A2",
+     "kind": "audio",
+     "start": 0,
+     "dur": 270,
+     "src": 0,
+     "rate": 1,
+     "asset": "talk",
+     "group": null,
+     "detached": false,
+     "fadeIn": 0,
+     "fadeOut": 0,
+     "keys": [],
+     "inner": null
+    },
+    {
+     "track": "V1",
+     "kind": "video",
+     "start": 0,
+     "dur": 90,
+     "src": 0,
+     "rate": 1,
+     "asset": "talk",
+     "group": null,
+     "detached": false,
+     "fadeIn": 0,
+     "fadeOut": 0,
+     "keys": [],
+     "inner": null
+    },
+    {
+     "track": "V1",
+     "kind": "video",
+     "start": 90,
+     "dur": 90,
+     "src": 300,
+     "rate": 1,
+     "asset": "talk",
+     "group": null,
+     "detached": false,
+     "fadeIn": 0,
+     "fadeOut": 0,
+     "keys": [],
+     "inner": null
+    },
+    {
+     "track": "V1",
+     "kind": "video",
+     "start": 180,
+     "dur": 90,
+     "src": 600,
+     "rate": 1,
+     "asset": "talk",
+     "group": null,
+     "detached": false,
+     "fadeIn": 0,
+     "fadeOut": 0,
+     "keys": [],
+     "inner": null
+    },
+    {
+     "track": "V2",
+     "kind": "video",
+     "start": 200,
+     "dur": 40,
+     "src": 0,
+     "rate": 1,
+     "asset": "talk",
+     "group": null,
+     "detached": false,
+     "fadeIn": 0,
+     "fadeOut": 0,
+     "keys": [],
+     "inner": null
+    },
+    {
+     "track": "V3",
+     "kind": "video",
+     "start": 210,
+     "dur": 60,
+     "src": 0,
+     "rate": 1,
+     "asset": "talk",
+     "group": null,
+     "detached": false,
+     "fadeIn": 0,
+     "fadeOut": 0,
+     "keys": [],
+     "inner": null
+    }
+   ],
+   "markers": []
+  }
+ },
+ {
+  "name": "挪动 B-Roll 压住同轨片段（换轨道）",
+  "doc": {
+   "version": 3,
+   "id": "proj_51fe167ddc8147dbbe0d61bea589db2f",
+   "name": "一致性",
+   "revision": 1,
+   "createdAt": "2026-12-24T14:07:49.761Z",
+   "updatedAt": "2026-12-24T14:07:49.761Z",
+   "activeTimelineId": "tl_489b308e39844d60a8510f3e745185fc",
+   "assets": [
+    {
+     "id": "talk",
+     "kind": "video",
+     "name": "talk.mp4",
+     "src": "/talk.mp4",
+     "durationSec": 600,
+     "fps": 30,
+     "width": 1920,
+     "height": 1080
+    }
+   ],
+   "timelines": [
+    {
+     "id": "tl_489b308e39844d60a8510f3e745185fc",
+     "name": "主时间轴",
+     "order": 0,
+     "fps": 30,
+     "width": 1920,
+     "height": 1080,
+     "trackOrder": [
+      "C1",
+      "V2",
+      "V1",
+      "A1",
+      "A2"
+     ],
+     "tracks": {
+      "C1": {
+       "kind": "caption",
+       "hidden": false,
+       "muted": false,
+       "locked": false,
+       "collapsed": false
+      },
+      "V2": {
+       "kind": "video",
+       "hidden": false,
+       "muted": false,
+       "locked": false,
+       "collapsed": false
+      },
+      "V1": {
+       "kind": "video",
+       "hidden": false,
+       "muted": false,
+       "locked": false,
+       "collapsed": false
+      },
+      "A1": {
+       "kind": "audio",
+       "hidden": false,
+       "muted": false,
+       "locked": false,
+       "collapsed": false
+      },
+      "A2": {
+       "kind": "audio",
+       "hidden": false,
+       "muted": false,
+       "locked": false,
+       "collapsed": false
+      }
+     },
+     "items": [
+      {
+       "id": "a",
+       "kind": "video",
+       "trackId": "V1",
+       "startFrame": 0,
+       "durationInFrames": 90,
+       "srcInFrame": 0,
+       "playbackRate": 1,
+       "sourceAssetId": "talk",
+       "text": null,
+       "transform": {
+        "x": 0,
+        "y": 0,
+        "scaleX": 1,
+        "scaleY": 1,
+        "rotation": 0,
+        "opacity": 1
+       },
+       "filters": {
+        "brightness": 1,
+        "contrast": 1,
+        "saturation": 1,
+        "blur": 0
+       },
+       "volume": 1,
+       "fadeInFrames": 0,
+       "fadeOutFrames": 0,
+       "disabled": false,
+       "label": "a",
+       "linkGroup": null,
+       "audioDetached": false,
+       "preservePitch": true
+      },
+      {
+       "id": "b",
+       "kind": "video",
+       "trackId": "V1",
+       "startFrame": 90,
+       "durationInFrames": 90,
+       "srcInFrame": 300,
+       "playbackRate": 1,
+       "sourceAssetId": "talk",
+       "text": null,
+       "transform": {
+        "x": 0,
+        "y": 0,
+        "scaleX": 1,
+        "scaleY": 1,
+        "rotation": 0,
+        "opacity": 1
+       },
+       "filters": {
+        "brightness": 1,
+        "contrast": 1,
+        "saturation": 1,
+        "blur": 0
+       },
+       "volume": 1,
+       "fadeInFrames": 0,
+       "fadeOutFrames": 0,
+       "disabled": false,
+       "label": "b",
+       "linkGroup": null,
+       "audioDetached": false,
+       "preservePitch": true
+      },
+      {
+       "id": "c",
+       "kind": "video",
+       "trackId": "V1",
+       "startFrame": 180,
+       "durationInFrames": 90,
+       "srcInFrame": 600,
+       "playbackRate": 1,
+       "sourceAssetId": "talk",
+       "text": null,
+       "transform": {
+        "x": 0,
+        "y": 0,
+        "scaleX": 1,
+        "scaleY": 1,
+        "rotation": 0,
+        "opacity": 1
+       },
+       "filters": {
+        "brightness": 1,
+        "contrast": 1,
+        "saturation": 1,
+        "blur": 0
+       },
+       "volume": 1,
+       "fadeInFrames": 0,
+       "fadeOutFrames": 0,
+       "disabled": false,
+       "label": "c",
+       "linkGroup": null,
+       "audioDetached": false,
+       "preservePitch": true
+      },
+      {
+       "id": "broll",
+       "kind": "video",
+       "trackId": "V2",
+       "startFrame": 200,
+       "durationInFrames": 40,
+       "srcInFrame": 0,
+       "playbackRate": 1,
+       "sourceAssetId": "talk",
+       "text": null,
+       "transform": {
+        "x": 0,
+        "y": 0,
+        "scaleX": 1,
+        "scaleY": 1,
+        "rotation": 0,
+        "opacity": 1
+       },
+       "filters": {
+        "brightness": 1,
+        "contrast": 1,
+        "saturation": 1,
+        "blur": 0
+       },
+       "volume": 1,
+       "fadeInFrames": 0,
+       "fadeOutFrames": 0,
+       "disabled": false,
+       "label": "broll",
+       "linkGroup": null,
+       "audioDetached": false,
+       "preservePitch": true
+      },
+      {
+       "id": "bgm",
+       "kind": "audio",
+       "trackId": "A2",
+       "startFrame": 0,
+       "durationInFrames": 270,
+       "srcInFrame": 0,
+       "playbackRate": 1,
+       "sourceAssetId": "talk",
+       "text": null,
+       "transform": {
+        "x": 0,
+        "y": 0,
+        "scaleX": 1,
+        "scaleY": 1,
+        "rotation": 0,
+        "opacity": 1
+       },
+       "filters": {
+        "brightness": 1,
+        "contrast": 1,
+        "saturation": 1,
+        "blur": 0
+       },
+       "volume": 1,
+       "fadeInFrames": 0,
+       "fadeOutFrames": 0,
+       "disabled": false,
+       "label": "bgm",
+       "linkGroup": null,
+       "audioDetached": false,
+       "preservePitch": true
+      },
+      {
+       "id": "broll2",
+       "kind": "video",
+       "trackId": "V2",
+       "startFrame": 20,
+       "durationInFrames": 40,
+       "srcInFrame": 0,
+       "playbackRate": 1,
+       "sourceAssetId": "talk",
+       "text": null,
+       "transform": {
+        "x": 0,
+        "y": 0,
+        "scaleX": 1,
+        "scaleY": 1,
+        "rotation": 0,
+        "opacity": 1
+       },
+       "filters": {
+        "brightness": 1,
+        "contrast": 1,
+        "saturation": 1,
+        "blur": 0
+       },
+       "volume": 1,
+       "fadeInFrames": 0,
+       "fadeOutFrames": 0,
+       "disabled": false,
+       "label": "broll2",
+       "linkGroup": null,
+       "audioDetached": false,
+       "preservePitch": true
+      }
+     ],
+     "transitions": [],
+     "markers": [],
+     "captionsHidden": false,
+     "selectedId": null,
+     "selectedIds": []
+    }
+   ]
+  },
+  "tool": {
+   "name": "update_clip",
+   "args": {
+    "itemId": "broll",
+    "startFrame": 30
+   }
+  },
+  "expected": {
+   "items": [
+    {
+     "track": "A2",
+     "kind": "audio",
+     "start": 0,
+     "dur": 270,
+     "src": 0,
+     "rate": 1,
+     "asset": "talk",
+     "group": null,
+     "detached": false,
+     "fadeIn": 0,
+     "fadeOut": 0,
+     "keys": [],
+     "inner": null
+    },
+    {
+     "track": "V1",
+     "kind": "video",
+     "start": 0,
+     "dur": 90,
+     "src": 0,
+     "rate": 1,
+     "asset": "talk",
+     "group": null,
+     "detached": false,
+     "fadeIn": 0,
+     "fadeOut": 0,
+     "keys": [],
+     "inner": null
+    },
+    {
+     "track": "V1",
+     "kind": "video",
+     "start": 90,
+     "dur": 90,
+     "src": 300,
+     "rate": 1,
+     "asset": "talk",
+     "group": null,
+     "detached": false,
+     "fadeIn": 0,
+     "fadeOut": 0,
+     "keys": [],
+     "inner": null
+    },
+    {
+     "track": "V1",
+     "kind": "video",
+     "start": 180,
+     "dur": 90,
+     "src": 600,
+     "rate": 1,
+     "asset": "talk",
+     "group": null,
+     "detached": false,
+     "fadeIn": 0,
+     "fadeOut": 0,
+     "keys": [],
+     "inner": null
+    },
+    {
+     "track": "V2",
+     "kind": "video",
+     "start": 20,
+     "dur": 40,
+     "src": 0,
+     "rate": 1,
+     "asset": "talk",
+     "group": null,
+     "detached": false,
+     "fadeIn": 0,
+     "fadeOut": 0,
+     "keys": [],
+     "inner": null
+    },
+    {
+     "track": "V3",
+     "kind": "video",
+     "start": 30,
      "dur": 40,
      "src": 0,
      "rate": 1,

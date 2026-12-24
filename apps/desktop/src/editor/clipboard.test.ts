@@ -2,9 +2,9 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { copyItems } from "./clipboard.ts";
-import { makeDraft } from "./commands.ts";
-import { flattenTimeline } from "./compound.ts";
-import { createLocalProjectDoc, getActiveTimeline, type MediaAsset, type ProjectDoc } from "./types.ts";
+import { buildTextClip, makeDraft } from "./commands.ts";
+import { flattenTimeline, packRefusal } from "./compound.ts";
+import { createLocalProjectDoc, getActiveTimeline, usesCaptionStyle, type MediaAsset, type ProjectDoc } from "./types.ts";
 
 const asset = (id: string, extra: Partial<MediaAsset> = {}): MediaAsset => ({
   id, kind: "video", name: id, src: `/m/${id}.mp4`, originalFilePath: `/m/${id}.mp4`, durationSec: 4, width: 1920, height: 1080, ...extra,
@@ -140,4 +140,76 @@ test("the first pasted picture sets the canvas of an empty project", () => {
   const to = makeDraft(createLocalProjectDoc("B"));
   to.dispatch({ type: "item.paste", clip: copyItems(d.doc, [v.id]), atFrame: 0 });
   assert.ok(tl(to.doc).height > tl(to.doc).width);
+});
+
+/** 同一条轨道上重叠的片段对 */
+const clashes = (doc: ProjectDoc) => {
+  const items = tl(doc).items;
+  return items.flatMap((a, n) =>
+    items
+      .slice(n + 1)
+      .filter((b) => a.trackId === b.trackId && a.startFrame < b.startFrame + b.durationInFrames && b.startFrame < a.startFrame + a.durationInFrames)
+      .map((b) => `${a.trackId}: ${a.id} / ${b.id}`)
+  );
+};
+
+test("pasting, duplicating, adding and dragging never cover clips on the same track", () => {
+  for (const magnetic of [true, false]) {
+    const { doc, a, b, c } = source();
+    const d = makeDraft(doc);
+    d.dispatch({ type: "tl.setMagnetic", enabled: magnetic });
+    d.dispatch({ type: "item.add", item: buildTextClip(d.doc, "字幕", 0, 60) });
+    const cap = tl(d.doc).items.find((i) => i.kind === "text")!;
+    assert.equal(cap.trackId, "C1");
+    const all = [a, b, c, cap.id];
+    const steps: Array<[string, () => void]> = [
+      ["粘贴到已有内容上", () => d.dispatch({ type: "item.paste", clip: copyItems(d.doc, all), atFrame: 10 })],
+      ["再粘贴一次", () => d.dispatch({ type: "item.paste", clip: copyItems(d.doc, all), atFrame: 20 })],
+      ["副本：叠加", () => d.dispatch({ type: "item.duplicate", itemId: c })],
+      ["副本：主轨", () => d.dispatch({ type: "item.duplicate", itemId: a })],
+      ["副本：字幕", () => d.dispatch({ type: "item.duplicate", itemId: cap.id })],
+      ["拖入素材", () => void d.addAssetToTimeline(asset("n"), { trackId: "V3", startFrame: 40 })],
+      ["拖入主轨", () => void d.addAssetToTimeline(asset("n2"), { trackId: "V1", startFrame: 40 })],
+      ["拖动", () => d.dispatch({ type: "item.move", itemId: c, startFrame: 45, trackId: "V1" })],
+      ["批量拖动", () => d.dispatch({ type: "item.moveBatch", moves: all.map((itemId) => ({ itemId, startFrame: 15 })) })],
+    ];
+    for (const [what, run] of steps) {
+      const before = d.doc;
+      run();
+      assert.notEqual(d.doc, before, what);
+      if (what !== "批量拖动") assert.deepEqual(clashes(d.doc), [], `${what}（磁吸 ${magnetic}）`);
+    }
+    const captions = tl(d.doc).items.filter((i) => i.kind === "text");
+    assert.ok(captions.length > 2 && captions.every((i) => usesCaptionStyle(tl(d.doc), i.trackId)), "字幕换轨道后仍是字幕样式");
+  }
+});
+
+test("inserting linked picture and sound into the main track keeps them on their tracks", () => {
+  const { doc, a } = source();
+  const d = makeDraft(doc);
+  const pair = tl(d.doc).items.filter((i) => i.id === a || i.kind === "audio").map((i) => i.id);
+  const tracks = tl(d.doc).trackOrder.length;
+  d.dispatch({ type: "item.paste", clip: copyItems(d.doc, pair), atFrame: 0 });
+  assert.deepEqual(clashes(d.doc), []);
+  assert.equal(tl(d.doc).trackOrder.length, tracks, "磁吸已让出位置，不需要新轨道");
+});
+
+test("packing next to a muted track that stays in use explains why it is refused", () => {
+  const { doc, a, b, c } = source();
+  const d = makeDraft(doc);
+  assert.equal(packRefusal(d.doc, tl(d.doc), [a, c]), null);
+  d.dispatch({ type: "track.toggleFlag", trackId: "V1", flag: "muted" });
+  assert.match(packRefusal(d.doc, tl(d.doc), [a, c])!, /V1 轨道已静音/);
+  assert.equal(packRefusal(d.doc, tl(d.doc), [a, b, c]), null, "整条轨道一起打包没有影响");
+});
+
+test("a title pasted from a missing track does not turn into a caption", () => {
+  const d = makeDraft(createLocalProjectDoc("A"));
+  d.dispatch({ type: "item.addToNewTrack", kind: "caption", item: buildTextClip(d.doc, "标题", 0) });
+  const title = tl(d.doc).items[0];
+  assert.ok(!usesCaptionStyle(tl(d.doc), title.trackId));
+  const to = makeDraft(createLocalProjectDoc("B"));
+  to.dispatch({ type: "item.paste", clip: copyItems(d.doc, [title.id]), atFrame: 0 });
+  const pasted = tl(to.doc).items[0];
+  assert.ok(tl(to.doc).tracks[pasted.trackId] && !usesCaptionStyle(tl(to.doc), pasted.trackId));
 });

@@ -50,7 +50,7 @@ import { relativeTime, snapshotTitle } from "./editor/versions";
 import { srcLength, srcOffset } from "./editor/speedCurve";
 import { AsrModelDownloads } from "./components/AsrModelDownloads";
 import { TrashModal } from "./components/TrashModal";
-import { compoundPath, flattenTimeline, frameInAncestor, frameInsideCompound, MAX_COMPOUND_DEPTH } from "./editor/compound";
+import { compoundPath, flattenTimeline, frameInAncestor, frameInsideCompound, MAX_COMPOUND_DEPTH, packRefusal } from "./editor/compound";
 import {
   BITRATE_OPTIONS,
   BUILTIN_PRESETS,
@@ -106,6 +106,7 @@ import {
   type ProjectDoc,
   type ProjectSummary,
   type TimelineItem,
+  usesCaptionStyle,
 } from "./editor/types";
 
 type SaveStatus = "idle" | "saving" | "saved" | "error";
@@ -536,11 +537,16 @@ export function App() {
   }, [refreshProjectList, saver]);
 
   // AI 草稿会话变化：把草稿作为待审阅提案展示（预览 / 应用 / 放弃）
+  const draftRefreshSeq = useRef(0);
   const refreshDraftProposal = useCallback(async (projectId: string) => {
+    const seq = ++draftRefreshSeq.current;
     const view = await desktopBridge.getEditSession(projectId).catch(() => null);
+    // AI 连续修改时多次读取可能乱序返回：只认最后一次
+    if (seq !== draftRefreshSeq.current) return;
     if (view && view.summary.changed) {
       setPendingProposal({
-        id: `mcp-draft-${view.baseRevision}`,
+        id: `mcp-draft-${view.draftRevision}`,
+        draftRevision: view.draftRevision,
         title: "AI 草稿修改",
         summary: view.summary.steps.join("；"),
         steps: view.summary.steps,
@@ -1816,12 +1822,13 @@ export function App() {
     if (proposal.engine === "mcp-draft") {
       // AI 草稿：由后端按开启时的 revision 写回，前端随 project-updated 作为外部修改载入（可 ⌘Z）
       try {
-        await desktopBridge.commitEditSession(doc.id);
+        await desktopBridge.commitEditSession(doc.id, proposal.draftRevision ?? 0);
         setPendingProposal(null);
         setPreviewingDraft(false);
         setStatusMessage("已应用 AI 草稿（⌘Z 可撤回）");
       } catch (err) {
         setStatusMessage(`应用草稿失败: ${String(err)}`);
+        void refreshDraftProposal(doc.id);
       }
       return;
     }
@@ -2281,7 +2288,7 @@ export function App() {
                       }
                       onPickLut={() => desktopBridge.pickLutFile()}
                       onApplyZoom={(itemId, preset) => dispatch({ type: "zoom.apply", itemIds: [itemId], preset })}
-                      captionStyle={captionStyleOf(timeline)}
+                      captionStyle={selectedItem && usesCaptionStyle(timeline, selectedItem.trackId) ? captionStyleOf(timeline) : undefined}
                       onAutoPlaceCaptions={handleAutoPlaceCaptions}
                       onSeekFrame={seekPaused}
                       onSetCaptionStyle={(preset, patch) =>
@@ -2403,12 +2410,12 @@ export function App() {
           onFreezeFrame={(itemId) => void handleFreezeFrame(itemId)}
           onReverse={(itemId) => void handleReverse(itemId)}
           onPackCompound={(itemIds) => {
-            const action = { type: "item.packCompound" as const, itemIds };
-            if (projectReduce(doc, action) === doc) {
-              setStatusMessage(`无法打包：轨道已锁定，或复合片段嵌套超过 ${MAX_COMPOUND_DEPTH} 层（先解包里面的复合片段）`);
+            const refusal = packRefusal(doc, timeline, itemIds);
+            if (refusal) {
+              setStatusMessage(`无法打包：${refusal}`);
               return;
             }
-            dispatch(action);
+            dispatch({ type: "item.packCompound", itemIds });
             setStatusMessage("已打包为复合片段（右键可解包，⌘Z 撤回）");
           }}
           onUnpackCompound={(itemId) => dispatch({ type: "item.unpackCompound", itemId })}

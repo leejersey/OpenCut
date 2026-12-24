@@ -42,6 +42,7 @@ import {
   defaultClipTransform,
   formatTimecode,
   getTimelineEndFrame,
+  usesCaptionStyle,
   type MediaAsset,
   type ProjectDoc,
   type Timeline,
@@ -1454,7 +1455,7 @@ export const PreviewStage = memo(function PreviewStage({
                     <div
                       className="preview-text-overlay"
                       style={captionCss(
-                        item.trackId === "C1" ? captionStyleOf(timeline) : captionPreset("boxed"),
+                        usesCaptionStyle(timeline, item.trackId) ? captionStyleOf(timeline) : captionPreset("boxed"),
                         canvasDisplayWidth * (timeline.height / Math.max(1, timeline.width))
                       )}
                     >

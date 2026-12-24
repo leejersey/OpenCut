@@ -950,8 +950,8 @@ pub async fn run_external_agent_turn_with_progress(
     // Antigravity 不支持按次传请求头，按「本轮期间新建的会话」识别
     let turn = state.begin_turn(&project_id, req.agent_id != "antigravity");
     let state = &turn.state;
-    // 上一轮留下的草稿由本轮接手继续
-    crate::edit_session::adopt(&project_id, &turn.id);
+    // 上一轮留下的草稿由本轮接手继续；其他客户端的草稿要用户先处理
+    crate::edit_session::adopt(&project_id, &turn.id)?;
     // 需要用户确认的审批模式：本轮修改全部进入草稿，跑完后由用户在界面应用 / 放弃
     let manual = crate::edit_session::needs_approval(&turn.id);
     if manual {
@@ -967,6 +967,8 @@ pub async fn run_external_agent_turn_with_progress(
     } else {
         run_external_agent_turn_inner(state, req, running_pid, &turn.id).await
     };
+    // 先停掉本轮的写入再清点草稿：没退干净的进程不会在清点之后又改
+    crate::edit_session::stop_turn(&turn.id);
     let res = if manual {
         let pending = crate::edit_session::settle(&state.store, &turn.id);
         let rejected = crate::edit_session::was_rejected(&project_id, &turn.id);

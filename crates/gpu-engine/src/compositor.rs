@@ -998,7 +998,7 @@ impl GpuCompositor {
         preview_w: u32,
         preview_h: u32,
         blur_scale: f32,
-        caption_style: &opencut_core::CaptionStyle,
+        caption_style: Option<&opencut_core::CaptionStyle>,
     ) -> Option<CompositeLayerInput> {
         // 淡入淡出包络按片段内的帧计算（转场越界部分沿用边缘值）
         let fade_frame = frame_index.clamp(item.start_frame, item.start_frame + item.duration_in_frames - 1);
@@ -1077,21 +1077,15 @@ impl GpuCompositor {
                 if content.trim().is_empty() {
                     return None;
                 }
-                // C1 字幕轨使用时间轴字幕样式；其他文字层沿用默认样式
-                let is_caption = item.track_id == "C1";
-                let style_key = if is_caption {
-                    format!("{caption_style:?}")
-                } else {
-                    String::new()
-                };
+                // 字幕轨使用时间轴字幕样式；其他文字层沿用默认样式
+                let style_key = caption_style.map(|s| format!("{s:?}")).unwrap_or_default();
                 let cache_key = format!("text@{preview_w}x{preview_h}@{style_key}@{content}");
                 let frame = match self.frame_cache.get(&cache_key) {
                     Some(cached) => cached,
                     None => {
-                        let raster = Arc::new(if is_caption {
-                            rasterize_caption(preview_w, preview_h, content, caption_style)
-                        } else {
-                            rasterize_text_overlay(preview_w, preview_h, content)
+                        let raster = Arc::new(match caption_style {
+                            Some(style) => rasterize_caption(preview_w, preview_h, content, style),
+                            None => rasterize_text_overlay(preview_w, preview_h, content),
                         });
                         self.frame_cache.insert(cache_key, raster.clone());
                         raster
@@ -1138,16 +1132,18 @@ impl GpuCompositor {
                 continue;
             }
 
+            let caption_style = opencut_core::tracks::uses_caption_style(track_id, Some(flags)).then_some(&tl.caption_style);
+
             // 本轨此刻处于转场时间窗：用两侧片段（含切点外余量）按转场类型合成
             if let Some(tr) = transitions
                 .iter()
                 .find(|t| &t.outgoing.track_id == track_id && t.contains(frame_index))
             {
                 let out_layer = self.layer_for_item(
-                    &asset_map, tl.fps, tr.outgoing, frame_index, preview_w, preview_h, blur_scale, &tl.caption_style,
+                    &asset_map, tl.fps, tr.outgoing, frame_index, preview_w, preview_h, blur_scale, caption_style,
                 );
                 let in_layer = self.layer_for_item(
-                    &asset_map, tl.fps, tr.incoming, frame_index, preview_w, preview_h, blur_scale, &tl.caption_style,
+                    &asset_map, tl.fps, tr.incoming, frame_index, preview_w, preview_h, blur_scale, caption_style,
                 );
                 match (out_layer, in_layer) {
                     (Some(o), Some(i)) => {
@@ -1172,7 +1168,7 @@ impl GpuCompositor {
                     continue;
                 }
                 if let Some(layer) =
-                    self.layer_for_item(&asset_map, tl.fps, item, frame_index, preview_w, preview_h, blur_scale, &tl.caption_style)
+                    self.layer_for_item(&asset_map, tl.fps, item, frame_index, preview_w, preview_h, blur_scale, caption_style)
                 {
                     layers.push(layer);
                 }

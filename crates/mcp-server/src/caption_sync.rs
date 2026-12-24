@@ -106,6 +106,10 @@ impl MediaStamp {
         format!("transcript:media:{asset_id}")
     }
 
+    fn load(store: &ProjectStore, asset_id: &str) -> Option<Self> {
+        store.get_kv(&Self::key(asset_id)).ok().flatten().and_then(|raw| serde_json::from_str(&raw).ok())
+    }
+
     fn save(&self, store: &ProjectStore, asset_id: &str) {
         if let Ok(raw) = serde_json::to_string(self) {
             let _ = store.set_kv(&Self::key(asset_id), &raw);
@@ -113,10 +117,24 @@ impl MediaStamp {
     }
 }
 
-/// 转写之后源文件的内容没有变。文件不在（离线、已重新链接到同内容的文件）或旧数据没有记录时视为没变
+/// 素材重新链接到别的位置后，改为盯住新位置的文件：下次使用逐字稿时比对它与转写时的内容
+pub fn follow_media(store: &ProjectStore, doc: &ProjectDoc) {
+    for a in &doc.assets {
+        let path = a.original_file_path.as_deref().unwrap_or(a.src.as_str());
+        let Some(mut stamp) = MediaStamp::load(store, &a.id) else { continue };
+        if stamp.path == path || !std::path::Path::new(path).is_file() {
+            continue;
+        }
+        stamp.path = path.to_string();
+        // 修改时间不算数，强制比对内容
+        stamp.modified_ms = 0;
+        stamp.save(store, &a.id);
+    }
+}
+
+/// 转写之后源文件的内容没有变。文件不在（离线）或旧数据没有记录时视为没变
 pub fn media_unchanged(store: &ProjectStore, asset_id: &str) -> bool {
-    let saved = store.get_kv(&MediaStamp::key(asset_id)).ok().flatten().and_then(|raw| serde_json::from_str::<MediaStamp>(&raw).ok());
-    let Some(saved) = saved else { return true };
+    let Some(saved) = MediaStamp::load(store, asset_id) else { return true };
     let path = std::path::Path::new(&saved.path);
     match MediaStamp::quick(path) {
         None => true,
@@ -577,6 +595,19 @@ mod tests {
         save_fresh_transcript(store, "talk", &media, &mut resp).unwrap();
         assert_eq!(usable(), (true, false));
         assert!(store.get_kv("cutjoin:talk:30:1:2").unwrap().is_none() && store.get_kv("cutjoin:talk2:30:1:2").unwrap().is_some());
+
+        // 文件换了位置、素材已重新链接：同内容照常可用；新位置的文件之后被换掉，同样不再使用
+        let relinked = dir.join("relinked.mp4");
+        std::fs::rename(&media, &relinked).unwrap();
+        let mut doc = s.store.list_projects().unwrap().first().and_then(|p| s.store.load_project(&p.id).unwrap()).unwrap();
+        let talk = doc.assets.iter_mut().find(|a| a.id == "talk").unwrap();
+        talk.original_file_path = Some(relinked.to_string_lossy().into_owned());
+        let rev = doc.revision;
+        s.store.save_project(doc, Some(rev)).unwrap();
+        let has = || !call(&s, "read_transcript", json!({ "assetId": "talk" }))["content"][0]["text"].as_str().unwrap().contains("\"hasTranscript\": false");
+        assert!(has(), "移动并重新链接后仍可用");
+        std::fs::write(&relinked, b"third take").unwrap();
+        assert!(!has(), "新位置的文件被覆盖后不再使用旧逐字稿");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
