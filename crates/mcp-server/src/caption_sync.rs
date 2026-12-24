@@ -1,13 +1,17 @@
 //! 字幕同步：素材逐字稿 → 按时间轴上的片段（入点 / 倍速 / 变速曲线 / 复合片段）映射 → C1 字幕。
 //!
 //! 只替换自动生成且没被人工动过的字幕。自动字幕带 `caption_source`（素材 + 识别原文）：文字与原文不同或被停用
-//! 即视为人工校对；没有来源的（手动添加 / 导入 SRT）视为人工字幕。人工字幕占用的时间段不再生成新字幕。
+//! 即视为人工校对；手动添加 / 导入 SRT 的来源素材为空，一律视为人工字幕。旧工程里没有来源记录的，文字和所在时间
+//! 都与逐字稿对得上才算自动字幕。人工字幕占用的时间段不再生成新字幕。
+//!
+//! 逐字稿跟着文件内容走：保存时记下文件指纹，原路径上的文件换了内容后，旧逐字稿（及说话人等衍生数据）不再使用。
 
 use crate::ripple::is_caption_item;
 use crate::script_editor::{flatten_response_words, load_transcript_words, rebuild_synced_captions};
 use opencut_core::{ClipKind, ProjectDoc, SpeedMap, TimelineItem};
 use opencut_inference::LocalTranscribeResponse;
 use opencut_storage::ProjectStore;
+use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
 /// 源素材的一段在时间轴上的位置
@@ -54,15 +58,96 @@ pub fn save_fresh_transcript(
         crate::word_timing::tighten_word_times(resp, &env);
     }
     let json = serde_json::to_string(resp).map_err(|e| e.to_string())?;
-    store_transcript(store, asset_id, &json)
+    if !media_unchanged(store, asset_id) {
+        // 文件内容换过：旧内容的说话人、核对过的接点、上一份逐字稿都不再适用
+        for key in [crate::highlights::speakers_key(asset_id), prev_key(asset_id), transcript_key(asset_id)] {
+            store.delete_kv(&key).map_err(|e| e.to_string())?;
+        }
+        store.delete_kv_prefix(&format!("cutjoin:{asset_id}:")).map_err(|e| e.to_string())?;
+    }
+    store_transcript(store, asset_id, &json)?;
+    if let Some(stamp) = MediaStamp::of(media) {
+        stamp.save(store, asset_id);
+    }
+    Ok(())
+}
+
+pub fn transcript_key(asset_id: &str) -> String {
+    format!("transcript:v2:{asset_id}")
+}
+
+fn prev_key(asset_id: &str) -> String {
+    format!("transcript:prev:{asset_id}")
+}
+
+/// 转写时的源文件：之后据此判断文件内容有没有换
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct MediaStamp {
+    path: String,
+    size: u64,
+    modified_ms: u64,
+    fingerprint: Option<String>,
+}
+
+impl MediaStamp {
+    fn quick(path: &std::path::Path) -> Option<(u64, u64)> {
+        let meta = std::fs::metadata(path).ok()?;
+        let modified = meta.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?;
+        Some((meta.len(), modified.as_millis() as u64))
+    }
+
+    fn of(path: &std::path::Path) -> Option<Self> {
+        let (size, modified_ms) = Self::quick(path)?;
+        let fingerprint = opencut_media_io::file_fingerprint(path);
+        Some(Self { path: path.to_string_lossy().into_owned(), size, modified_ms, fingerprint })
+    }
+
+    fn key(asset_id: &str) -> String {
+        format!("transcript:media:{asset_id}")
+    }
+
+    fn save(&self, store: &ProjectStore, asset_id: &str) {
+        if let Ok(raw) = serde_json::to_string(self) {
+            let _ = store.set_kv(&Self::key(asset_id), &raw);
+        }
+    }
+}
+
+/// 转写之后源文件的内容没有变。文件不在（离线、已重新链接到同内容的文件）或旧数据没有记录时视为没变
+pub fn media_unchanged(store: &ProjectStore, asset_id: &str) -> bool {
+    let saved = store.get_kv(&MediaStamp::key(asset_id)).ok().flatten().and_then(|raw| serde_json::from_str::<MediaStamp>(&raw).ok());
+    let Some(saved) = saved else { return true };
+    let path = std::path::Path::new(&saved.path);
+    match MediaStamp::quick(path) {
+        None => true,
+        Some(now) if now == (saved.size, saved.modified_ms) => true,
+        Some((size, _)) if size != saved.size => false,
+        // 只有修改时间变了（复制、同步盘）：比对内容，一致就更新记录，下次不用再读文件
+        Some(_) => match MediaStamp::of(path) {
+            Some(now) if now.fingerprint == saved.fingerprint => {
+                now.save(store, asset_id);
+                true
+            }
+            _ => false,
+        },
+    }
+}
+
+/// 素材当前可用的逐字稿（没转写过、或文件内容已换过时为 `None`）
+pub fn load_transcript(store: &ProjectStore, asset_id: &str) -> Option<LocalTranscribeResponse> {
+    let raw = store.get_kv(&transcript_key(asset_id)).ok().flatten()?;
+    if !media_unchanged(store, asset_id) {
+        return None;
+    }
+    serde_json::from_str(&raw).ok()
 }
 
 /// 保存素材逐字稿；旧的一份留作备份，用于识别旧工程里没有来源记录的自动字幕
 pub fn store_transcript(store: &ProjectStore, asset_id: &str, json: &str) -> Result<(), String> {
-    let key = format!("transcript:v2:{asset_id}");
+    let key = transcript_key(asset_id);
     if let Ok(Some(old)) = store.get_kv(&key) {
         if old != json {
-            store.set_kv(&format!("transcript:prev:{asset_id}"), &old).map_err(|e| e.to_string())?;
+            store.set_kv(&prev_key(asset_id), &old).map_err(|e| e.to_string())?;
         }
     }
     store.set_kv(&key, json).map_err(|e| e.to_string())
@@ -74,23 +159,37 @@ fn normalized(text: &str) -> String {
 
 /// 判断字幕是否为「自动生成且没被人工动过」
 pub struct AutoCaptions {
-    transcripts: Vec<String>,
+    /// 每份逐字稿里的字在时间轴上的位置：(帧, 文字)，按时间排序
+    spoken: Vec<Vec<(i64, String)>>,
+    /// 判断旧字幕时允许的时间误差（帧）
+    slack: i64,
 }
 
 impl AutoCaptions {
-    pub fn load<'a>(store: &ProjectStore, assets: impl IntoIterator<Item = &'a String>) -> Self {
-        let mut transcripts = Vec::new();
-        for aid in assets {
+    /// `mapping`：字幕所在的（改动前的）时间轴上，各素材的片段
+    pub fn load(store: &ProjectStore, mapping: &CaptionMapping, fps: f64) -> Self {
+        let mut spoken = Vec::new();
+        for (aid, segs) in mapping {
             let prev = store
-                .get_kv(&format!("transcript:prev:{aid}"))
+                .get_kv(&prev_key(aid))
                 .ok()
                 .flatten()
                 .and_then(|raw| serde_json::from_str(&raw).ok());
             for resp in [load_transcript_words(store, aid), prev].into_iter().flatten() {
-                transcripts.push(normalized(&flatten_response_words(&resp).iter().map(|w| w.text.as_str()).collect::<String>()));
+                let words = flatten_response_words(&resp);
+                let mut placed: Vec<(i64, String)> = Vec::new();
+                for seg in segs {
+                    for w in words.iter().filter(|w| w.end_ms > seg.start_ms && w.start_ms < seg.end_ms) {
+                        placed.push((seg.frame_at(w.start_ms, fps), normalized(&w.text)));
+                    }
+                }
+                placed.sort_by_key(|(f, _)| *f);
+                spoken.push(placed);
+                // 很早的版本直接按素材时间放字幕，没有换算到时间轴
+                spoken.push(words.iter().map(|w| ((w.start_ms as f64 / 1000.0 * fps).round() as i64, normalized(&w.text))).collect());
             }
         }
-        Self { transcripts }
+        Self { spoken, slack: (0.5 * fps).round() as i64 }
     }
 
     pub fn is_auto(&self, item: &TimelineItem) -> bool {
@@ -99,11 +198,17 @@ impl AutoCaptions {
         }
         let text = item.text.as_deref().unwrap_or("");
         match &item.caption_source {
-            Some(src) => src.text == text,
-            // 旧工程：没有来源记录，文字与逐字稿原文完全对得上的是自动字幕
+            Some(src) => !src.asset_id.is_empty() && src.text == text,
+            // 旧工程：没有来源记录，这个时间说的正好是这句话的才是自动字幕
             None => {
                 let t = normalized(text);
-                t.chars().count() >= 2 && self.transcripts.iter().any(|full| full.contains(&t))
+                let from = item.start_frame - self.slack;
+                let to = item.start_frame + item.duration_in_frames + self.slack;
+                t.chars().count() >= 2
+                    && self.spoken.iter().any(|words| {
+                        let near: String = words.iter().filter(|(f, _)| (from..to).contains(f)).map(|(_, w)| w.as_str()).collect();
+                        near.contains(&t)
+                    })
             }
         }
     }
@@ -156,7 +261,7 @@ pub fn sync_captions(doc: &mut ProjectDoc, store: &ProjectStore, asset: Option<&
         return Ok(report);
     }
 
-    let auto = AutoCaptions::load(store, mapping.keys());
+    let auto = AutoCaptions::load(store, &mapping, fps);
     let tl = doc.timelines.iter_mut().find(|t| t.id == active_id).ok_or("未找到活跃时间轴")?;
     let overlaps = |i: &TimelineItem| spans.iter().any(|(s, e)| i.start_frame < *e && i.start_frame + i.duration_in_frames > *s);
     tl.items.retain(|i| {
@@ -390,10 +495,70 @@ mod tests {
         transcribe(&s);
         assert_eq!(captions(&s, &id), cap(&[(10, "人工字幕")]));
 
-        // 旧工程（没有来源记录）：与逐字稿一致的按自动字幕替换，改过的保留
-        let (s, id) = setup(vec![video("c", "talk", 0, 300, 0), caption("old", 90, 20, "今天天气"), caption("fix", 150, 30, "我们出发吧")]);
+        // 旧工程（没有来源记录）：文字和时间都与逐字稿一致的按自动字幕替换，改过的保留
+        let (s, id) = setup(vec![video("c", "talk", 0, 300, 0), caption("old", 36, 20, "今天天气"), caption("fix", 150, 30, "我们出发吧")]);
         transcribe(&s);
         assert_eq!(captions(&s, &id), cap(&[(30, "今天天气"), (150, "我们出发吧")]));
+    }
+
+    /// 人工字幕的文字恰好在别处说过、甚至和当时说的一样，也不能当成自动字幕删掉
+    #[test]
+    fn hand_made_captions_matching_the_transcript_are_kept() {
+        // 旧工程里的（没有来源记录）：第 5 秒说「我们出发」，第 10 秒手写「出发」
+        let (s, id) = setup(vec![video("c", "talk", 0, 600, 0), caption("hand", 300, 60, "出发")]);
+        transcribe(&s);
+        assert_eq!(captions(&s, &id), cap(&[(30, "今天天气"), (150, "我们出发"), (300, "出发")]));
+        let cut = json!({ "itemId": "c", "removeRangesSec": [{ "startSec": 2.5, "endSec": 4.5 }], "padSec": 0, "snapToSilence": false });
+        call(&s, "apply_transcript_cuts", cut);
+        assert_eq!(captions(&s, &id), cap(&[(30, "今天天气"), (90, "我们出发"), (240, "出发")]));
+
+        // 新加的（导入 SRT、手动加字、AI 加字）带人工标记：同一时间同样的文字也保留用户的分句
+        let mut srt = caption("srt", 150, 15, "我们");
+        srt["captionSource"] = json!({ "assetId": "", "text": "我们" });
+        let (s, id) = setup(vec![video("c", "talk", 0, 600, 0), srt]);
+        call(&s, "add_clip", json!({ "kind": "text", "trackId": "C1", "startFrame": 30, "durationInFrames": 30, "text": "今天天气" }));
+        for _ in 0..2 {
+            transcribe(&s);
+            assert_eq!(captions(&s, &id), cap(&[(30, "今天天气"), (150, "我们"), (165, "出发")]));
+        }
+        let doc = s.store.load_project(&id).unwrap().unwrap();
+        assert!(doc.timelines[0].items.iter().any(|i| i.id == "srt"));
+    }
+
+    #[test]
+    fn transcripts_are_not_reused_after_the_file_content_changes() {
+        let (s, _) = setup(vec![]);
+        let store = &s.store;
+        let dir = std::env::temp_dir().join(format!("opencut_stamp_{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let media = dir.join("talk.mp4");
+        std::fs::write(&media, b"first take").unwrap();
+        let mut resp = load_transcript(store, "talk").expect("旧数据没有文件记录时照常可用");
+        save_fresh_transcript(store, "talk", &media, &mut resp).unwrap();
+        crate::highlights::save_speakers(store, "talk", &[]).unwrap();
+        store.set_kv("cutjoin:talk:30:1:2", "1").unwrap();
+        store.set_kv("cutjoin:talk2:30:1:2", "1").unwrap();
+        let usable = || (load_transcript(store, "talk").is_some(), crate::highlights::load_speakers(store, "talk").is_some());
+        let touch = |secs: u64| {
+            let f = std::fs::File::options().write(true).open(&media).unwrap();
+            f.set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(secs)).unwrap();
+        };
+        // 只是修改时间变了、或文件暂时不在：仍然可用
+        touch(1_000_000);
+        assert_eq!(usable(), (true, true));
+        std::fs::rename(&media, dir.join("moved.mp4")).unwrap();
+        assert_eq!(usable(), (true, true));
+        // 同一路径换成别的内容（大小相同）：不再使用旧逐字稿，工具如实报告没有转写过
+        std::fs::write(&media, b"other take").unwrap();
+        touch(2_000_000);
+        assert_eq!(usable(), (false, false));
+        let res = call(&s, "read_transcript", json!({ "assetId": "talk" }));
+        assert!(res["content"][0]["text"].as_str().unwrap().contains("\"hasTranscript\": false"), "{res}");
+        // 重新转写后，旧内容留下的衍生数据已清掉，其他素材的不受影响
+        save_fresh_transcript(store, "talk", &media, &mut resp).unwrap();
+        assert_eq!(usable(), (true, false));
+        assert!(store.get_kv("cutjoin:talk:30:1:2").unwrap().is_none() && store.get_kv("cutjoin:talk2:30:1:2").unwrap().is_some());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

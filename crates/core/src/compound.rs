@@ -267,9 +267,9 @@ fn flatten_inner(doc: &ProjectDoc, tl: &Timeline, depth: usize) -> Timeline {
 }
 
 /// 打包为复合片段（同前端 `packCompound`）：选中片段（连同关联片段）移进新的子时间轴，原位置换成一个复合片段。
-/// 返回复合片段 ID；没有可打包的片段时返回 None。
-pub fn pack_compound(doc: &mut ProjectDoc, timeline_id: &str, item_ids: &[String], compound_id: &str, sub_id: &str) -> Option<String> {
-    let tl_idx = doc.timelines.iter().position(|t| t.id == timeline_id)?;
+/// 返回复合片段 ID；没有可打包的片段、或嵌套超过能展开播放的层数时报错，工程不变。
+pub fn pack_compound(doc: &mut ProjectDoc, timeline_id: &str, item_ids: &[String], compound_id: &str, sub_id: &str) -> Result<String, String> {
+    let tl_idx = doc.timelines.iter().position(|t| t.id == timeline_id).ok_or("未找到时间轴")?;
     let tl = doc.timelines[tl_idx].clone();
     let mut wanted: std::collections::HashSet<String> = item_ids.iter().cloned().collect();
     for i in &tl.items {
@@ -284,7 +284,7 @@ pub fn pack_compound(doc: &mut ProjectDoc, timeline_id: &str, item_ids: &[String
     let locked = |i: &TimelineItem| tl.tracks.get(&i.track_id).is_some_and(|t| t.locked);
     let sel: Vec<TimelineItem> = tl.items.iter().filter(|i| wanted.contains(&i.id) && !locked(i)).cloned().collect();
     if sel.is_empty() {
-        return None;
+        return Err("没有可打包的片段（片段不存在或轨道已锁定）".into());
     }
     let min_start = sel.iter().map(|i| i.start_frame).min().unwrap_or(0);
     let max_end = sel.iter().map(|i| i.start_frame + i.duration_in_frames).max().unwrap_or(0);
@@ -336,17 +336,115 @@ pub fn pack_compound(doc: &mut ProjectDoc, timeline_id: &str, item_ids: &[String
     c.audio_detached = false;
     c.reversed_from = None;
     let first_idx = tl.items.iter().position(|i| sel_ids.contains(&i.id)).unwrap_or(0);
+    let (original, depth) = (doc.timelines.clone(), nesting_depth(doc));
     let main = &mut doc.timelines[tl_idx];
     main.items.retain(|i| !sel_ids.contains(&i.id));
     let at = first_idx.min(main.items.len());
     main.items.insert(at, c);
     main.transitions.retain(|t| !sel_ids.contains(&t.outgoing_item_id) && !sel_ids.contains(&t.incoming_item_id));
     doc.timelines.push(sub);
-    Some(compound_id.to_string())
+    // 套得太深的内容展开不出来，打包后会变成黑屏
+    let nested = nesting_depth(doc);
+    if nested > MAX_COMPOUND_DEPTH && nested > depth {
+        doc.timelines = original;
+        return Err(format!("复合片段最多嵌套 {MAX_COMPOUND_DEPTH} 层，请先解包里面的复合片段"));
+    }
+    Ok(compound_id.to_string())
 }
 
-/// 解包（同前端 `unpackCompound`）：内层片段放回原轨道（外层效果已烘焙进内层），子时间轴没有其他引用时删除。
-/// 返回放回的片段 ID。
+/// 工程里复合片段最深套了几层（没有复合片段为 0；互相引用成环时返回一个超过上限的数）
+fn nesting_depth(doc: &ProjectDoc) -> usize {
+    fn depth_of(doc: &ProjectDoc, tl: &Timeline, level: usize) -> usize {
+        if level > MAX_COMPOUND_DEPTH * 2 {
+            return 0;
+        }
+        tl.items
+            .iter()
+            .filter(|i| is_compound(i))
+            .filter_map(|c| doc.timelines.iter().find(|t| Some(&t.id) == c.source_asset_id.as_ref()))
+            .map(|sub| 1 + depth_of(doc, sub, level + 1))
+            .max()
+            .unwrap_or(0)
+    }
+    doc.timelines.iter().map(|t| depth_of(doc, t, 0)).max().unwrap_or(0)
+}
+
+/// 解包后各内层轨道放到哪条真实轨道。
+///
+/// 最下层的视频轨放在复合片段所在的轨道（打包时就是从那里拿走的；复合片段挪过轨道则跟着走）；
+/// 其余优先放回同名轨道，该轨道被锁定、已有别的内容或上下顺序不对时新建一条，不压住现有片段。
+fn place_inner_tracks(tl: &mut Timeline, c: &TimelineItem, flat: &Timeline, prefix: &str) -> std::collections::HashMap<String, String> {
+    use crate::TrackKind;
+    let inner: Vec<(&String, &str, &crate::TrackFlags)> = flat
+        .track_order
+        .iter()
+        .filter(|t| flat.items.iter().any(|i| &i.track_id == *t))
+        .filter_map(|t| Some((t, t.strip_prefix(prefix)?, flat.tracks.get(t)?)))
+        .collect();
+    let home = c.track_id.clone();
+    let home_kind = tl.tracks.get(&home).map(|t| t.kind.clone()).unwrap_or(TrackKind::Video);
+    let same_kind = || inner.iter().filter(|(_, _, f)| f.kind == home_kind);
+    let host = if home_kind == TrackKind::Video { None } else { same_kind().find(|(_, name, _)| *name == home) }
+        .or_else(|| same_kind().last())
+        .map(|(vt, _, _)| (*vt).clone());
+    let mut placed = std::collections::HashMap::new();
+    if let Some(vt) = &host {
+        placed.insert(vt.clone(), home.clone());
+    }
+    let index = |tl: &Timeline, t: &str| tl.track_order.iter().position(|x| x == t).unwrap_or(0);
+    // 从下往上放，每条视频轨都在前一条之上
+    let mut below = home;
+    for (vt, name, flags) in inner.into_iter().rev() {
+        if Some(vt) == host.as_ref() {
+            continue;
+        }
+        let is_video = flags.kind == TrackKind::Video;
+        let free = || {
+            flat.items.iter().filter(|i| &i.track_id == vt).all(|v| {
+                !tl.items.iter().any(|o| {
+                    o.track_id == name
+                        && o.id != c.id
+                        && o.start_frame < v.start_frame + v.duration_in_frames
+                        && v.start_frame < o.start_frame + o.duration_in_frames
+                })
+            })
+        };
+        let reusable = tl.tracks.get(name).is_some_and(|t| t.kind == flags.kind && !t.locked)
+            && !placed.values().any(|t| t == name)
+            && (!is_video || index(tl, name) < index(tl, &below))
+            && (flags.kind == TrackKind::Caption || free());
+        let target = if reusable {
+            name.to_string()
+        } else {
+            let letter = match flags.kind {
+                TrackKind::Video => "V",
+                TrackKind::Audio => "A",
+                TrackKind::Caption => "C",
+            };
+            let id = if tl.tracks.contains_key(name) {
+                (1..).map(|n| format!("{letter}{n}")).find(|t| !tl.tracks.contains_key(t)).unwrap_or_default()
+            } else {
+                name.to_string()
+            };
+            let at = match flags.kind {
+                TrackKind::Video => index(tl, &below),
+                TrackKind::Audio => tl.track_order.len(),
+                TrackKind::Caption => 0,
+            };
+            tl.tracks.insert(id.clone(), crate::TrackFlags { locked: false, ..flags.clone() });
+            tl.track_order.insert(at, id.clone());
+            id
+        };
+        if is_video {
+            below = target.clone();
+        }
+        placed.insert(vt.clone(), target);
+    }
+    placed
+}
+
+/// 解包一层（打包的逆操作）：内层片段放回时间轴（外层效果已烘焙进内层），里面的复合片段保持完整；
+/// 子时间轴没有其他引用时删除。返回放回的片段 ID。
 pub fn unpack_compound(doc: &mut ProjectDoc, timeline_id: &str, compound_id: &str, suffix: &str) -> Result<Vec<String>, String> {
     let tl_idx = doc.timelines.iter().position(|t| t.id == timeline_id).ok_or("未找到时间轴")?;
     let tl = doc.timelines[tl_idx].clone();
@@ -362,35 +460,26 @@ pub fn unpack_compound(doc: &mut ProjectDoc, timeline_id: &str, compound_id: &st
     solo.track_order = vec![c.track_id.clone()];
     solo.tracks = tl.tracks.iter().filter(|(k, _)| **k == c.track_id).map(|(k, v)| (k.clone(), v.clone())).collect();
     solo.transitions = Vec::new();
-    let flat = flatten_inner(doc, &solo, 0);
+    // 只展开最外面一层：再往里到达层数上限，原样保留
+    let flat = flatten_inner(doc, &solo, MAX_COMPOUND_DEPTH - 1);
     let prefix = format!("{}{VIRTUAL_SEP}{}{VIRTUAL_SEP}", c.track_id, c.id);
-    let mut tracks = tl.tracks.clone();
-    let mut track_order = tl.track_order.clone();
-    let mut real_track = |vt: &str| -> String {
-        let inner = vt.strip_prefix(&prefix).unwrap_or(vt).to_string();
-        if !tracks.contains_key(&inner) {
-            if let Some(f) = flat.tracks.get(vt) {
-                tracks.insert(inner.clone(), crate::TrackFlags { locked: false, ..f.clone() });
-            }
-            let at = track_order.iter().position(|t| *t == c.track_id).unwrap_or(0);
-            track_order.insert(at, inner.clone());
-        }
-        inner
-    };
-    let strip = |id: &str| format!("{}_{suffix}", id.rsplit(VIRTUAL_SEP).next().unwrap_or(id));
+    let mut home = tl;
+    let track_of = place_inner_tracks(&mut home, &c, &flat, &prefix);
+    let id_prefix = format!("{}{VIRTUAL_SEP}", c.id);
+    let strip = |id: &str| format!("{}_{suffix}", id.strip_prefix(&id_prefix).unwrap_or(id));
     let mut unpacked = Vec::new();
     for i in &flat.items {
         let mut v = i.clone();
         v.id = strip(&i.id);
-        v.track_id = real_track(&i.track_id);
+        v.track_id = track_of[&i.track_id].clone();
         v.link_group = i.link_group.as_ref().map(|g| strip(g));
         unpacked.push(v);
     }
     let mut new_transitions = Vec::new();
-    for t in &flat.transitions {
+    for t in flat.transitions.iter().filter(|t| track_of.contains_key(&t.track_id)) {
         let mut nt = t.clone();
         nt.id = strip(&t.id);
-        nt.track_id = real_track(&t.track_id);
+        nt.track_id = track_of[&t.track_id].clone();
         nt.outgoing_item_id = strip(&t.outgoing_item_id);
         nt.incoming_item_id = strip(&t.incoming_item_id);
         new_transitions.push(nt);
@@ -402,8 +491,8 @@ pub fn unpack_compound(doc: &mut ProjectDoc, timeline_id: &str, compound_id: &st
     for (k, v) in unpacked.into_iter().enumerate() {
         main.items.insert(idx + k, v);
     }
-    main.tracks = tracks;
-    main.track_order = track_order;
+    main.tracks = home.tracks;
+    main.track_order = home.track_order;
     main.transitions.extend(new_transitions);
     let sub_id = c.source_asset_id.clone().unwrap_or_default();
     let still_used = doc.timelines.iter().any(|t| t.items.iter().any(|i| is_compound(i) && i.source_asset_id.as_deref() == Some(sub_id.as_str())));

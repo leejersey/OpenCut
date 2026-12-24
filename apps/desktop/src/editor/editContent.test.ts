@@ -83,3 +83,27 @@ test("changing fps keeps physical time for clips, compounds, keyframes and marke
     assert.equal(frameInAncestor(after, "sub", getActiveTimeline(after).id, inner), 3 * fps);
   }
 });
+
+test("unpacking a nested compound keeps the order and timing on a magnetic main track", () => {
+  let doc = packed();
+  const asset = { id: "asset_c", kind: "video" as const, name: "c", src: "/c.mp4", durationSec: 600 };
+  const tail = { ...buildClipFromAsset(doc, asset, { trackId: "V1", startFrame: 120 }), id: "c", durationInFrames: 60 };
+  doc = projectReduce(doc, { type: "item.add", item: tail });
+  doc = projectReduce(doc, { type: "item.duplicate", itemId: "C", copyId: "C2" });
+  const ids = getActiveTimeline(doc).items.map((i) => i.id);
+  doc = projectReduce(doc, { type: "item.packCompound", itemIds: ids, compoundId: "O", subTimelineId: "sub2" });
+  const len = getActiveTimeline(doc).items[0].durationInFrames / 30;
+  const after = projectReduce(doc, { type: "item.unpackCompound", itemId: "O", idSuffix: "u" });
+  const items = getActiveTimeline(after).items;
+  assert.equal(new Set(items.map((i) => i.id)).size, 3);
+  assert.deepEqual(new Set(items.map((i) => i.trackId)), new Set(["V1"]));
+  assertSame(doc, after, 0, len, "解包外层");
+  assert.equal(getActiveTimeline(projectReduce(after, { type: "item.remove", itemIds: [items[0].id] })).items.length, 2, "删一个只少一个");
+  // 套到上限后不能再打包
+  let deep = packed();
+  for (let k = 2; k <= 4; k += 1) {
+    deep = projectReduce(deep, { type: "item.packCompound", itemIds: [getActiveTimeline(deep).items[0].id], compoundId: `D${k}`, subTimelineId: `d${k}` });
+  }
+  assert.equal(playing(deep, 1).length, 1);
+  assert.equal(projectReduce(deep, { type: "item.packCompound", itemIds: ["D4"], compoundId: "D5", subTimelineId: "d5" }), deep);
+});

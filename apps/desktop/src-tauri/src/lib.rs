@@ -931,7 +931,7 @@ fn commit_edit_session(state: State<'_, AppState>, project_id: String) -> Result
 
 #[tauri::command]
 fn discard_edit_session(state: State<'_, AppState>, project_id: String) -> bool {
-    let discarded = opencut_mcp_server::edit_session::discard(&project_id);
+    let discarded = opencut_mcp_server::edit_session::reject(&project_id);
     let _ = state.mcp.change_tx.send(format!("draft:{project_id}"));
     discarded
 }

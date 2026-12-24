@@ -49,7 +49,7 @@ import { relativeTime, snapshotTitle } from "./editor/versions";
 import { srcLength, srcOffset } from "./editor/speedCurve";
 import { AsrModelDownloads } from "./components/AsrModelDownloads";
 import { TrashModal } from "./components/TrashModal";
-import { compoundPath, flattenTimeline, frameInAncestor, frameInsideCompound } from "./editor/compound";
+import { compoundPath, flattenTimeline, frameInAncestor, frameInsideCompound, MAX_COMPOUND_DEPTH } from "./editor/compound";
 import {
   BITRATE_OPTIONS,
   BUILTIN_PRESETS,
@@ -69,6 +69,7 @@ import {
   durationMismatchSec,
   localAssetPath,
   offlineAssetsInUse,
+  isDifferentContent,
   relinkPath,
   relinkTargets,
 } from "./editor/relink";
@@ -85,6 +86,7 @@ import {
   createEditorHistory,
   historyReduce,
   MUTATING_ACTION_TYPES,
+  projectReduce,
   type AnyAction,
   type AtomicAction,
   type HistoryControlAction,
@@ -680,7 +682,11 @@ export function App() {
           return;
         }
         dispatch({ type: "asset.relink", relinks: [{ assetId: asset.id, path: relinkPath(path, probed), probed }] });
-        setStatusMessage(`已重新链接「${asset.name}」（⌘Z 可撤回）`);
+        setStatusMessage(
+          `已重新链接「${asset.name}」` +
+            (isDifferentContent(asset, probed) && asset.kind !== "image" ? "，新文件内容不同，原来的逐字稿不再使用，需要重新转写" : "") +
+            "（⌘Z 可撤回）"
+        );
       } catch (err) {
         setStatusMessage(`重新链接失败: ${String(err)}`);
       }
@@ -2048,7 +2054,9 @@ export function App() {
             onDiscardProposal={() => {
               if (pendingProposal?.engine === "mcp-draft") {
                 void desktopBridge.discardEditSession(doc.id);
-                setStatusMessage("已放弃 AI 草稿，工程保持不变");
+                setStatusMessage(
+                  agentRunningRef.current ? "已丢弃 AI 草稿，AI 这一轮后面的修改也不会写入（可点 ■ 停止）" : "已放弃 AI 草稿，工程保持不变"
+                );
               }
               setPendingProposal(null);
               setPreviewingDraft(false);
@@ -2387,7 +2395,12 @@ export function App() {
           onFreezeFrame={(itemId) => void handleFreezeFrame(itemId)}
           onReverse={(itemId) => void handleReverse(itemId)}
           onPackCompound={(itemIds) => {
-            dispatch({ type: "item.packCompound", itemIds });
+            const action = { type: "item.packCompound" as const, itemIds };
+            if (projectReduce(doc, action) === doc) {
+              setStatusMessage(`无法打包：轨道已锁定，或复合片段嵌套超过 ${MAX_COMPOUND_DEPTH} 层（先解包里面的复合片段）`);
+              return;
+            }
+            dispatch(action);
             setStatusMessage("已打包为复合片段（右键可解包，⌘Z 撤回）");
           }}
           onUnpackCompound={(itemId) => dispatch({ type: "item.unpackCompound", itemId })}

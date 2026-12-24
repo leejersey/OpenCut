@@ -11,7 +11,7 @@ import {
 } from "./types.ts";
 import { captionPresetFor, captionStyleOf, followOrientation } from "./captions.ts";
 import { magnetize } from "./magnetic.ts";
-import { relinkedAsset } from "./relink.ts";
+import { isDifferentContent, relinkedAsset, renameAssetId } from "./relink.ts";
 import { packCompound, unpackCompound } from "./compound.ts";
 import {
   engineDetachAudio,
@@ -283,14 +283,18 @@ function reduceAction(doc: ProjectDoc, action: AtomicAction): ProjectDoc {
 
     case "asset.relink": {
       const byId = new Map(action.relinks.map((r) => [r.assetId, r]));
+      const replaced: string[] = [];
       let changed = false;
       const assets = doc.assets.map((a) => {
         const r = byId.get(a.id);
         if (!r || r.path === (a.originalFilePath || a.src)) return a;
         changed = true;
+        if (isDifferentContent(a, r.probed)) replaced.push(a.id);
         return relinkedAsset(a, r.path, r.probed);
       });
-      return changed ? { ...doc, updatedAt: new Date().toISOString(), assets } : doc;
+      if (!changed) return doc;
+      const next = { ...doc, updatedAt: new Date().toISOString(), assets };
+      return replaced.reduce((d, id) => renameAssetId(d, id, `asset_${crypto.randomUUID().replace(/-/g, "")}`), next);
     }
 
     case "asset.remove": {

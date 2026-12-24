@@ -722,7 +722,7 @@ pub fn tool_definitions() -> Value {
         },
         {
             "name": "unpack_compound",
-            "description": "解包复合片段：内部片段放回时间轴原位置（外层的变换 / 动画 / 调色已合并进内部片段）。",
+            "description": "解包复合片段：内部片段放回时间轴原位置（外层的变换 / 动画 / 调色已合并进内部片段）。只拆最外面一层，里面的复合片段保持完整，需要时再解包。",
             "inputSchema": {
                 "type": "object",
                 "properties": { "itemId": { "type": "string" } },
@@ -798,7 +798,7 @@ fn save_and_notify(state: &McpServerState, mut doc: ProjectDoc, expected_rev: u6
     let project_id = doc.id.clone();
     let tool = CURRENT_TOOL.with(|t| t.borrow().clone());
     let owner = state.caller.owner();
-    let before = crate::edit_session::own(&project_id, &owner)?
+    let before = crate::edit_session::prepare(&state.store, &project_id, &owner, expected_rev)?
         .map(|s| s.doc)
         .or_else(|| state.store.load_project(&project_id).ok().flatten());
     // 与手动剪辑同一规则：编辑后对活跃时间轴应用主轨磁吸（主轨首尾相接，其他轨道跟随主轨内容）
@@ -862,7 +862,7 @@ fn undo_steps() -> &'static std::sync::Mutex<std::collections::HashMap<String, V
 }
 
 /// 内容是否相同（不看版本号、更新时间和选中状态）
-fn same_content(a: &ProjectDoc, b: &ProjectDoc) -> bool {
+pub(crate) fn same_content(a: &ProjectDoc, b: &ProjectDoc) -> bool {
     let strip = |d: &ProjectDoc| {
         let mut tls = d.timelines.clone();
         for t in &mut tls {
@@ -906,6 +906,7 @@ fn undo_edits(state: &McpServerState, count: usize) -> Result<Value, String> {
         return Err("没有可以撤销的修改：本轮还没改过，或之后工程已在别处被修改".into());
     }
     target.revision = doc.revision;
+    crate::edit_session::prepare(&state.store, &project_id, &owner, doc.revision)?;
     let saved = if crate::edit_session::update_doc(&project_id, &owner, target.clone(), "undo_edit")? {
         let _ = state.change_tx.send(format!("draft:{project_id}"));
         target
@@ -1509,7 +1510,10 @@ fn dispatch_tool(state: &McpServerState, name: &str, args: &Value) -> Result<Val
                     audio_detached: false,
                     preserve_pitch: true,
                     reversed_from: None,
-                    caption_source: None,
+                    // 来源素材为空 = 不是转写生成的：重新生成字幕时保留
+                    caption_source: args["text"]
+                        .as_str()
+                        .map(|t| opencut_core::CaptionSource { asset_id: String::new(), text: t.to_string() }),
             };
             let created_id = item.id.clone();
             tl.items.push(item.clone());
@@ -1763,17 +1767,7 @@ fn dispatch_tool(state: &McpServerState, name: &str, args: &Value) -> Result<Val
                     .ok_or_else(|| "当前工程中没有可转写的音视频素材".to_string())?
             };
 
-            let cache_key = format!("transcript:v2:{}", asset.id);
-            let cached_resp: Option<LocalTranscribeResponse> = if !force {
-                state
-                    .store
-                    .get_kv(&cache_key)
-                    .ok()
-                    .flatten()
-                    .and_then(|raw| serde_json::from_str(&raw).ok())
-            } else {
-                None
-            };
+            let cached_resp = if force { None } else { load_transcript_words(&state.store, &asset.id) };
 
             let (resp, from_cache) = if let Some(hit) = cached_resp {
                 (hit, true)
@@ -1859,15 +1853,7 @@ fn dispatch_tool(state: &McpServerState, name: &str, args: &Value) -> Result<Val
                     .ok_or_else(|| "当前工程中没有音视频素材".to_string())?
             };
 
-            let cache_key = format!("transcript:v2:{}", asset.id);
-            let cached: Option<LocalTranscribeResponse> = state
-                .store
-                .get_kv(&cache_key)
-                .ok()
-                .flatten()
-                .and_then(|raw| serde_json::from_str(&raw).ok());
-
-            let Some(resp) = cached else {
+            let Some(resp) = load_transcript_words(&state.store, &asset.id) else {
                 return Ok(text_result(json!({
                     "hasTranscript": false,
                     "assetId": asset.id,
@@ -2114,7 +2100,8 @@ fn dispatch_tool(state: &McpServerState, name: &str, args: &Value) -> Result<Val
 
             // 只替换被剪片段范围内的字幕；范围外字幕保留，范围后整体前移
             if sync_captions {
-                let auto = AutoCaptions::load(&state.store, target_item.source_asset_id.iter());
+                let old_layout = target_item.source_asset_id.iter().map(|a| (a.clone(), vec![CaptionSeg::from_clip(&target_item, fps)])).collect();
+                let auto = AutoCaptions::load(&state.store, &old_layout, fps);
                 clear_captions_in_span(tl, &ripple_map, |i| auto.is_auto(i));
             }
             let ripple_report = ripple_linked_items(tl, &ripple_map, |i| {
@@ -3686,8 +3673,7 @@ fn dispatch_tool(state: &McpServerState, name: &str, args: &Value) -> Result<Val
             let tl_id = active_timeline_mut(&mut doc)?.id.clone();
             let compound_id = format!("clip_{}", uuid::Uuid::new_v4().simple());
             let sub_id = format!("tl_{}", uuid::Uuid::new_v4().simple());
-            opencut_core::compound::pack_compound(&mut doc, &tl_id, &ids, &compound_id, &sub_id)
-                .ok_or("没有可打包的片段（片段不存在或轨道已锁定）")?;
+            opencut_core::compound::pack_compound(&mut doc, &tl_id, &ids, &compound_id, &sub_id)?;
             // 选中的其他轨道内容比所在轨道片段更长时，复合片段会压住同轨后面的片段：主轨顺延，其他轨道给出提示
             let tl = active_timeline_mut(&mut doc)?;
             let mut warning = Value::Null;

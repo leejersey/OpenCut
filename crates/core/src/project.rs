@@ -377,7 +377,8 @@ pub struct TimelineItem {
     /// 倒放片段：指向生成的倒序文件，这里记住原素材与源区间（取消倒放时恢复）
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reversed_from: Option<ReversedFrom>,
-    /// 自动生成的字幕：来自哪个素材、识别原文。文字与原文不同即视为人工校对过，重新生成字幕时保留
+    /// 自动生成的字幕：来自哪个素材、识别原文。文字与原文不同即视为人工校对过，重新生成字幕时保留；
+    /// 素材为空表示人工添加（手动加字、导入 SRT），始终保留
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub caption_source: Option<CaptionSource>,
 }

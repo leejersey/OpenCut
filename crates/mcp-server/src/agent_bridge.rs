@@ -953,7 +953,7 @@ pub async fn run_external_agent_turn_with_progress(
     // 上一轮留下的草稿由本轮接手继续
     crate::edit_session::adopt(&project_id, &turn.id);
     // 需要用户确认的审批模式：本轮修改全部进入草稿，跑完后由用户在界面应用 / 放弃
-    let manual = crate::edit_session::approval_mode(&state.store) == "manual";
+    let manual = crate::edit_session::needs_approval(&turn.id);
     if manual {
         crate::edit_session::begin(&state.store, &project_id, "manual", &turn.id)?;
     }
@@ -968,15 +968,24 @@ pub async fn run_external_agent_turn_with_progress(
         run_external_agent_turn_inner(state, req, running_pid, &turn.id).await
     };
     let res = if manual {
-        let pending = crate::edit_session::view(&state.store, &project_id)
-            .is_some_and(|v| v["summary"]["changed"].as_bool().unwrap_or(false));
-        if !pending {
-            crate::edit_session::discard(&project_id);
+        let pending = crate::edit_session::settle(&state.store, &turn.id);
+        let rejected = crate::edit_session::was_rejected(&project_id, &turn.id);
+        for id in pending.iter().chain(std::iter::once(&project_id)) {
+            let _ = state.change_tx.send(format!("draft:{id}"));
         }
-        let _ = state.change_tx.send(format!("draft:{project_id}"));
+        let elsewhere: Vec<String> = pending
+            .iter()
+            .filter(|id| **id != project_id)
+            .filter_map(|id| state.store.load_project(id).ok().flatten().map(|p| format!("「{}」", p.name)))
+            .collect();
         res.map(|mut r| {
-            if pending {
-                r.reply.push_str("\n\n（以上修改已放入草稿，请在下方审阅后点击「应用」或「放弃」）");
+            if pending.contains(&project_id) {
+                r.reply.push_str("\n\n（以上修改已放入草稿，请在下方审阅后点击「批准应用」或「丢弃」）");
+            } else if rejected {
+                r.reply.push_str("\n\n（本轮草稿已被你丢弃，工程保持不变）");
+            }
+            if !elsewhere.is_empty() {
+                r.reply.push_str(&format!("\n\n（工程{}的修改也在草稿里，还没有生效；打开该工程后审阅）", elsewhere.join("、")));
             }
             r
         })

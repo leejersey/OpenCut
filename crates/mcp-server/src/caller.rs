@@ -14,6 +14,12 @@ use std::sync::{Arc, Mutex};
 pub const TURN_HEADER: &str = "x-opencut-turn";
 pub const SESSION_HEADER: &str = "mcp-session-id";
 const MAX_SESSIONS: usize = 256;
+const TURN_PREFIX: &str = "turn_";
+
+/// 该调用方是 OpenCut 发起的一轮 Agent
+pub fn is_turn(owner: &str) -> bool {
+    owner.starts_with(TURN_PREFIX)
+}
 
 #[derive(Debug, Default, Clone)]
 struct Target {
@@ -31,11 +37,13 @@ pub struct CallerSession {
     follow_ui: bool,
     turn: bool,
     target: Mutex<Target>,
+    /// 归属的无凭证一轮 Agent（Antigravity）：之后即使换了目标工程，仍算那一轮的操作
+    member: Mutex<Option<String>>,
 }
 
 impl CallerSession {
     fn new(id: impl Into<String>, target: Target) -> Arc<Self> {
-        Arc::new(Self { id: id.into(), follow_ui: false, turn: false, target: Mutex::new(target) })
+        Arc::new(Self { id: id.into(), follow_ui: false, turn: false, target: Mutex::new(target), member: Mutex::default() })
     }
 }
 
@@ -64,7 +72,7 @@ pub struct CallerContext {
 impl Default for CallerContext {
     fn default() -> Self {
         Self {
-            session: Arc::new(CallerSession { id: "ui".into(), follow_ui: true, turn: false, target: Mutex::default() }),
+            session: Arc::new(CallerSession { id: "ui".into(), follow_ui: true, turn: false, target: Mutex::default(), member: Mutex::default() }),
             registry: Arc::default(),
         }
     }
@@ -78,8 +86,7 @@ impl CallerContext {
     /// 草稿归属：同一轮 Agent 的全部调用算同一个调用方
     pub fn owner(&self) -> String {
         if let Some(open) = self.open_turn() {
-            let target = self.session.target.lock().expect("target");
-            if !self.session.follow_ui && target.explicit && target.project.as_deref() == Some(open.project.as_str()) {
+            if self.session.member.lock().expect("member").as_deref() == Some(open.id.as_str()) {
                 return open.id;
             }
         }
@@ -98,6 +105,10 @@ impl CallerContext {
     /// 明确选择目标工程：只影响这个调用方自己
     pub fn set_target(&self, project: &str) {
         *self.session.target.lock().expect("target") = explicit(project);
+        // 本轮期间确认要操作本轮工程的会话归本轮
+        if let Some(open) = self.open_turn().filter(|t| t.project == project && !self.session.turn && !self.session.follow_ui) {
+            *self.session.member.lock().expect("member") = Some(open.id);
+        }
     }
 }
 
@@ -113,8 +124,8 @@ impl McpServerState {
 
     /// 开始一轮 Agent。`tagged` = 该 Agent 的请求会带本轮凭证（内置 Agent / Codex）
     pub fn begin_turn(&self, project: &str, tagged: bool) -> Turn {
-        let id = format!("turn_{}", uuid::Uuid::new_v4().simple());
-        let session = Arc::new(CallerSession { id: id.clone(), follow_ui: false, turn: true, target: Mutex::new(explicit(project)) });
+        let id = format!("{TURN_PREFIX}{}", uuid::Uuid::new_v4().simple());
+        let session = Arc::new(CallerSession { id: id.clone(), follow_ui: false, turn: true, target: Mutex::new(explicit(project)), member: Mutex::default() });
         let registry = &self.caller.registry;
         registry.turns.lock().expect("turns").insert(id.clone(), Arc::clone(&session));
         if !tagged {
@@ -123,6 +134,10 @@ impl McpServerState {
             for (s, _) in registry.sessions.lock().expect("sessions").0.values() {
                 s.target.lock().expect("target").confirm = Some("OpenCut 开始了新一轮 AI 剪辑".into());
             }
+        }
+        // 审批要求跟着整轮走：中途丢了草稿、换了工程也不会变成直接落盘
+        if crate::edit_session::approval_mode(&self.store) == "manual" {
+            crate::edit_session::require_approval(&id);
         }
         Turn { id, state: self.with_session(session), registry: Arc::clone(registry) }
     }
@@ -158,6 +173,7 @@ impl McpServerState {
                     _ => Target::default(),
                 };
                 let s = CallerSession::new(id.clone(), target);
+                *s.member.lock().expect("member") = open.as_ref().filter(|_| initialize).map(|t| t.id.clone());
                 map.insert(id.clone(), (Arc::clone(&s), now));
                 if map.len() > MAX_SESSIONS {
                     if let Some(oldest) = map.iter().min_by_key(|(_, (_, used))| *used).map(|(k, _)| k.clone()) {
@@ -230,7 +246,15 @@ impl Drop for Turn {
         let mut open = self.registry.open_turn.lock().expect("open turn");
         if open.as_ref().is_some_and(|t| t.id == self.id) {
             *open = None;
+            // 没退干净的进程（或误归本轮的其他客户端）：继续操作前要重新确认工程
+            for (s, _) in self.registry.sessions.lock().expect("sessions").0.values() {
+                if s.member.lock().expect("member").as_deref() == Some(self.id.as_str()) {
+                    s.target.lock().expect("target").confirm = Some("本轮 AI 剪辑已结束".into());
+                }
+            }
         }
+        drop(open);
+        crate::edit_session::forget_turn(&self.id);
     }
 }
 
@@ -373,6 +397,100 @@ mod tests {
         edit_session::adopt(&a, &next.id);
         mark(&s, &[(TURN_HEADER, &next.id)]).await.unwrap();
         assert_eq!(draft_markers(&a), 2);
+        edit_session::discard(&a);
+    }
+
+    fn undo(state: &McpServerState) -> bool {
+        crate::tools::handle_tool_call(state, "undo_edit", &json!({}))["isError"] != true
+    }
+
+    /// 手动审批：草稿没了、换了工程、自己开关草稿，都不能变成直接落盘
+    #[tokio::test]
+    async fn approval_covers_the_whole_turn() {
+        let (s, a, b) = setup();
+        edit_session::set_approval_mode(&s.store, "manual").unwrap();
+        let turn = s.begin_turn(&a, true);
+        edit_session::begin(&s.store, &a, "manual", &turn.id).unwrap();
+        let h = [(TURN_HEADER, turn.id.as_str())];
+        mark(&s, &h).await.unwrap();
+        // 用户中途批准：已看过的落盘，之后的进新草稿（撤销也一样）
+        edit_session::commit(&s.store, &a).unwrap();
+        assert!(undo(&turn.state));
+        assert_eq!((draft_markers(&a), markers(&s, &a)), (0, 1));
+        mark(&s, &h).await.unwrap();
+        // AI 自己丢掉草稿、再开一份「可自行提交」的：仍然要用户确认
+        tool(&s, &h, "discard_edit_session", json!({})).await.unwrap();
+        tool(&s, &h, "begin_edit_session", json!({ "mode": "auto" })).await.unwrap();
+        mark(&s, &h).await.unwrap();
+        assert!(tool(&s, &h, "commit_edit_session", json!({})).await.is_err());
+        assert_eq!((draft_markers(&a), markers(&s, &a)), (2, 1));
+        // 用户放弃：这个工程不再接受本轮的修改，也不能重开草稿
+        assert!(edit_session::reject(&a));
+        assert!(mark(&s, &h).await.unwrap_err().contains("放弃"));
+        assert!(!undo(&turn.state));
+        assert!(tool(&s, &h, "begin_edit_session", json!({})).await.is_err());
+        assert_eq!(markers(&s, &a), 1);
+        // 换到别的工程、新建工程：同样只进草稿
+        tool(&s, &h, "target_project", json!({ "projectId": b })).await.unwrap();
+        mark(&s, &h).await.unwrap();
+        tool(&s, &h, "create_project", json!({ "name": "C" })).await.unwrap();
+        mark(&s, &h).await.unwrap();
+        let c = s.store.list_projects().unwrap().into_iter().find(|p| p.name == "C").unwrap().id;
+        assert_eq!((markers(&s, &b), draft_markers(&b), markers(&s, &c), draft_markers(&c)), (0, 1, 0, 1));
+        let mut pending = edit_session::settle(&s.store, &turn.id);
+        pending.sort();
+        let mut want = vec![b.clone(), c.clone()];
+        want.sort();
+        assert_eq!(pending, want);
+        assert!(edit_session::was_rejected(&a, &turn.id));
+        drop(turn);
+        // 下一轮重新开始
+        let next = s.begin_turn(&a, true);
+        mark(&s, &[(TURN_HEADER, &next.id)]).await.unwrap();
+        assert_eq!((draft_markers(&a), markers(&s, &a)), (2, 1));
+        for id in [&a, &b, &c] {
+            edit_session::discard(id);
+        }
+    }
+
+    #[tokio::test]
+    async fn approval_follows_an_untagged_turn_to_other_projects_and_ends_with_it() {
+        let (s, a, b) = setup();
+        edit_session::set_approval_mode(&s.store, "manual").unwrap();
+        let turn = s.begin_turn(&a, false);
+        let sid = connect(&s).await;
+        let h = [(SESSION_HEADER, sid.as_str())];
+        mark(&s, &h).await.unwrap();
+        tool(&s, &h, "target_project", json!({ "projectId": b })).await.unwrap();
+        mark(&s, &h).await.unwrap();
+        assert_eq!((draft_markers(&a), draft_markers(&b), markers(&s, &a), markers(&s, &b)), (1, 1, 0, 0));
+        // 只改了画布也算有改动，不会被当成空草稿丢掉
+        edit_session::discard(&a);
+        tool(&s, &h, "target_project", json!({ "projectId": a })).await.unwrap();
+        tool(&s, &h, "reframe_timeline", json!({ "aspect": "9:16", "inPlace": true })).await.unwrap();
+        assert!(edit_session::settle(&s.store, &turn.id).contains(&a));
+        // 本轮结束后没退干净的进程不能接着改
+        drop(turn);
+        for id in [&a, &b] {
+            edit_session::discard(id);
+        }
+        assert!(mark(&s, &h).await.unwrap_err().contains("已结束"));
+        assert_eq!((markers(&s, &a), markers(&s, &b)), (0, 0));
+    }
+
+    /// 外部客户端自己开的草稿被用户放弃后，不会悄悄变成直接修改
+    #[tokio::test]
+    async fn an_external_client_must_reopen_a_rejected_draft() {
+        let (s, a, _) = setup();
+        let sid = connect(&s).await;
+        let h = [(SESSION_HEADER, sid.as_str())];
+        tool(&s, &h, "begin_edit_session", json!({})).await.unwrap();
+        mark(&s, &h).await.unwrap();
+        edit_session::reject(&a);
+        assert!(mark(&s, &h).await.unwrap_err().contains("begin_edit_session"));
+        tool(&s, &h, "begin_edit_session", json!({})).await.unwrap();
+        mark(&s, &h).await.unwrap();
+        assert_eq!((draft_markers(&a), markers(&s, &a)), (1, 0));
         edit_session::discard(&a);
     }
 

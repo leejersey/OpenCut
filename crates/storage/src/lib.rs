@@ -453,6 +453,13 @@ impl ProjectStore {
         conn.execute("DELETE FROM kv WHERE k = ?1", params![key])?;
         Ok(())
     }
+
+    /// 删除以 `prefix` 开头的全部记录
+    pub fn delete_kv_prefix(&self, prefix: &str) -> StorageResult<()> {
+        let conn = self.conn.lock().expect("storage mutex poisoned");
+        conn.execute("DELETE FROM kv WHERE substr(k, 1, length(?1)) = ?1", params![prefix])?;
+        Ok(())
+    }
 }
 
 #[cfg(test)]

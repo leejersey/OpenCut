@@ -107,7 +107,7 @@ export interface TimelineItem {
   preservePitch?: boolean;
   /** 倒放片段：原素材与源区间（取消倒放时恢复） */
   reversedFrom?: { assetId: string; srcInFrame: number; srcLengthFrames: number } | null;
-  /** 自动生成的字幕：来源素材与识别原文（文字改过即视为人工校对，重新生成字幕时保留） */
+  /** 自动生成的字幕：来源素材与识别原文（文字改过即视为人工校对）；assetId 为空表示人工添加 / 导入 SRT。两种都在重新生成字幕时保留 */
   captionSource?: { assetId: string; text: string } | null;
 }
 

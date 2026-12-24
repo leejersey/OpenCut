@@ -18,6 +18,9 @@ pub fn speakers_key(asset_id: &str) -> String {
 }
 
 pub fn load_speakers(store: &ProjectStore, asset_id: &str) -> Option<Vec<SpeakerSpan>> {
+    if !crate::caption_sync::media_unchanged(store, asset_id) {
+        return None;
+    }
     store
         .get_kv(&speakers_key(asset_id))
         .ok()

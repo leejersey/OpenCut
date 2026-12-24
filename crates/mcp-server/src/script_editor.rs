@@ -217,7 +217,7 @@ pub fn resolve_speech_track(
                 && !i.disabled
                 && i.source_asset_id
                     .as_deref()
-                    .and_then(|aid| store.get_kv(&format!("transcript:v2:{aid}")).ok().flatten())
+                    .and_then(|aid| load_transcript_words(store, aid))
                     .is_some()
         });
         if has_tr {
@@ -238,11 +238,7 @@ pub fn resolve_speech_track(
 }
 
 pub(crate) fn load_transcript_words(store: &ProjectStore, asset_id: &str) -> Option<LocalTranscribeResponse> {
-    store
-        .get_kv(&format!("transcript:v2:{asset_id}"))
-        .ok()
-        .flatten()
-        .and_then(|raw| serde_json::from_str::<LocalTranscribeResponse>(&raw).ok())
+    crate::caption_sync::load_transcript(store, asset_id)
 }
 
 pub(crate) fn flatten_response_words(resp: &LocalTranscribeResponse) -> Vec<TranscriptWord> {
@@ -2087,7 +2083,13 @@ fn write_spans_to_timeline(
     let ripple_map = RippleMap::new(ripple_segs, (track_origin, old_span_end), cursor_frame);
     let new_ids: std::collections::HashSet<String> = new_clips.iter().map(|c| c.id.clone()).collect();
     if sync_captions {
-        let auto = AutoCaptions::load(store, mapping_by_asset.keys());
+        let mut old_layout = CaptionMapping::new();
+        for c in &old_speech_clips {
+            if let Some(aid) = &c.source_asset_id {
+                old_layout.entry(aid.clone()).or_default().push(CaptionSeg::from_clip(c, fps));
+            }
+        }
+        let auto = AutoCaptions::load(store, &old_layout, fps);
         clear_captions_in_span(tl, &ripple_map, |i| auto.is_auto(i));
     }
     if ripple_linked {

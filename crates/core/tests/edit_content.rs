@@ -148,3 +148,133 @@ fn changing_fps_converts_everything_measured_in_frames() {
     let r = tl.items[1].reversed_from.as_ref().unwrap();
     assert_eq!((r.src_in_frame, r.src_length_frames), (150, 50.0), "倒放来源区间");
 }
+
+fn on(track: &str, mut i: TimelineItem) -> TimelineItem {
+    i.track_id = track.into();
+    i
+}
+fn pack(doc: &mut ProjectDoc, ids: &[&str], c: &str, sub: &str) -> Result<String, String> {
+    let id = doc.active_timeline_id.clone();
+    compound::pack_compound(doc, &id, &ids.iter().map(|s| s.to_string()).collect::<Vec<_>>(), c, sub)
+}
+fn unpack(doc: &mut ProjectDoc, c: &str) -> Vec<String> {
+    let id = doc.active_timeline_id.clone();
+    compound::unpack_compound(doc, &id, c, "u").unwrap()
+}
+/// 片段编号不重复、都在存在的轨道上、同一条轨道上不重叠
+fn assert_sound(doc: &ProjectDoc) {
+    for tl in &doc.timelines {
+        let ids: std::collections::HashSet<_> = tl.items.iter().map(|i| &i.id).collect();
+        assert_eq!(ids.len(), tl.items.len(), "片段编号重复");
+        for a in &tl.items {
+            assert!(tl.tracks.contains_key(&a.track_id) && tl.track_order.contains(&a.track_id), "轨道不存在: {}", a.track_id);
+            assert!(!a.track_id.contains("::"), "不应留下虚拟轨道 {}", a.track_id);
+            for b in tl.items.iter().filter(|b| b.id != a.id && b.track_id == a.track_id) {
+                let apart = a.start_frame + a.duration_in_frames <= b.start_frame || b.start_frame + b.duration_in_frames <= a.start_frame;
+                assert!(apart, "{} 与 {} 在 {} 上重叠", a.id, b.id, a.track_id);
+            }
+        }
+    }
+}
+
+#[test]
+fn unpacking_nested_copies_peels_one_layer_and_keeps_every_clip() {
+    let mut doc = packed();
+    let mut copy = main_tl(&mut doc).items[0].clone();
+    copy.id = "C2".into();
+    copy.start_frame = 120;
+    main_tl(&mut doc).items.push(copy);
+    pack(&mut doc, &["C", "C2"], "Both", "sub2").unwrap();
+    let before = doc.clone();
+    assert_eq!(unpack(&mut doc, "Both"), ["C_u", "C2_u"], "拆出来的是原来的两个复合片段");
+    assert_sound(&doc);
+    assert_same_content(&before, &doc, 0.0, 8.0, "拆外层");
+    // 再各拆一次：两份内容互不干扰，得到 4 个独立片段
+    unpack(&mut doc, "C_u");
+    assert_same_content(&before, &doc, 0.0, 8.0, "拆第一份");
+    let id = doc.active_timeline_id.clone();
+    compound::unpack_compound(&mut doc, &id, "C2_u", "w").unwrap();
+    assert_sound(&doc);
+    assert_eq!(main_tl(&mut doc).items.len(), 4);
+    assert_same_content(&before, &doc, 0.0, 8.0, "全部拆开");
+    assert_eq!(doc.timelines.len(), 1, "没有引用的子时间轴都已删除");
+}
+
+#[test]
+fn unpacking_a_nested_compound_keeps_outer_speed_trim_and_animation() {
+    let mut doc = packed();
+    main_tl(&mut doc).items.push(clip("d", "D", 120, 60, 900));
+    pack(&mut doc, &["C", "d"], "O", "sub2").unwrap();
+    {
+        // 外层：裁掉前 1 秒、2 倍速、半透明并带位移动画
+        let o = &mut main_tl(&mut doc).items[0];
+        o.src_in_frame = 30;
+        o.playback_rate = 2.0;
+        o.duration_in_frames = 75;
+        o.transform.opacity = 0.5;
+        o.transform.keyframes = serde_json::from_value(json!([
+            { "frame": 0, "prop": "x", "value": 0.0, "easing": "linear" }, { "frame": 70, "prop": "x", "value": 70.0, "easing": "linear" }
+        ]))
+        .unwrap();
+    }
+    let before = doc.clone();
+    unpack(&mut doc, "O");
+    assert_sound(&doc);
+    assert_same_content(&before, &doc, 0.0, 2.5, "外层裁剪 + 倍速");
+    let look = |doc: &ProjectDoc, f: i64| {
+        let tl = doc.timelines.iter().find(|t| t.id == doc.active_timeline_id).unwrap();
+        let flat = compound::flattened(doc, tl);
+        let i = flat.items.iter().find(|i| f >= i.start_frame && f < i.start_frame + i.duration_in_frames).unwrap();
+        let t = i.transform.at((f - i.start_frame) as f32);
+        (t.x, t.opacity)
+    };
+    for f in [0, 10, 33, 50, 70] {
+        let (a, b) = (look(&before, f), look(&doc, f));
+        assert!((a.0 - b.0).abs() < 0.6 && (a.1 - b.1).abs() < 0.01, "第 {f} 帧画面位置 {a:?} ≠ {b:?}");
+    }
+}
+
+#[test]
+fn unpacking_after_a_move_never_lands_on_other_clips() {
+    // 打包主轨 + 上层轨，把复合片段挪到 V2、压在主轨别的内容上方，再解包
+    let mut doc = ProjectDoc::new("挪动");
+    main_tl(&mut doc).fps = FPS;
+    main_tl(&mut doc).items =
+        vec![clip("m", "M", 0, 120, 0), clip("a", "A", 120, 60, 300), on("V2", clip("b", "B", 130, 30, 600)), on("A1", clip("s", "S", 120, 60, 90))];
+    pack(&mut doc, &["a", "b", "s"], "C", "sub").unwrap();
+    let c = main_tl(&mut doc).items.iter_mut().find(|i| i.id == "C").unwrap();
+    (c.track_id, c.start_frame) = ("V2".into(), 20);
+    // 原来的音频轨上后来放了别的声音
+    main_tl(&mut doc).items.push(on("A1", clip("new", "N", 0, 60, 0)));
+    let before = doc.clone();
+    unpack(&mut doc, "C");
+    assert_sound(&doc);
+    assert_same_content(&before, &doc, 0.0, 4.0, "挪动后解包");
+    let tl = main_tl(&mut doc);
+    let track = |id: &str| tl.items.iter().find(|i| i.id == id).unwrap().track_id.clone();
+    let pos = |t: &str| tl.track_order.iter().position(|x| x == t).unwrap();
+    assert_eq!((track("a_u").as_str(), track("m").as_str()), ("V2", "V1"), "主轨内容不受影响");
+    assert!(pos(&track("b_u")) < pos("V2"), "上下层次不变");
+    assert!(track("s_u") != "A1" && tl.tracks[&track("s_u")].kind == opencut_core::TrackKind::Audio);
+
+    // 原轨道锁定时也不往里放
+    let mut doc = before.clone();
+    main_tl(&mut doc).tracks.get_mut("A1").unwrap().locked = true;
+    let a1 = |d: &mut ProjectDoc| main_tl(d).items.iter().filter(|i| i.track_id == "A1").count();
+    let n = a1(&mut doc);
+    unpack(&mut doc, "C");
+    assert_eq!(a1(&mut doc), n);
+}
+
+#[test]
+fn packing_deeper_than_can_be_played_is_refused() {
+    let mut doc = packed();
+    let mut top = "C".to_string();
+    for k in 2..=compound::MAX_COMPOUND_DEPTH {
+        top = pack(&mut doc, &[&top], &format!("C{k}"), &format!("s{k}")).unwrap();
+        assert!(!playing(&doc, 1.0).is_empty(), "{k} 层仍能播放");
+    }
+    let before = doc.clone();
+    assert!(pack(&mut doc, &[&top], "X", "sx").unwrap_err().contains("层"));
+    assert_eq!(doc, before, "拒绝时工程不变");
+}

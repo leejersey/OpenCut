@@ -172,7 +172,7 @@ fn call_doc(op: &str, input: &str) -> Result<Value, String> {
             Ok(json!({ "timeline": opencut_core::compound::flatten_timeline(&inp.doc, tl).map(|t| timeline_value(&t)) }))
         }
         "pack" => {
-            let id = opencut_core::compound::pack_compound(&mut inp.doc, &tl_id, &inp.item_ids, &inp.compound_id, &inp.sub_timeline_id);
+            let id = opencut_core::compound::pack_compound(&mut inp.doc, &tl_id, &inp.item_ids, &inp.compound_id, &inp.sub_timeline_id)?;
             Ok(json!({ "result": id, "timelines": inp.doc.timelines.iter().map(timeline_value).collect::<Vec<_>>() }))
         }
         "unpack" => {

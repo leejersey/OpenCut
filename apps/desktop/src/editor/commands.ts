@@ -97,6 +97,8 @@ export function buildTextClip(
     fadeOutFrames: 0,
     disabled: false,
     label: text.slice(0, 20) || "字幕文本",
+    // 来源素材为空 = 人工添加（含导入的 SRT）：重新转写时保留
+    captionSource: { assetId: "", text },
   };
 }
 
